@@ -301,4 +301,166 @@ describe('CashDepositService', () => {
       }),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('requires Difference Narration and blocks direct Handover Verified when envelope submitted != receipt amount', async () => {
+    const prisma = {
+      ...makeScopeMocks(),
+      employee: {
+        findUnique: jest.fn(({ where }: { where: { id: number } }) =>
+          Promise.resolve({ id: where.id, name: `Emp ${where.id}`, empNo: `E-${where.id}` }),
+        ),
+      },
+      paymentType: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Cash' }) },
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 1, code: 'MVR', symbol: 'Rf' }) },
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      convertToBase: jest.fn().mockResolvedValue({ baseCurrency: 'MVR', baseSymbol: 'Rf', rate: new Decimal(1), baseAmount: new Decimal(950) }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      { initiateApproval: jest.fn() } as unknown as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    // Missing narration with difference (1000 submitted vs 950 receipt) -> must throw BadRequestException
+    await expect(
+      service.createDeposit(outletCashier, {
+        docDate: '2026-11-30',
+        collectionMode: 'envelope',
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        cashierId: 1,
+        cashCollectorId: 2,
+        paymentTypeId: 1,
+        envelopeNo: 'ENV-SR-001',
+        status: 'Draft',
+        currencies: [{ currency: 'MVR', submittedAmount: 1000, amount: 950 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // With narration, trying to finalize directly as Handover Verified -> must throw BadRequestException
+    await expect(
+      service.createDeposit(outletCashier, {
+        docDate: '2026-11-30',
+        collectionMode: 'envelope',
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        cashierId: 1,
+        cashCollectorId: 2,
+        paymentTypeId: 1,
+        envelopeNo: 'ENV-SR-001',
+        status: 'Handover Verified',
+        differenceNarration: 'Missing Rf 50 note during shift count',
+        currencies: [{ currency: 'MVR', submittedAmount: 1000, amount: 950 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('blocks duplicate or over-settled Cashier Payout Reimbursement', async () => {
+    const txMock = {
+      cashierPayment: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 7,
+          paymentVoucherNo: 'PV-0007',
+          docNo: 'CPAY-0007',
+          paymentDate: new Date('2026-11-28T00:00:00Z'),
+          cashierName: 'Ahmed Shujau',
+          requesterName: 'Ahmed Shujau',
+          floatAccountName: 'Primary Float',
+          floatAccountId: 1,
+          cashAdvanceType: 'Employee Cash Pay',
+          amount: new Prisma.Decimal(200),
+          isReimbursed: true,
+          currency: { code: 'MVR' },
+        }),
+      },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: {
+        ...makeScopeMocks().outlet,
+        findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }),
+      },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('PRD-2026-0001') } as unknown as NumberSeriesGeneratorService,
+    );
+
+    await expect(
+      service.createPayoutReimbursement(outletCashier, {
+        fromDate: '2026-11-01',
+        toDate: '2026-11-30',
+        companyId: 1,
+        branchId: 1,
+        bankAccountName: 'Main Bank Account (Common Account)',
+        items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 7, settleAmount: 200 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('blocks re-reconciling an already reconciled Deposit Control Account transaction', async () => {
+    const txMock = {
+      outletBankDeposit: {
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: {
+        ...makeScopeMocks().outlet,
+        findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }),
+      },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('DCR-2026-0001') } as unknown as NumberSeriesGeneratorService,
+    );
+
+    await expect(
+      service.executeDepositControlReconciliation(outletCashier, {
+        fromDate: '2026-11-01',
+        toDate: '2026-11-30',
+        companyId: 1,
+        reconciliationAccountName: 'Deposit Control Account',
+        items: [
+          {
+            side: 'pay',
+            sourceType: 'outlet_bank_settlement',
+            sourceId: 55,
+            documentType: 'Outlet Cash Sales – Bank Settlement',
+            documentNo: 'BD-2026-0001',
+            documentDate: '2026-11-28',
+            currencyCode: 'MVR',
+            amount: 5000,
+          },
+        ],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
 });

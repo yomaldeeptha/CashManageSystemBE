@@ -224,6 +224,17 @@ export class CashDepositController {
     return this.service.createCashierPayment(user, dto);
   }
 
+  @Patch('cash-deposit/payments/:id')
+  @RequirePermission('cashDeposit', 'update')
+  @ApiOperation({ summary: 'Update Assistant Cashier Payment Voucher (Draft/Submitted only)' })
+  updatePayment(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CreateCashierPaymentDto,
+  ) {
+    return this.service.updateCashierPayment(user, id, dto);
+  }
+
   // ---- Screen 03 & 04: Cashier Settlement & Pending Queue ----
   @Get('cash-deposit/settlements')
   @RequirePermission('cashDeposit', 'read')
