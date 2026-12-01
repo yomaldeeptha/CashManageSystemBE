@@ -197,4 +197,100 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
       service.decide(checkerUser, 10, { decision: 'reject', comment: '   ' }),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('completes final-stage approval and marks underlying cash deposit as Approved', async () => {
+    const { service, tx } = createService({
+      id: 10,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0099',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(3189),
+      baseCurrencyCode: 'MVR',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      decisions: [],
+      template: {
+        stages: [
+          {
+            stageOrder: 1,
+            stage: {
+              id: 2,
+              name: 'Finance Manager Sign-off',
+              noOfApproval: 1,
+              approvers: [{ userId: managerUser.id, maxLimitBase: new Prisma.Decimal(50000) }],
+            },
+          },
+        ],
+      },
+    });
+
+    const result = await service.decide(managerUser, 10, { decision: 'approve', comment: 'All verified' });
+    expect(result.status).toBe('Approved');
+    expect(result.documentStatus).toBe('Approved');
+    expect(tx.cashDeposit.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'Approved' }) }),
+    );
+  });
+
+  it('rejects document with comment and marks both instance and cash deposit Rejected', async () => {
+    const { service, tx } = createService({
+      id: 10,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0099',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(1500),
+      baseCurrencyCode: 'MVR',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      decisions: [],
+      template: {
+        stages: [
+          {
+            stageOrder: 1,
+            stage: {
+              id: 2,
+              name: 'Finance Checker Audit',
+              noOfApproval: 1,
+              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+            },
+          },
+        ],
+      },
+    });
+
+    const result = await service.decide(checkerUser, 10, {
+      decision: 'reject',
+      comment: 'Mismatch in USD count',
+    });
+    expect(result.status).toBe('Rejected');
+    expect(result.documentStatus).toBe('Rejected');
+    expect(tx.cashDeposit.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'Rejected' }) }),
+    );
+  });
+
+  it('blocks duplicate decisions on an already finalized approval instance', async () => {
+    const { service } = createService({
+      id: 10,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0099',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(1500),
+      baseCurrencyCode: 'MVR',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Approved',
+      decisions: [],
+      template: { stages: [] },
+    });
+
+    await expect(
+      service.decide(checkerUser, 10, { decision: 'approve' }),
+    ).rejects.toThrow(BadRequestException);
+  });
 });

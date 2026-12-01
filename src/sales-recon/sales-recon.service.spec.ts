@@ -125,4 +125,62 @@ describe('SalesReconService', () => {
     expect(report.journalVoucher.totalDebit).toBe(6030);
     expect(report.journalVoucher.totalCredit).toBe(6030);
   });
+
+  it('generates a strictly balanced ERP G/L journal voucher (Debits === Credits) with overage variance', async () => {
+    const prisma = {
+      company: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'BF' }), findMany: jest.fn().mockResolvedValue([{ id: 1 }]) },
+      branch: { findUnique: jest.fn().mockResolvedValue({ id: 1, companyId: 1, name: 'BR1' }), findMany: jest.fn().mockResolvedValue([{ id: 1 }]) },
+      outlet: { findUnique: jest.fn().mockResolvedValue({ id: 1, branchId: 1, name: 'OUT1' }), findMany: jest.fn().mockResolvedValue([{ id: 1 }]) },
+      salesReconciliation: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 3,
+          docNo: 'SREC-2026-0042',
+          docDate: new Date('2026-10-19T00:00:00Z'),
+          companyId: 1,
+          branchId: 1,
+          outletId: 1,
+          shiftId: 1,
+          cashierId: 1,
+          shiftStatus: 'Closed',
+          baseCurrencyCode: 'MVR',
+          posGrossSales: new Prisma.Decimal(5000),
+          returnsAmount: new Prisma.Decimal(0),
+          netSales: new Prisma.Decimal(5000),
+          totalCollectionBase: new Prisma.Decimal(5125.5),
+          varianceAmount: new Prisma.Decimal(125.5),
+          varianceStatus: 'Overage (+125.50)',
+          isPeriodLocked: false,
+          status: 'Approved',
+          company: { name: 'BF' },
+          branch: { name: 'BR1' },
+          outlet: { name: 'OUT1' },
+          shift: { name: 'Shift 1' },
+          cashier: { name: 'Aishath' },
+          linkedCashDeposit: null,
+          lines: [
+            {
+              id: 1, shiftName: 'Shift 1', cashierName: 'Aishath', shiftTotalSales: new Prisma.Decimal(5000),
+              bankOrSafe: 'Vault', paymentTypeName: 'Cash', subTypeName: 'MVR Cash',
+              currency: { code: 'MVR' }, amount: new Prisma.Decimal(5125.5), exRate: new Prisma.Decimal(1), baseAmount: new Prisma.Decimal(5125.5),
+            },
+          ],
+        }),
+      },
+      auditLog: { findMany: jest.fn().mockResolvedValue([]) },
+      glAccount: { findMany: jest.fn().mockResolvedValue([]) },
+    } as unknown as PrismaService;
+
+    const service = new SalesReconService(
+      prisma,
+      {} as AuditService,
+      {} as ApprovalsService,
+      {} as ExchangeRateResolverService,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    const report = await service.getFinalReport(adminUser, 3);
+    expect(report.journalVoucher.balanced).toBe(true);
+    expect(report.journalVoucher.totalDebit).toBe(5125.5);
+    expect(report.journalVoucher.totalCredit).toBe(5125.5);
+  });
 });

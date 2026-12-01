@@ -152,4 +152,156 @@ describe('ReportsService', () => {
     expect(report.kpis.exceptionCount).toBe(1);
     expect(report.rows[0].hasException).toBe(true);
   });
+
+  it('computes RPT-003 Petty IOU aging buckets (0-15, 16-30, 31-60, >60) and excludes settled items from overdue', async () => {
+    const daysAgo = (n: number) => new Date(Date.now() - n * 86400000);
+    const prisma = {
+      company: { findMany: jest.fn().mockResolvedValue([{ id: 1 }]) },
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]) },
+      pettyCashIOU: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 1, docId: 'IOU-1', docDate: daysAgo(5), employeeName: 'A', employeeNo: 'E1', departmentName: 'Ops', purpose: 'P1', advAmount: new Prisma.Decimal(100), settledAmount: new Prisma.Decimal(0), returnAmount: new Prisma.Decimal(0), status: 'Open' },
+          { id: 2, docId: 'IOU-2', docDate: daysAgo(20), employeeName: 'B', employeeNo: 'E2', departmentName: 'Ops', purpose: 'P2', advAmount: new Prisma.Decimal(200), settledAmount: new Prisma.Decimal(50), returnAmount: new Prisma.Decimal(0), status: 'Open' },
+          { id: 3, docId: 'IOU-3', docDate: daysAgo(45), employeeName: 'C', employeeNo: 'E3', departmentName: 'Ops', purpose: 'P3', advAmount: new Prisma.Decimal(300), settledAmount: new Prisma.Decimal(0), returnAmount: new Prisma.Decimal(0), status: 'Overdue' },
+          { id: 4, docId: 'IOU-4', docDate: daysAgo(90), employeeName: 'D', employeeNo: 'E4', departmentName: 'Ops', purpose: 'P4', advAmount: new Prisma.Decimal(400), settledAmount: new Prisma.Decimal(100), returnAmount: new Prisma.Decimal(50), status: 'Overdue' },
+          { id: 5, docId: 'IOU-5', docDate: daysAgo(120), employeeName: 'E', employeeNo: 'E5', departmentName: 'Ops', purpose: 'P5', advAmount: new Prisma.Decimal(500), settledAmount: new Prisma.Decimal(500), returnAmount: new Prisma.Decimal(0), status: 'Settled' },
+        ]),
+      },
+    } as unknown as PrismaService;
+    const fx = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ id: 2, code: 'MVR', symbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new ReportsService(prisma, fx);
+    const report = await service.getPettyIouReport(adminUser);
+
+    expect(report.reportCode).toBe('RPT-003');
+    expect(report.kpis).toEqual({
+      bucket0_15: 100,
+      bucket16_30: 150,
+      bucket31_60: 300,
+      bucket60Plus: 250,
+      totalOutstanding: 800,
+      overdueCount: 2,
+    });
+  });
+
+  it('computes RPT-004 Variance Audit shortages, overages, payroll deductions, and open count', async () => {
+    const prisma = {
+      company: { findMany: jest.fn().mockResolvedValue([{ id: 1 }]) },
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]) },
+      varianceIncident: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 1, incidentCode: 'VAR-1', incidentDate: new Date('2026-12-01'), shiftTime: 'AM', outlet: { name: 'Male Main' }, cashierName: 'Ali', type: 'Shortage', posExpectedAmount: new Prisma.Decimal(1000), actualCountAmount: new Prisma.Decimal(920), varianceAmount: new Prisma.Decimal(-80), rootCause: 'Change error', recoveryMode: 'Payroll Deduction', auditStatus: 'Investigating' },
+          { id: 2, incidentCode: 'VAR-2', incidentDate: new Date('2026-12-01'), shiftTime: 'PM', outlet: { name: 'Male Main' }, cashierName: 'Sara', type: 'Overage', posExpectedAmount: new Prisma.Decimal(1000), actualCountAmount: new Prisma.Decimal(1030), varianceAmount: new Prisma.Decimal(30), rootCause: 'Tip mixed', recoveryMode: 'Treasury Credit', auditStatus: 'Resolved' },
+        ]),
+      },
+    } as unknown as PrismaService;
+    const fx = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ id: 2, code: 'MVR', symbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new ReportsService(prisma, fx);
+    const report = await service.getVarianceAuditReport(adminUser);
+
+    expect(report.reportCode).toBe('RPT-004');
+    expect(report.kpis).toEqual({
+      totalShortages: -80,
+      totalOverages: 30,
+      payrollDeductions: 80,
+      openCount: 1,
+    });
+  });
+
+  it('computes RPT-005 Currency Valuation distribution, FX conversion, and denomination totals', async () => {
+    const Decimal = (await import('decimal.js')).default;
+    const prisma = {
+      company: { findMany: jest.fn().mockResolvedValue([{ id: 1 }]) },
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]) },
+      currency: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 1, code: 'USD', name: 'US Dollar', symbol: '$' },
+          { id: 2, code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf' },
+        ]),
+      },
+      cashDeposit: {
+        findMany: jest.fn().mockResolvedValue([
+          { status: 'Draft', currencies: [{ currencyId: 2, amount: new Prisma.Decimal(1000) }] },
+          { status: 'Submitted', currencies: [{ currencyId: 1, amount: new Prisma.Decimal(100) }] },
+          { status: 'Approved', currencies: [{ currencyId: 2, amount: new Prisma.Decimal(2000) }] },
+        ]),
+      },
+      cashDepositDenomination: {
+        findMany: jest.fn().mockResolvedValue([
+          { currencyId: 1, denominationValue: new Prisma.Decimal(100), noteCount: 1 },
+        ]),
+      },
+      floatAccount: {
+        findMany: jest.fn().mockResolvedValue([
+          { currencyId: 2, currentBalance: new Prisma.Decimal(500) },
+        ]),
+      },
+    } as unknown as PrismaService;
+    const fx = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ id: 2, code: 'MVR', symbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: any, code: string) => {
+        const rate = code === 'USD' ? new Decimal('15.42') : new Decimal('1');
+        return { rate, baseAmount: new Decimal(amt).times(rate) };
+      }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new ReportsService(prisma, fx);
+    const report = await service.getCurrencyValuationReport(adminUser);
+
+    expect(report.reportCode).toBe('RPT-005');
+    expect(report.totalBaseValuation).toBe(5042); // 100*15.42 + (500+1000+2000)
+    const mvr = report.holdings.find((h) => h.currency === 'MVR');
+    expect(mvr?.distribution).toEqual({ outletsTill: 1500, transitBags: 0, centralVault: 2000 });
+  });
+
+  it('computes RPT-006 Audit Governance SLA, first-pass approval rate, and reviewer ratings', async () => {
+    const t0 = new Date('2026-12-01T00:00:00Z');
+    const t2h = new Date('2026-12-01T02:00:00Z');
+    const t12h = new Date('2026-12-01T12:00:00Z');
+    const prisma = {
+      company: { findMany: jest.fn().mockResolvedValue([{ id: 1 }]) },
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]) },
+      approvalInstance: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 1, status: 'Approved', createdAt: t0, completedAt: t2h },
+          { id: 2, status: 'Rejected', createdAt: t0, completedAt: t12h },
+        ]),
+      },
+      approvalDecision: {
+        findMany: jest.fn().mockResolvedValue([
+          { decidedById: 4, decision: 'approve', decidedAt: t2h, instance: { createdAt: t0 }, decidedBy: { fullName: 'Hassan', empNo: 'FIN-1', role: { name: 'Checker' } } },
+          { decidedById: 5, decision: 'reject', decidedAt: t12h, instance: { createdAt: t0 }, decidedBy: { fullName: 'Aishath', empNo: 'FIN-2', role: { name: 'Manager' } } },
+        ]),
+      },
+      salesReconciliation: {
+        findMany: jest.fn().mockResolvedValue([
+          { isPeriodLocked: true, status: 'Locked' },
+          { isPeriodLocked: false, status: 'Approved' },
+        ]),
+      },
+    } as unknown as PrismaService;
+    const fx = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ id: 2, code: 'MVR', symbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new ReportsService(prisma, fx);
+    const report = await service.getAuditGovernanceReport(adminUser);
+
+    expect(report.reportCode).toBe('RPT-006');
+    expect(report.kpis.firstPassRate).toBe(50);
+    expect(report.kpis.returnRate).toBe(50);
+    expect(report.kpis.periodLockCompliance).toBe(50);
+    expect(report.kpis.avgVerificationSlaHours).toBe(7);
+    expect(report.reviewers.find((r) => r.name === 'Hassan')?.rating).toBe('Excellent');
+    expect(report.reviewers.find((r) => r.name === 'Aishath')?.rating).toBe('Needs Review');
+  });
 });

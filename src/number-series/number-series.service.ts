@@ -72,6 +72,15 @@ export class NumberSeriesService {
       throw new BadRequestException(`Form Master "${dto.formId}" does not exist.`);
     }
 
+    const initVal = dto.initialNumber ?? 1;
+    const nextVal = dto.nextNumber;
+    const lastVal = dto.lastNumber ?? 99999;
+    if (nextVal < initVal || nextVal > lastVal || initVal > lastVal) {
+      throw new BadRequestException(
+        `Invalid series bounds: must satisfy initialNumber (${initVal}) <= nextNumber (${nextVal}) <= lastNumber (${lastVal}).`,
+      );
+    }
+
     let branchId: number | null = dto.branchId ?? null;
     if (!branchId && dto.branch && dto.branch !== 'All Branches') {
       const br = await this.prisma.branch.findFirst({

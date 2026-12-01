@@ -51,14 +51,19 @@ export class NotificationsService {
     return rows.map((r) => this.serializeTemplate(r));
   }
 
+  private buildTemplateLookup(idOrCode: string) {
+    const trimmed = String(idOrCode || '').trim();
+    const isPositiveInt = /^\d+$/.test(trimmed) && Number(trimmed) > 0;
+    return isPositiveInt ? { id: Number(trimmed) } : { code: trimmed };
+  }
+
   async updateTemplate(
     actor: AuthenticatedUser,
     idOrCode: string,
     dto: UpdateNotificationTemplateDto,
   ) {
-    const numericId = Number(idOrCode);
     const existing = await this.prisma.notificationTemplate.findFirst({
-      where: Number.isInteger(numericId) ? { id: numericId } : { code: idOrCode },
+      where: this.buildTemplateLookup(idOrCode),
     });
     if (!existing) throw new NotFoundException(`Notification template "${idOrCode}" not found.`);
 
@@ -116,9 +121,8 @@ export class NotificationsService {
   }
 
   async triggerTest(actor: AuthenticatedUser, idOrCode: string) {
-    const numericId = Number(idOrCode);
     const template = await this.prisma.notificationTemplate.findFirst({
-      where: Number.isInteger(numericId) ? { id: numericId } : { code: idOrCode },
+      where: this.buildTemplateLookup(idOrCode),
     });
     if (!template) throw new NotFoundException(`Notification template "${idOrCode}" not found.`);
 

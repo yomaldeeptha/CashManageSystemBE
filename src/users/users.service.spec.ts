@@ -1,0 +1,267 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
+import { UsersService } from './users.service';
+import { PrismaService } from '../database/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { ChangeLogService } from '../common/audit/audit.service';
+import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
+
+const adminActor: AuthenticatedUser = {
+  id: 1,
+  username: 'admin',
+  fullName: 'System Admin',
+  email: 'admin@bnf.mv',
+  empNo: 'EMP-001',
+  designation: 'Admin',
+  roleId: 1,
+  roleCode: 'ADM',
+  roleName: 'System Administrator',
+  employeeId: 1,
+  companyIds: [],
+  branchIds: [],
+  outletIds: [],
+  departmentIds: [],
+  permissions: {},
+  screenAuthorizations: {},
+};
+
+const mgrActor: AuthenticatedUser = {
+  ...adminActor,
+  id: 2,
+  username: 'manager',
+  roleId: 2,
+  roleCode: 'MGR',
+  roleName: 'Branch Manager',
+};
+
+const serializedDbUser = {
+  id: 10,
+  username: 'cashier1',
+  fullName: 'Aishath Ali',
+  email: 'aishath@bnf.mv',
+  empNo: 'EMP-010',
+  designation: 'Outlet Cashier',
+  contactNo: '+960-7770001',
+  address: 'Male',
+  remark: '',
+  avatar: 'AA',
+  isActive: true,
+  isConfirmEmail: true,
+  isTemporaryPassword: false,
+  requireChangeOnLogin: false,
+  twoFactorEnabled: false,
+  roleId: 3,
+  userGroupId: 1,
+  navMenuMode: 'both',
+  docSectionMode: 'boxes',
+  preferences: {},
+  role: { id: 3, code: 'CSH', name: 'Outlet Cashier' },
+  userGroup: { id: 1, userGroupId: 'UG-CSH', name: 'Cashiers' },
+  companyAccess: [{ companyId: 1 }],
+  branchAccess: [{ branchId: 1 }],
+  outletAccess: [{ outletId: 1 }],
+  departmentAccess: [],
+  menuAuthorizations: [{ menuId: 1, authLevel: 2 }],
+};
+
+function createMocks() {
+  const tx = {
+    user: {
+      create: jest.fn(),
+      update: jest.fn(),
+      findUnique: jest.fn(),
+    },
+    userCompanyAccess: { createMany: jest.fn(), deleteMany: jest.fn() },
+    userBranchAccess: { createMany: jest.fn(), deleteMany: jest.fn() },
+    userOutletAccess: { createMany: jest.fn(), deleteMany: jest.fn() },
+    userDepartmentAccess: { createMany: jest.fn(), deleteMany: jest.fn() },
+    userMenuAuthorization: { createMany: jest.fn(), deleteMany: jest.fn() },
+    userGroup: { findUnique: jest.fn(), upsert: jest.fn() },
+    userGroupScreenDefault: { deleteMany: jest.fn(), createMany: jest.fn() },
+    screen: { findMany: jest.fn() },
+    userScreenAuthorization: { createMany: jest.fn() },
+    refreshToken: { updateMany: jest.fn() },
+  };
+  const prisma = {
+    user: { findMany: jest.fn(), findUnique: jest.fn() },
+    role: { findUnique: jest.fn() },
+    userGroup: { findUnique: jest.fn(), findMany: jest.fn() },
+    $transaction: jest.fn((fn: (client: typeof tx) => unknown) => fn(tx)),
+  } as unknown as PrismaService;
+  const auditService = { log: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
+  const changeLogService = {
+    logCreate: jest.fn().mockResolvedValue(undefined),
+    logUpdate: jest.fn().mockResolvedValue(undefined),
+    logAction: jest.fn().mockResolvedValue(undefined),
+  } as unknown as ChangeLogService;
+  return { prisma, tx, auditService, changeLogService };
+}
+
+describe('UsersService', () => {
+  it('lists and serializes users with scope arrays and menu authorizations', async () => {
+    const { prisma, auditService, changeLogService } = createMocks();
+    (prisma.user.findMany as jest.Mock).mockResolvedValue([serializedDbUser]);
+
+    const service = new UsersService(prisma, auditService, changeLogService);
+    const list = await service.findAll({ search: 'aishath', status: '1' });
+
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      userName: 'cashier1',
+      selectedBusiness: [1],
+      selectedBranch: [1],
+      selectedOutlet: [1],
+      status: 1,
+    });
+  });
+
+  it('throws NotFoundException on findOne for unknown user', async () => {
+    const { prisma, auditService, changeLogService } = createMocks();
+    (prisma.user.findUnique as jest.Mock).mockResolvedValue(null);
+    const service = new UsersService(prisma, auditService, changeLogService);
+
+    await expect(service.findOne(404)).rejects.toThrow(NotFoundException);
+  });
+
+  it('blocks non-ADM from provisioning an ADM user and blocks reserved "system" username', async () => {
+    const { prisma, auditService, changeLogService } = createMocks();
+    const service = new UsersService(prisma, auditService, changeLogService);
+
+    (prisma.role.findUnique as jest.Mock).mockResolvedValueOnce({ id: 1, code: 'ADM', name: 'System Administrator' });
+    await expect(
+      service.create(mgrActor, {
+        userName: 'rogueadmin',
+        fullName: 'Rogue',
+        email: 'r@bnf.mv',
+        systemUserRoleId: 1,
+      }),
+    ).rejects.toThrow(ForbiddenException);
+
+    (prisma.role.findUnique as jest.Mock).mockResolvedValueOnce({ id: 3, code: 'CSH', name: 'Cashier' });
+    await expect(
+      service.create(adminActor, {
+        userName: 'SYSTEM',
+        fullName: 'Sys',
+        email: 's@bnf.mv',
+        systemUserRoleId: 3,
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('provisions a user, parses prefixed scope IDs, seeds group screen authorizations, and sets temp password flags', async () => {
+    const { prisma, tx, auditService, changeLogService } = createMocks();
+    (prisma.role.findUnique as jest.Mock).mockResolvedValue({ id: 3, code: 'CSH', name: 'Outlet Cashier' });
+    (prisma.userGroup.findUnique as jest.Mock).mockResolvedValue({ id: 1, userGroupId: 'UG-CSH' });
+    tx.user.create.mockResolvedValue({ id: 10, username: 'cashier1', isActive: true });
+    tx.userGroup.findUnique.mockResolvedValue({ id: 1, isAllFullAuth: true, screenDefaults: [] });
+    tx.screen.findMany.mockResolvedValue([{ id: 101 }, { id: 102 }]);
+    (prisma.user.findUnique as jest.Mock).mockResolvedValue(serializedDbUser);
+
+    const service = new UsersService(prisma, auditService, changeLogService);
+    const created = await service.create(adminActor, {
+      userName: 'Cashier1',
+      fullName: 'Aishath Ali',
+      email: 'Aishath@BNF.mv',
+      systemUserRoleId: 3,
+      userGroupId: 'UG-CSH',
+      selectedBusiness: ['CMP-1'],
+      selectedBranch: ['BR-1'],
+      selectedOutlet: [1],
+    });
+
+    expect(tx.user.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          username: 'cashier1',
+          email: 'aishath@bnf.mv',
+          isTemporaryPassword: true,
+          requireChangeOnLogin: true,
+          avatar: 'AA',
+        }),
+      }),
+    );
+    expect(tx.userCompanyAccess.createMany).toHaveBeenCalled();
+    expect(tx.userScreenAuthorization.createMany).toHaveBeenCalled();
+    expect(created.id).toBe(10);
+  });
+
+  it('prevents modifying system account, non-ADM modifying ADM, or self-deactivation', async () => {
+    const { prisma, auditService, changeLogService } = createMocks();
+    const service = new UsersService(prisma, auditService, changeLogService);
+
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({ ...serializedDbUser, username: 'system' });
+    await expect(service.update(adminActor, 10, { fullName: 'Hack' })).rejects.toThrow(ForbiddenException);
+
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({
+      ...serializedDbUser,
+      role: { id: 1, code: 'ADM', name: 'System Administrator' },
+    });
+    await expect(service.update(mgrActor, 10, { fullName: 'Hack' })).rejects.toThrow(ForbiddenException);
+
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({ ...serializedDbUser, id: 1 });
+    await expect(service.toggleStatus(adminActor, 1)).rejects.toThrow(/cannot deactivate your own/i);
+  });
+
+  it('deactivating a user or resetting password immediately revokes all active refresh tokens', async () => {
+    const { prisma, tx, auditService, changeLogService } = createMocks();
+    const service = new UsersService(prisma, auditService, changeLogService);
+
+    // toggleStatus active -> inactive
+    (prisma.user.findUnique as jest.Mock)
+      .mockResolvedValueOnce({ ...serializedDbUser, id: 10, isActive: true })
+      .mockResolvedValueOnce({ ...serializedDbUser, id: 10, isActive: false });
+    tx.user.update.mockResolvedValueOnce({ ...serializedDbUser, isActive: false });
+
+    const deactivated = await service.toggleStatus(adminActor, 10);
+    expect(tx.refreshToken.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { userId: 10, revokedAt: null } }),
+    );
+    expect(deactivated.status).toBe(0);
+
+    // resetPassword
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({ ...serializedDbUser, id: 10 });
+    tx.user.update.mockResolvedValueOnce({ ...serializedDbUser, isTemporaryPassword: true, requireChangeOnLogin: true });
+
+    const resetRes = await service.resetPassword(adminActor, 10, { newPassword: 'TempPassword@123' });
+    expect(resetRes).toEqual({ reset: true, userId: 10 });
+    expect(tx.refreshToken.updateMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('saveGroup upserts user group and maps default screen rows', async () => {
+    const { prisma, tx, auditService, changeLogService } = createMocks();
+    tx.userGroup.findUnique.mockResolvedValue(null);
+    tx.userGroup.upsert.mockResolvedValue({ id: 7, userGroupId: 'UG-FIN', groupCode: 'FIN', name: 'Finance Team' });
+    tx.screen.findMany.mockResolvedValue([{ id: 11, screenId: 'SCR-01' }]);
+    (prisma.userGroup.findMany as jest.Mock).mockResolvedValue([
+      {
+        id: 7,
+        userGroupId: 'UG-FIN',
+        groupCode: 'FIN',
+        name: 'Finance Team',
+        description: '',
+        defaultRoleId: 2,
+        defaultRole: { name: 'Finance' },
+        defaultBadge: 'Finance',
+        isAllFullAuth: false,
+        _count: { users: 0 },
+        screenDefaults: [],
+      },
+    ]);
+
+    const service = new UsersService(prisma, auditService, changeLogService);
+    const saved = await service.saveGroup(adminActor, {
+      code: 'fin',
+      name: 'Finance Team',
+      defaultRoleId: 2,
+      defaultScreens: [
+        { screenId: 'SCR-01', authLevel: 2, canAccess: true, canCreate: true, canEdit: true, canApprove: false, canExport: true },
+      ],
+    });
+
+    expect(tx.userGroupScreenDefault.createMany).toHaveBeenCalledTimes(1);
+    expect(saved?.code).toBe('FIN');
+  });
+});
