@@ -431,14 +431,14 @@ export class ApprovalsService {
   async initiateApproval(params: InitiateApprovalParams) {
     const db = params.tx || this.prisma;
 
-    const templates = await db.approvalTemplate.findMany({
+    const templates = await this.prisma.approvalTemplate.findMany({
       where: {
         isActive: true,
         governedDocuments: { has: params.documentKey },
       },
       include: {
-        stages: { include: { stage: true }, orderBy: { stageOrder: 'asc' } },
-        originators: true,
+        stages: { select: { id: true, stageOrder: true }, orderBy: { stageOrder: 'asc' } },
+        originators: { select: { userId: true } },
         terms: true,
       },
       orderBy: { id: 'asc' },

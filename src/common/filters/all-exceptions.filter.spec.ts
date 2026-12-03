@@ -87,8 +87,11 @@ describe('AllExceptionsFilter', () => {
     ['P2003', {}, 409, 'Operation violates a relational foreign key reference.'],
     ['P2025', {}, 404, 'Requested record was not found.'],
     ['P2024', {}, 503, 'Database connection pool is temporarily busy. Please try again.'],
+    ['P2028', {}, 503, 'Database transaction timed out under load. Please try saving again.'],
     ['P2034', {}, 409, 'Concurrent update conflict detected. Please refresh and try again.'],
     ['P2000', {}, 400, 'One or more field values exceed the maximum allowed length.'],
+    ['P2011', {}, 400, 'A required field was missing when saving to the database.'],
+    ['P2020', {}, 400, 'One or more numeric values exceed the allowed database range.'],
     ['P2999', {}, 400, 'Database request could not be processed.'],
   ])('maps PrismaClientKnownRequestError %s to HTTP %i', (code, meta, expectedStatus, expectedMsg) => {
     const { host, status, json } = createMockHost();

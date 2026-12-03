@@ -20,6 +20,10 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         process.env.NODE_ENV === 'development'
           ? ['warn', 'error']
           : ['error'],
+      transactionOptions: {
+        maxWait: 10_000,
+        timeout: 30_000,
+      },
     });
     this.enforceAppendOnlyAuditModels();
   }

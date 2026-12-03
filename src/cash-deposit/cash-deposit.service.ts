@@ -672,6 +672,44 @@ export class CashDepositService {
     // Prevent client-side status spoofing; newly created deposits may only be Draft or Submitted
     const status = dto.status === 'Draft' ? 'Draft' : 'Submitted';
 
+    // Pre-resolve denomination rows BEFORE opening the interactive DB transaction
+    // to minimize round-trips inside $transaction over remote Neon connections.
+    const preResolvedDenoms: Array<{
+      currencyId: number;
+      denominationValue: Prisma.Decimal;
+      noteCount: number;
+    }> = [];
+    if (dto.denominations && Object.keys(dto.denominations).length > 0) {
+      const resolvedByCode = new Map(resolvedLines.map((l) => [l.currencyCode.toUpperCase(), l.currencyId]));
+      const missingCodes = Object.keys(dto.denominations)
+        .map((c) => c.toUpperCase())
+        .filter((code) => !resolvedByCode.has(code));
+      if (missingCodes.length > 0) {
+        const extraCurrencies = await this.prisma.currency.findMany({
+          where: { code: { in: missingCodes } },
+          select: { id: true, code: true },
+        });
+        for (const c of extraCurrencies) {
+          resolvedByCode.set(c.code.toUpperCase(), c.id);
+        }
+      }
+      for (const [curCode, counts] of Object.entries(dto.denominations)) {
+        const currencyId = resolvedByCode.get(curCode.toUpperCase());
+        if (!currencyId || !counts) continue;
+        for (const [denomVal, qty] of Object.entries(counts)) {
+          const count = Math.max(0, Math.floor(Number(qty) || 0));
+          const numericDenom = Number(denomVal);
+          if (count > 0 && Number.isFinite(numericDenom) && numericDenom > 0) {
+            preResolvedDenoms.push({
+              currencyId,
+              denominationValue: toPrismaDecimal(numericDenom),
+              noteCount: count,
+            });
+          }
+        }
+      }
+    }
+
     const createdId = await this.prisma.$transaction(async (tx) => {
       const docNo =
         dto.docNo && !(await tx.cashDeposit.findUnique({ where: { docNo: dto.docNo } }))
@@ -733,28 +771,17 @@ export class CashDepositService {
         });
       }
 
-      if (dto.denominations) {
-        const denomRows: Prisma.CashDepositDenominationCreateManyInput[] = [];
-        for (const [curCode, counts] of Object.entries(dto.denominations)) {
-          const cur = await tx.currency.findUnique({ where: { code: curCode.toUpperCase() } });
-          if (!cur || !counts) continue;
-          for (const [denomVal, qty] of Object.entries(counts)) {
-            const count = Math.max(0, Math.floor(Number(qty) || 0));
-            if (count > 0) {
-              denomRows.push({
-                cashDepositId: dep.id,
-                currencyId: cur.id,
-                denominationValue: toPrismaDecimal(denomVal),
-                noteCount: count,
-                createUserId: user.id,
-                updateUserId: user.id,
-              });
-            }
-          }
-        }
-        if (denomRows.length > 0) {
-          await tx.cashDepositDenomination.createMany({ data: denomRows });
-        }
+      if (preResolvedDenoms.length > 0) {
+        await tx.cashDepositDenomination.createMany({
+          data: preResolvedDenoms.map((d) => ({
+            cashDepositId: dep.id,
+            currencyId: d.currencyId,
+            denominationValue: d.denominationValue,
+            noteCount: d.noteCount,
+            createUserId: user.id,
+            updateUserId: user.id,
+          })),
+        });
       }
 
       if (this.changeLogService) {

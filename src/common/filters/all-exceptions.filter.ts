@@ -70,12 +70,21 @@ export class AllExceptionsFilter implements ExceptionFilter {
       } else if (exception.code === 'P2024') {
         status = HttpStatus.SERVICE_UNAVAILABLE;
         message = 'Database connection pool is temporarily busy. Please try again.';
+      } else if (exception.code === 'P2028') {
+        status = HttpStatus.SERVICE_UNAVAILABLE;
+        message = 'Database transaction timed out under load. Please try saving again.';
       } else if (exception.code === 'P2034') {
         status = HttpStatus.CONFLICT;
         message = 'Concurrent update conflict detected. Please refresh and try again.';
       } else if (exception.code === 'P2000') {
         status = HttpStatus.BAD_REQUEST;
         message = 'One or more field values exceed the maximum allowed length.';
+      } else if (exception.code === 'P2011') {
+        status = HttpStatus.BAD_REQUEST;
+        message = 'A required field was missing when saving to the database.';
+      } else if (exception.code === 'P2020') {
+        status = HttpStatus.BAD_REQUEST;
+        message = 'One or more numeric values exceed the allowed database range.';
       } else {
         status = HttpStatus.BAD_REQUEST;
         message = 'Database request could not be processed.';
