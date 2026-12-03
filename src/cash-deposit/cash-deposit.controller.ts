@@ -30,7 +30,7 @@ import { ApprovalDecisionDto } from '../approvals/dto/approvals.dto';
 @ApiBearerAuth('JWT-auth')
 @Controller()
 export class CashDepositController {
-  constructor(private readonly service: CashDepositService) {}
+  constructor(private readonly service: CashDepositService) { }
 
   // ---- Screen 01: Outlet Cash Collection ----
   @Get('cash-deposits/pending-envelopes')
@@ -171,7 +171,7 @@ export class CashDepositController {
   ) {
     return this.service.reverseDeposit(user, id, body?.reason);
   }
-
+  //tfyguhjik
   // ---- Screen 02 & 07: Consolidated Cashier Payment & Main Cashier Payment ----
   @Get('cash-deposit/payments/consolidated')
   @RequirePermission('cashDeposit', 'read')
