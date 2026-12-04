@@ -418,6 +418,17 @@ describe('CashDepositService', () => {
   it('blocks re-reconciling an already reconciled Deposit Control Account transaction', async () => {
     const txMock = {
       outletBankDeposit: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 55,
+          companyId: 1,
+          docNo: 'BD-2026-0001',
+          depositDate: new Date('2026-11-28T00:00:00Z'),
+          depositBankRefNo: 'BML-001',
+          settledAmount: new Prisma.Decimal(5000),
+          totalCollectionAmount: new Prisma.Decimal(5000),
+          remark: '',
+          currency: { code: 'MVR' },
+        }),
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
     };
@@ -460,6 +471,273 @@ describe('CashDepositService', () => {
             amount: 5000,
           },
         ],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('blocks duplicate linking when sourceReconId is already linked to another CashDeposit', async () => {
+    const txMock = {
+      cashDeposit: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 99, docNo: 'CCD-2026-0199', envelopeNo: 'ENV-SREC-1' }),
+      },
+      cashDepositCurrency: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      salesReconciliation: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      employee: {
+        findUnique: jest.fn(({ where }: { where: { id: number } }) =>
+          Promise.resolve({ id: where.id, name: `Emp ${where.id}`, empNo: `E-${where.id}` }),
+        ),
+      },
+      paymentType: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Cash' }) },
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 1, code: 'USD', symbol: '$' }) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'USD', symbol: '$', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      convertToBase: jest.fn().mockResolvedValue({ baseCurrency: 'USD', baseSymbol: '$', rate: new Decimal(1), baseAmount: new Decimal(500) }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      { initiateApproval: jest.fn() } as unknown as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('CCD-2026-0199') } as unknown as NumberSeriesGeneratorService,
+    );
+
+    await expect(
+      service.createDeposit(outletCashier, {
+        docDate: '2026-12-04',
+        collectionMode: 'envelope',
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        cashierId: 1,
+        cashCollectorId: 2,
+        paymentTypeId: 1,
+        sourceReconId: 12,
+        envelopeNo: 'ENV-SREC-1',
+        status: 'Draft',
+        currencies: [{ currency: 'USD', submittedAmount: 500, amount: 500 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('unlinks SalesReconciliation.linkedCashDepositId when a CashDeposit is cancelled', async () => {
+    const depRecord = {
+      id: 40,
+      docNo: 'CCD-2026-0040',
+      docDate: new Date('2026-12-04T00:00:00Z'),
+      collectionDate: new Date('2026-12-04T00:00:00Z'),
+      collectionTime: '10:00 AM',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      cashierId: 1,
+      cashCollectorId: 2,
+      paymentTypeId: 1,
+      envelopeNo: 'ENV-40',
+      collectionMode: 'envelope',
+      sourceReconId: 7,
+      receiveFrom: 'Cashier',
+      baseCurrencyCode: 'USD',
+      totalSubmittedBase: new Prisma.Decimal(300),
+      totalBaseAmount: new Prisma.Decimal(300),
+      totalDifferenceBase: new Prisma.Decimal(0),
+      differenceNarration: null,
+      isReconciled: false,
+      status: 'Submitted',
+      remark: '',
+      createdById: 2,
+      createUserId: 2,
+      company: { name: 'BF' },
+      branch: { name: 'BR' },
+      outlet: { name: 'Male Airport Outlet' },
+      cashier: { name: 'Ahmed', empNo: 'CSH-104' },
+      cashCollector: { name: 'Latheef', empNo: 'COL-01' },
+      paymentType: { name: 'Cash' },
+      currencies: [],
+      denominations: [],
+    };
+    const txMock = {
+      cashDeposit: { update: jest.fn().mockResolvedValue({ ...depRecord, status: 'Cancelled' }) },
+      salesReconciliation: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      approvalInstance: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      cashDeposit: {
+        findUnique: jest.fn()
+          .mockResolvedValueOnce(depRecord)
+          .mockResolvedValueOnce({ ...depRecord, status: 'Cancelled' }),
+      },
+      documentAttachment: { findMany: jest.fn().mockResolvedValue([]) },
+      auditLog: { findMany: jest.fn().mockResolvedValue([]) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<void>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      {} as ExchangeRateResolverService,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    const res = await service.cancelDeposit(outletCashier, 40, 'Envelope recounted');
+    expect(txMock.salesReconciliation.updateMany).toHaveBeenCalledWith({
+      where: { linkedCashDepositId: 40 },
+      data: { linkedCashDepositId: null, updateUserId: outletCashier.id },
+    });
+    expect(res.status).toBe('Cancelled');
+  });
+
+  it('refunds old float and deducts new float when switching float accounts on CashierPayment update', async () => {
+    const existingPay = {
+      id: 11,
+      docNo: 'CPAY-2026-0011',
+      paymentVoucherNo: 'PV-0011',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      floatAccountId: 1,
+      amount: new Prisma.Decimal(100),
+      totalBalanceInHand: new Prisma.Decimal(900),
+      approvalStatus: 'Draft',
+      isReimbursed: false,
+      cashierLevel: 'Assistant Cashier',
+      requesterId: 1,
+      requesterName: 'Ahmed',
+      receiptNumber: null,
+      narration: '',
+      denominations: {},
+    };
+    const txMock = {
+      cashierPayment: {
+        findUnique: jest.fn().mockResolvedValue(existingPay),
+        update: jest.fn().mockResolvedValue({
+          ...existingPay,
+          floatAccountId: 2,
+          floatAccountName: 'Float 2',
+          amount: new Prisma.Decimal(150),
+          baseCurrencyCode: 'USD',
+          baseAmount: new Prisma.Decimal(150),
+          totalBalanceInHand: new Prisma.Decimal(1850),
+          company: { name: 'BF' },
+          branch: { name: 'BR' },
+          outlet: { name: 'Male Airport Outlet' },
+          currency: { code: 'USD' },
+        }),
+      },
+      floatAccount: {
+        findUnique: jest.fn()
+          .mockResolvedValueOnce({ id: 2, name: 'Float 2', currencyId: 1, currentBalance: new Prisma.Decimal(2000) })
+          .mockResolvedValueOnce({ id: 2, name: 'Float 2', currencyId: 1, currentBalance: new Prisma.Decimal(1850) }),
+        update: jest.fn().mockResolvedValue({ id: 1, currentBalance: new Prisma.Decimal(1000) }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 1, code: 'USD', symbol: '$' }) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) => cb(txMock)),
+    } as unknown as PrismaService;
+    const fxResolver = {
+      convertToBase: jest.fn().mockResolvedValue({ baseCurrency: 'USD', baseAmount: new Decimal(150), rate: new Decimal(1) }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    await service.updateCashierPayment(outletCashier, 11, {
+      docDate: '2026-12-04',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      vendor: 'Supplier A',
+      cashAdvanceType: 'Gen Purchase',
+      transactionCurrency: 'USD',
+      amount: 150,
+      floatAccountId: 2,
+      approvalStatus: 'Draft',
+    });
+
+    expect(txMock.floatAccount.update).toHaveBeenCalledWith({
+      where: { id: 1 },
+      data: { currentBalance: { increment: new Prisma.Decimal(100) }, updateUserId: outletCashier.id },
+    });
+    expect(txMock.floatAccount.updateMany).toHaveBeenCalledWith({
+      where: { id: 2, currentBalance: { gte: new Prisma.Decimal(150) } },
+      data: { currentBalance: { decrement: new Prisma.Decimal(150) }, updateUserId: outletCashier.id },
+    });
+  });
+
+  it('rejects zero-amount and duplicate Main Cash Collection Receipts and auto-accepts linked settlement', async () => {
+    const prisma = {
+      ...makeScopeMocks(),
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 1, code: 'USD', symbol: '$' }) },
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'USD', symbol: '$' }),
+      resolveRate: jest.fn().mockResolvedValue(new Decimal(1)),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('REC-2026-0002') } as unknown as NumberSeriesGeneratorService,
+    );
+
+    // Zero-amount receipt must fail
+    await expect(
+      service.createReceipt(outletCashier, {
+        docDate: '2026-12-04',
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        receivedFrom: 'Ahmed',
+        lines: [{ currency: 'USD', settlementAmount: 0, receiptAmount: 0 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Duplicate receipt for an already-receipted settlement must fail
+    const txDup = {
+      cashierSettlement: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 3,
+          docNo: 'CST-2026-0003',
+          companyId: 1,
+          branchId: 1,
+          outletId: 1,
+          status: 'Pending Acceptance',
+          docDate: new Date('2026-12-04T00:00:00Z'),
+        }),
+      },
+      cashCollectionReceipt: { count: jest.fn().mockResolvedValue(1) },
+    };
+    (prisma as unknown as Record<string, unknown>).$transaction = jest.fn(
+      async (cb: (tx: typeof txDup) => Promise<number>) => cb(txDup),
+    );
+    await expect(
+      service.createReceipt(outletCashier, {
+        docDate: '2026-12-04',
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        settledDocNo: 'CST-2026-0003',
+        receivedFrom: 'Ahmed',
+        lines: [{ currency: 'USD', settlementAmount: 200, receiptAmount: 200 }],
       }),
     ).rejects.toThrow(BadRequestException);
   });

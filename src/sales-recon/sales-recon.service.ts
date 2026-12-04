@@ -644,7 +644,17 @@ export class SalesReconService {
       this.prisma.cashDeposit.findUnique({ where: { id: cashDepositId } }),
     ]);
     if (!recon) throw new NotFoundException(`Sales Reconciliation #${reconId} not found.`);
-    if (!dep) throw new NotFoundException(`Process 01 Cash Deposit #${cashDepositId} not found.`);
+    if (!dep) throw new NotFoundException(`Cash Deposit #${cashDepositId} not found.`);
+    if (['Cancelled', 'Reversed'].includes(dep.status)) {
+      throw new BadRequestException(
+        `Cannot sync Cancelled or Reversed Cash Deposit ${dep.docNo} into Sales Reconciliation.`,
+      );
+    }
+    if (dep.sourceReconId && dep.sourceReconId !== reconId) {
+      throw new BadRequestException(
+        `Cash Deposit ${dep.docNo} is already linked to another Sales Reconciliation (#${dep.sourceReconId}).`,
+      );
+    }
     if (recon.isPeriodLocked || ['Locked', 'Approved', 'Posted'].includes(recon.status)) {
       throw new ForbiddenException(
         `Cannot sync envelope into a "${recon.status}" or period-locked reconciliation.`,
@@ -657,6 +667,16 @@ export class SalesReconService {
     const cashLine = recon.lines.find((l) => l.paymentTypeName.toLowerCase().includes('cash'));
 
     await this.prisma.$transaction(async (tx) => {
+      if (recon.linkedCashDepositId && recon.linkedCashDepositId !== dep.id) {
+        await tx.cashDeposit.updateMany({
+          where: { id: recon.linkedCashDepositId, sourceReconId: reconId },
+          data: { sourceReconId: null, updateUserId: user.id },
+        });
+      }
+      await tx.cashDeposit.update({
+        where: { id: dep.id },
+        data: { sourceReconId: reconId, updateUserId: user.id },
+      });
       if (cashLine) {
         const baseCurrencyRec = await tx.currency.findUnique({ where: { code: baseInfo.code } });
         await tx.salesReconciliationLine.update({
@@ -1004,6 +1024,14 @@ export class SalesReconService {
       } else {
         digitalTotal = digitalTotal.plus(line.baseAmount);
       }
+    }
+
+    // Fallback for header-only / legacy imported reconciliations without tender line breakdowns
+    const linesSum = cashTotal.plus(cardTotal).plus(digitalTotal);
+    const headerCollection = toDecimal(recon.totalCollectionBase ?? 0);
+    const unallocatedCollection = roundMoney(headerCollection.minus(linesSum));
+    if (unallocatedCollection.gt(0.009)) {
+      cashTotal = cashTotal.plus(unallocatedCollection);
     }
 
     const journalLines: Array<{
