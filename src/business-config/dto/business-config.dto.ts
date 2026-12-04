@@ -14,6 +14,7 @@ export class UpdateBusinessConfigDto {
     decimalPrecision?: number;
     roundingMethod?: string;
     varianceTolerancePercent?: number;
+    pettyCashAllowedCurrencies?: string[];
   };
 
   @IsOptional()

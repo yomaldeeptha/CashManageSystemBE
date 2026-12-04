@@ -27,6 +27,7 @@ const CATALOG_TABLE_NAMES: Record<string, string> = {
   branch: 'Branch',
   outlet: 'Outlet',
   department: 'Department',
+  segment: 'Segment',
   location: 'Location',
   employee: 'Employee',
   shift: 'Shift',
@@ -65,6 +66,7 @@ export class MasterDataService {
       branch: tx.branch,
       outlet: tx.outlet,
       department: tx.department,
+      segment: tx.segment,
       location: tx.location,
       employee: tx.employee,
       shift: tx.shift,
@@ -211,6 +213,20 @@ export class MasterDataService {
           hod: d.headOfDepartment || '',
           budgetCode: d.budgetCode || '',
           status: d.isActive ? 'Active' : 'Inactive',
+        }));
+        break;
+      }
+
+      case 'segment':
+      case 'segments': {
+        const list = await this.prisma.segment.findMany({ orderBy: { id: 'asc' } });
+        rows = list.map((s) => ({
+          id: s.id,
+          code: s.code,
+          name: s.name,
+          brandGroup: s.brandGroup || '',
+          description: s.description || '',
+          status: s.isActive ? 'Active' : 'Inactive',
         }));
         break;
       }
@@ -368,6 +384,7 @@ export class MasterDataService {
         rows = list.map((f) => ({
           id: f.id,
           cashierId: f.assignedEmployeeId,
+          outletId: f.outletId,
           currencyId: f.currencyId,
           code: f.code,
           name: f.name,
@@ -404,6 +421,7 @@ export class MasterDataService {
           name: v.name,
           category: v.category,
           taxId: v.taxId || '',
+          gstNo: v.taxId || '',
           contact: v.contactInfo || '',
           status: v.isActive ? 'Active' : 'Inactive',
         }));
@@ -644,6 +662,7 @@ export class MasterDataService {
       'branch',
       'outlet',
       'department',
+      'segment',
       'location',
       'employee',
       'shift',
@@ -741,8 +760,20 @@ export class MasterDataService {
             data: {
               code: this.str(payload.code).toUpperCase(),
               name: this.str(payload.name),
-              headOfDepartment: this.str(payload.head) || null,
+              headOfDepartment: this.str(payload.hod ?? payload.head) || null,
               budgetCode: this.str(payload.budgetCode) || null,
+              isActive,
+              ...auditStamp,
+            },
+          });
+          break;
+        case 'segment':
+          created = await tx.segment.create({
+            data: {
+              code: this.str(payload.code).toUpperCase(),
+              name: this.str(payload.name),
+              brandGroup: this.str(payload.brandGroup) || null,
+              description: this.str(payload.description) || null,
               isActive,
               ...auditStamp,
             },
@@ -768,7 +799,8 @@ export class MasterDataService {
               departmentId: this.num(payload.departmentId, 1),
               outletId: payload.outletId ? this.num(payload.outletId) : null,
               designation: this.str(payload.designation, 'Staff'),
-              email: this.str(payload.contact) || null,
+              email: this.str(payload.email ?? payload.contact) || null,
+              phone: this.str(payload.phone) || null,
               isActive,
               ...auditStamp,
             },
@@ -781,26 +813,35 @@ export class MasterDataService {
               name: this.str(payload.name),
               startTime: this.str(payload.startTime, '06:00 AM'),
               endTime: this.str(payload.endTime, '02:00 PM'),
-              durationHours: this.num(payload.hours, 8),
+              durationHours: this.num(payload.durationHours ?? payload.hours, 8),
               isActive,
               ...auditStamp,
             },
           });
           break;
-        case 'currency':
+        case 'currency': {
+          const isBaseFlag = this.bool(payload.isBase, false);
+          if (isBaseFlag) {
+            await tx.currency.updateMany({ data: { isBase: false, updateUserId: actor.id } });
+          }
           created = await tx.currency.create({
             data: {
               code: this.str(payload.code).toUpperCase(),
               name: this.str(payload.name),
               symbol: this.str(payload.symbol, '$'),
-              rateToBase: toPrismaRate(this.num(payload.rateToBase, 1)),
+              rateToBase: toPrismaRate(isBaseFlag ? 1 : this.num(payload.rateToBase, 1)),
+              localRate:
+                payload.localRate !== undefined && payload.localRate !== '' && payload.localRate !== null
+                  ? toPrismaRate(this.num(payload.localRate))
+                  : null,
               decimalPlaces: this.num(payload.decimalPlaces, 2),
-              isBase: this.bool(payload.isBase, false),
+              isBase: isBaseFlag,
               isActive,
               ...auditStamp,
             },
           });
           break;
+        }
         case 'exchangeRate': {
           const fromId = await this.resolveCurrencyId(payload.fromCurrency);
           const toId = await this.resolveCurrencyId(payload.toCurrency);
@@ -868,6 +909,7 @@ export class MasterDataService {
               name: this.str(payload.name),
               currencyId,
               assignedEmployeeId: payload.cashierId ? this.num(payload.cashierId) : null,
+              outletId: payload.outletId ? this.num(payload.outletId) : null,
               baseLimit: toPrismaDecimal(this.num(payload.baseLimit, 0)),
               currentBalance: toPrismaDecimal(this.num(payload.currentBalance, 0)),
               isActive,
@@ -894,7 +936,7 @@ export class MasterDataService {
               code: this.str(payload.code).toUpperCase(),
               name: this.str(payload.name),
               category: this.str(payload.category, 'General'),
-              taxId: this.str(payload.taxId) || null,
+              taxId: this.str(payload.gstNo ?? payload.taxId) || null,
               contactInfo: this.str(payload.contact) || null,
               isActive,
               ...auditStamp,
@@ -1222,17 +1264,44 @@ export class MasterDataService {
             },
           });
           break;
-        case 'department':
+        case 'department': {
+          const oldHead = String((oldRecord as { headOfDepartment?: string | null }).headOfDepartment || '');
+          let nextHead: string | undefined;
+          if (payload.hod !== undefined && payload.head !== undefined) {
+            const hodStr = this.str(payload.hod);
+            const headStr = this.str(payload.head);
+            nextHead = hodStr !== oldHead ? hodStr : headStr;
+          } else if (payload.hod !== undefined) {
+            nextHead = this.str(payload.hod);
+          } else if (payload.head !== undefined) {
+            nextHead = this.str(payload.head);
+          }
           updatedRecord = await tx.department.update({
             where: { id },
             data: {
               ...(payload.code !== undefined ? { code: this.str(payload.code).toUpperCase() } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
-              ...(payload.head !== undefined || payload.hod !== undefined
-                ? { headOfDepartment: this.str(payload.head ?? payload.hod) }
-                : {}),
+              ...(nextHead !== undefined ? { headOfDepartment: nextHead || null } : {}),
               ...(payload.budgetCode !== undefined
-                ? { budgetCode: this.str(payload.budgetCode) }
+                ? { budgetCode: this.str(payload.budgetCode) || null }
+                : {}),
+              isActive,
+              ...updateStamp,
+            },
+          });
+          break;
+        }
+        case 'segment':
+          updatedRecord = await tx.segment.update({
+            where: { id },
+            data: {
+              ...(payload.code !== undefined ? { code: this.str(payload.code).toUpperCase() } : {}),
+              ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
+              ...(payload.brandGroup !== undefined
+                ? { brandGroup: this.str(payload.brandGroup) || null }
+                : {}),
+              ...(payload.description !== undefined
+                ? { description: this.str(payload.description) || null }
                 : {}),
               isActive,
               ...updateStamp,
@@ -1278,7 +1347,18 @@ export class MasterDataService {
             },
           });
           break;
-        case 'shift':
+        case 'shift': {
+          const oldHours = Number((oldRecord as { durationHours?: number }).durationHours ?? 8);
+          let nextHours: number | undefined;
+          if (payload.durationHours !== undefined && payload.hours !== undefined) {
+            const dh = this.num(payload.durationHours, oldHours);
+            const h = this.num(payload.hours, oldHours);
+            nextHours = dh !== oldHours ? dh : h;
+          } else if (payload.durationHours !== undefined) {
+            nextHours = this.num(payload.durationHours, oldHours);
+          } else if (payload.hours !== undefined) {
+            nextHours = this.num(payload.hours, oldHours);
+          }
           updatedRecord = await tx.shift.update({
             where: { id },
             data: {
@@ -1286,15 +1366,21 @@ export class MasterDataService {
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.startTime !== undefined ? { startTime: this.str(payload.startTime) } : {}),
               ...(payload.endTime !== undefined ? { endTime: this.str(payload.endTime) } : {}),
-              ...(payload.hours !== undefined || payload.durationHours !== undefined
-                ? { durationHours: this.num(payload.hours ?? payload.durationHours) }
-                : {}),
+              ...(nextHours !== undefined ? { durationHours: nextHours } : {}),
               isActive,
               ...updateStamp,
             },
           });
           break;
-        case 'currency':
+        }
+        case 'currency': {
+          const promoteBase = payload.isBase !== undefined ? this.bool(payload.isBase) : undefined;
+          if (promoteBase === true && !oldRecord.isBase) {
+            await tx.currency.updateMany({
+              where: { id: { not: id } },
+              data: { isBase: false, updateUserId: actor.id },
+            });
+          }
           updatedRecord = await tx.currency.update({
             where: { id },
             data: {
@@ -1302,16 +1388,28 @@ export class MasterDataService {
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.symbol !== undefined ? { symbol: this.str(payload.symbol) } : {}),
               ...(payload.rateToBase !== undefined
-                ? { rateToBase: toPrismaRate(this.num(payload.rateToBase, 1)) }
+                ? { rateToBase: toPrismaRate(promoteBase ? 1 : this.num(payload.rateToBase, 1)) }
+                : promoteBase === true
+                  ? { rateToBase: toPrismaRate(1) }
+                  : {}),
+              ...(payload.localRate !== undefined
+                ? {
+                    localRate:
+                      payload.localRate === '' || payload.localRate === null
+                        ? null
+                        : toPrismaRate(this.num(payload.localRate)),
+                  }
                 : {}),
               ...(payload.decimalPlaces !== undefined
                 ? { decimalPlaces: this.num(payload.decimalPlaces) }
                 : {}),
+              ...(promoteBase !== undefined ? { isBase: promoteBase } : {}),
               isActive,
               ...updateStamp,
             },
           });
           break;
+        }
         case 'exchangeRate': {
           const data: Record<string, unknown> = { isActive, ...updateStamp };
           if (payload.fromCurrency !== undefined) {
@@ -1328,10 +1426,15 @@ export class MasterDataService {
           updatedRecord = await tx.exchangeRate.update({ where: { id }, data });
           break;
         }
-        case 'denomination':
+        case 'denomination': {
+          const denomCurrencyId =
+            payload.currencyId !== undefined || payload.currency !== undefined
+              ? await this.resolveCurrencyId(payload.currencyId || payload.currency)
+              : undefined;
           updatedRecord = await tx.denomination.update({
             where: { id },
             data: {
+              ...(denomCurrencyId !== undefined ? { currencyId: denomCurrencyId } : {}),
               ...(payload.value !== undefined ? { value: toPrismaDecimal(this.num(payload.value, 1)) } : {}),
               ...(payload.label !== undefined ? { label: this.str(payload.label) } : {}),
               ...(payload.type !== undefined ? { denomType: this.str(payload.type) } : {}),
@@ -1340,6 +1443,7 @@ export class MasterDataService {
             },
           });
           break;
+        }
         case 'bank':
           updatedRecord = await tx.bank.update({
             where: { id },
@@ -1354,11 +1458,16 @@ export class MasterDataService {
             },
           });
           break;
-        case 'bankAccount':
+        case 'bankAccount': {
+          const bankAccCurrencyId =
+            payload.currencyId !== undefined || payload.currency !== undefined
+              ? await this.resolveCurrencyId(payload.currencyId || payload.currency)
+              : undefined;
           updatedRecord = await tx.bankAccount.update({
             where: { id },
             data: {
               ...(payload.bankId !== undefined ? { bankId: this.num(payload.bankId) } : {}),
+              ...(bankAccCurrencyId !== undefined ? { currencyId: bankAccCurrencyId } : {}),
               ...(payload.accountNo !== undefined ? { accountNo: this.str(payload.accountNo) } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.branch !== undefined ? { branchLocation: this.str(payload.branch) } : {}),
@@ -1368,20 +1477,39 @@ export class MasterDataService {
             },
           });
           break;
+        }
         case 'floatAccount': {
           const nextBaseLimit =
             payload.baseLimit !== undefined ? this.num(payload.baseLimit, -1) : undefined;
           if (nextBaseLimit !== undefined && nextBaseLimit < 0) {
             throw new BadRequestException('Float base limit cannot be negative.');
           }
+          const floatCurrencyId =
+            payload.currencyId !== undefined || payload.currency !== undefined
+              ? await this.resolveCurrencyId(payload.currencyId || payload.currency)
+              : undefined;
           // Financial integrity: currentBalance must only change through verified vouchers/transactions
           updatedRecord = await tx.floatAccount.update({
             where: { id },
             data: {
               ...(payload.code !== undefined ? { code: this.str(payload.code).toUpperCase() } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
+              ...(floatCurrencyId !== undefined ? { currencyId: floatCurrencyId } : {}),
               ...(payload.cashierId !== undefined
-                ? { assignedEmployeeId: this.num(payload.cashierId) }
+                ? {
+                    assignedEmployeeId:
+                      payload.cashierId === '' || payload.cashierId === null
+                        ? null
+                        : this.num(payload.cashierId),
+                  }
+                : {}),
+              ...(payload.outletId !== undefined
+                ? {
+                    outletId:
+                      payload.outletId === '' || payload.outletId === null
+                        ? null
+                        : this.num(payload.outletId),
+                  }
                 : {}),
               ...(nextBaseLimit !== undefined
                 ? { baseLimit: toPrismaDecimal(nextBaseLimit) }
@@ -1407,20 +1535,32 @@ export class MasterDataService {
             },
           });
           break;
-        case 'vendor':
+        case 'vendor': {
+          const oldTax = String((oldRecord as { taxId?: string | null }).taxId || '');
+          let nextTax: string | undefined;
+          if (payload.gstNo !== undefined && payload.taxId !== undefined) {
+            const gstStr = this.str(payload.gstNo);
+            const taxStr = this.str(payload.taxId);
+            nextTax = gstStr !== oldTax ? gstStr : taxStr;
+          } else if (payload.gstNo !== undefined) {
+            nextTax = this.str(payload.gstNo);
+          } else if (payload.taxId !== undefined) {
+            nextTax = this.str(payload.taxId);
+          }
           updatedRecord = await tx.vendor.update({
             where: { id },
             data: {
               ...(payload.code !== undefined ? { code: this.str(payload.code).toUpperCase() } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.category !== undefined ? { category: this.str(payload.category) } : {}),
-              ...(payload.taxId !== undefined ? { taxId: this.str(payload.taxId) } : {}),
+              ...(nextTax !== undefined ? { taxId: nextTax || null } : {}),
               ...(payload.contact !== undefined ? { contactInfo: this.str(payload.contact) } : {}),
               isActive,
               ...updateStamp,
             },
           });
           break;
+        }
         case 'expenseCategory':
           updatedRecord = await tx.expenseCategory.update({
             where: { id },
@@ -1477,6 +1617,9 @@ export class MasterDataService {
           updatedRecord = await tx.budget.update({
             where: { id },
             data: {
+              ...(payload.departmentId !== undefined
+                ? { departmentId: this.num(payload.departmentId) }
+                : {}),
               ...(payload.fiscalYear !== undefined ? { fiscalYear: this.str(payload.fiscalYear) } : {}),
               ...(payload.allocatedUSD !== undefined
                 ? { allocatedAmount: toPrismaDecimal(nextAllocated) }
@@ -1507,7 +1650,14 @@ export class MasterDataService {
             },
           });
           break;
-        case 'paymentType':
+        case 'paymentType': {
+          let nextGlAccountId: number | undefined;
+          if (payload.glAccountId !== undefined && payload.glAccountId !== '') {
+            nextGlAccountId = this.num(payload.glAccountId);
+          } else if (payload.glAccountCode !== undefined && this.str(payload.glAccountCode)) {
+            const gl = await tx.glAccount.findFirst({ where: { code: this.str(payload.glAccountCode) } });
+            if (gl) nextGlAccountId = gl.id;
+          }
           updatedRecord = await tx.paymentType.update({
             where: { id },
             data: {
@@ -1516,18 +1666,25 @@ export class MasterDataService {
               ...(payload.autoFillFromProcess01 !== undefined
                 ? { autoFillFromProcess01: this.bool(payload.autoFillFromProcess01) }
                 : {}),
+              ...(nextGlAccountId !== undefined ? { glAccountId: nextGlAccountId } : {}),
               isActive,
               ...updateStamp,
             },
           });
           break;
-        case 'paymentSubType':
+        }
+        case 'paymentSubType': {
+          const pstCurrencyId =
+            payload.currencyId !== undefined || payload.currency !== undefined
+              ? await this.resolveCurrencyId(payload.currencyId || payload.currency)
+              : undefined;
           updatedRecord = await tx.paymentSubType.update({
             where: { id },
             data: {
               ...(payload.paymentTypeId !== undefined
                 ? { paymentTypeId: this.num(payload.paymentTypeId) }
                 : {}),
+              ...(pstCurrencyId !== undefined ? { currencyId: pstCurrencyId } : {}),
               ...(payload.code !== undefined ? { code: this.str(payload.code).toUpperCase() } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.surchargePct !== undefined
@@ -1541,6 +1698,7 @@ export class MasterDataService {
             },
           });
           break;
+        }
         case 'paymentTerminal':
           updatedRecord = await tx.paymentTerminal.update({
             where: { id },
@@ -1566,7 +1724,12 @@ export class MasterDataService {
               ...(payload.stages !== undefined ? { stagesCount: this.num(payload.stages) } : {}),
               ...(payload.appliesTo !== undefined ? { appliesTo: this.str(payload.appliesTo) } : {}),
               ...(payload.threshold !== undefined
-                ? { thresholdLabel: this.str(payload.threshold) }
+                ? {
+                    thresholdLabel: this.str(payload.threshold),
+                    thresholdValue: toPrismaDecimal(
+                      Number(String(payload.threshold || '0').replace(/[^0-9.]/g, '')) || 0,
+                    ),
+                  }
                 : {}),
               isActive,
               ...updateStamp,
@@ -1580,11 +1743,17 @@ export class MasterDataService {
               ...(payload.formName !== undefined ? { formName: this.str(payload.formName) } : {}),
               ...(payload.category !== undefined ? { category: this.str(payload.category) } : {}),
               ...(payload.module !== undefined ? { module: this.str(payload.module) } : {}),
+              ...(payload.screenId !== undefined
+                ? { screenId: this.str(payload.screenId) || null }
+                : {}),
               ...(payload.defaultPrefix !== undefined
                 ? { defaultPrefix: this.str(payload.defaultPrefix).toUpperCase() }
                 : {}),
               ...(payload.defaultNumDigits !== undefined
                 ? { defaultNumDigits: this.num(payload.defaultNumDigits) }
+                : {}),
+              ...(payload.isTransactional !== undefined
+                ? { isTransactional: this.bool(payload.isTransactional) }
                 : {}),
               ...(payload.makerCheckerType !== undefined
                 ? { makerCheckerType: this.str(payload.makerCheckerType) }
@@ -1597,11 +1766,18 @@ export class MasterDataService {
             },
           });
           break;
-        case 'screenMaster':
+        case 'screenMaster': {
+          let nextFormId: string | undefined;
+          if (payload.formId !== undefined && this.str(payload.formId)) {
+            const candidateFormId = this.str(payload.formId).toUpperCase();
+            const formExists = await tx.formMaster.findUnique({ where: { formId: candidateFormId } });
+            if (formExists) nextFormId = candidateFormId;
+          }
           updatedRecord = await tx.screen.update({
             where: { id },
             data: {
               ...(payload.screenName !== undefined ? { screenName: this.str(payload.screenName) } : {}),
+              ...(nextFormId !== undefined ? { formId: nextFormId } : {}),
               ...(payload.category !== undefined ? { category: this.str(payload.category) } : {}),
               ...(payload.routeKey !== undefined ? { routeKey: this.str(payload.routeKey) } : {}),
               ...(payload.makerCheckerType !== undefined
@@ -1615,6 +1791,7 @@ export class MasterDataService {
             },
           });
           break;
+        }
         default:
           throw new BadRequestException(`Update not supported for catalog "${catalog}".`);
       }

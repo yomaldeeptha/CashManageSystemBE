@@ -38,6 +38,15 @@ export class CreatePettyCashRequestDto {
   @IsInt()
   departmentId!: number;
 
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  segmentId?: number;
+
+  @IsOptional()
+  @IsString()
+  segment?: string;
+
   @Type(() => Number)
   @IsInt()
   requestedById!: number;
@@ -202,6 +211,15 @@ export class BillExpenseLineInputDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
+  vendorId?: number;
+
+  @IsOptional()
+  @IsString()
+  supplierGstNo?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
   expenseCategoryId?: number;
 
   @IsOptional()
@@ -252,6 +270,22 @@ export class BillAdjustmentInputDto {
   @Type(() => Number)
   @IsNumber()
   adjustedAmount = 0;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  returnAmount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  remainingAmount?: number;
+
+  @IsOptional()
+  @IsString()
+  autoAdjustedToBillNo?: string;
 
   @IsOptional()
   @IsString()
@@ -326,6 +360,31 @@ export class CreateBillSubmissionDto {
   totalAdvanceBalance?: number;
 
   @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  totalAdvanceSettlement?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  returnAmount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  adjustAgainstBillId?: number;
+
+  @IsOptional()
+  @IsString()
+  receiptType?: string;
+
+  @IsOptional()
+  @IsString()
+  bankOrCash?: string;
+
+  @IsOptional()
   @IsString()
   approverRemark?: string;
 
@@ -384,6 +443,11 @@ export class CreatePettyCashReturnDto {
   pettyCashVoucherNo?: string;
 
   @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  departmentId?: number;
+
+  @IsOptional()
   @IsString()
   department?: string;
 
@@ -428,6 +492,25 @@ export class CreatePettyCashReturnDto {
   @IsOptional()
   @IsString()
   amountInWords?: string;
+
+  @IsOptional()
+  @IsString()
+  narration?: string;
+}
+
+export class PostBillReturnDto {
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0.01)
+  returnAmount!: number;
+
+  @IsOptional()
+  @IsIn(['Cash', 'Bank', 'Cash Handover', 'Bank Deposit'])
+  receiptType?: string;
+
+  @IsOptional()
+  @IsString()
+  bankOrCash?: string;
 
   @IsOptional()
   @IsString()
@@ -500,6 +583,10 @@ export class CreateFloatReimbursementDto {
   @Type(() => Number)
   @IsInt()
   outletId?: number;
+
+  @IsOptional()
+  @IsString()
+  locationName?: string;
 
   @IsOptional()
   @Type(() => Number)

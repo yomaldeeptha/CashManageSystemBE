@@ -55,7 +55,7 @@ function createMocks() {
       delete: jest.fn(),
     },
     formMaster: { findUnique: jest.fn(), upsert: jest.fn() },
-    screen: { upsert: jest.fn() },
+    screen: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), upsert: jest.fn() },
   };
   const prisma = {
     numberSeries: {
@@ -225,6 +225,7 @@ describe('NumberSeriesService', () => {
       description: '',
     });
 
+    tx.screen.findUnique.mockResolvedValue(null);
     const service = new NumberSeriesService(prisma, auditService, generator, changeLogService);
     const saved = await service.saveFormMaster(actor, {
       formId: 'frm-new-01',
@@ -236,8 +237,8 @@ describe('NumberSeriesService', () => {
       defaultNumDigits: 4,
     });
 
-    expect(tx.screen.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { screenId: 'SCR-NEW-01' } }),
+    expect(tx.screen.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ screenId: 'SCR-NEW-01', formId: 'FRM-NEW-01' }) }),
     );
     expect(saved.formId).toBe('FRM-NEW-01');
   });

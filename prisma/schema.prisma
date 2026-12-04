@@ -168,6 +168,26 @@ model Department {
   @@map("departments")
 }
 
+model Segment {
+  id           Int      @id @default(autoincrement())
+  code         String   @unique @db.VarChar(50)
+  name         String   @db.VarChar(150)
+  brandGroup   String?  @db.VarChar(120)
+  description  String?  @db.VarChar(255)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  createUserId Int?
+  updateUserId Int?
+
+  pettyCashRequests PettyCashRequest[]
+
+  @@index([isActive])
+  @@index([createUserId])
+  @@index([updateUserId])
+  @@map("segments")
+}
+
 model Location {
   id           Int      @id @default(autoincrement())
   branchId     Int
@@ -1062,6 +1082,7 @@ model BusinessConfig {
   timeFormat                    String   @default("12-hour") @db.VarChar(20)
   currencyPosition              String   @default("prefix") @db.VarChar(20)
   businessWeekDays              String[] @default(["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"])
+  pettyCashAllowedCurrencies    String[] @default(["MVR"])
   updatedAt                     DateTime @updatedAt
   createUserId                  Int?
   updateUserId                  Int?
@@ -1873,6 +1894,8 @@ model PettyCashRequest {
   branchId          Int
   outletId          Int?
   departmentId      Int
+  segmentId         Int?
+  segmentName       String?   @db.VarChar(120)
   requestedById     Int
   requesterTitle    String?   @db.VarChar(200)
   expenseCategoryId Int
@@ -1902,6 +1925,7 @@ model PettyCashRequest {
   branch          Branch                    @relation(fields: [branchId], references: [id], onDelete: Restrict)
   outlet          Outlet?                   @relation(fields: [outletId], references: [id], onDelete: SetNull)
   department      Department                @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  segment         Segment?                  @relation(fields: [segmentId], references: [id], onDelete: SetNull)
   requestedBy     Employee                  @relation(fields: [requestedById], references: [id], onDelete: Restrict)
   expenseCategory ExpenseCategory           @relation(fields: [expenseCategoryId], references: [id], onDelete: Restrict)
   currency        Currency                  @relation(fields: [currencyId], references: [id], onDelete: Restrict)
@@ -1995,11 +2019,16 @@ model PettyCashBillSubmission {
   submissionType      String    @default("Advance Settlement Direct") @db.VarChar(60)
   requestId           Int?
   advanceId           Int?
-  baseCurrencyCode    String    @default("USD") @db.VarChar(10)
-  totalAdvanceBalance Decimal   @default(0) @db.Decimal(18, 2)
-  totalBillAmount     Decimal   @default(0) @db.Decimal(18, 2)
-  taxTotal            Decimal   @default(0) @db.Decimal(18, 2)
-  balanceToReturn     Decimal   @default(0) @db.Decimal(18, 2)
+  baseCurrencyCode       String    @default("MVR") @db.VarChar(10)
+  totalAdvanceBalance    Decimal   @default(0) @db.Decimal(18, 2)
+  totalBillAmount        Decimal   @default(0) @db.Decimal(18, 2)
+  totalAdvanceSettlement Decimal   @default(0) @db.Decimal(18, 2)
+  remainingAmount        Decimal   @default(0) @db.Decimal(18, 2)
+  returnAmount           Decimal   @default(0) @db.Decimal(18, 2)
+  autoAdjustedBillId     Int?
+  autoAdjustedBillNo     String?   @db.VarChar(60)
+  taxTotal               Decimal   @default(0) @db.Decimal(18, 2)
+  balanceToReturn        Decimal   @default(0) @db.Decimal(18, 2)
   dueDays             Int       @default(0)
   cashierNotified     Boolean   @default(false)
   approverAction      String    @default("Pending Verification") @db.VarChar(60)
@@ -2039,6 +2068,7 @@ model PettyCashBillLine {
   billDate            DateTime @db.Date
   billNo              String   @db.VarChar(80)
   supplierName        String   @db.VarChar(150)
+  supplierGstNo       String?  @db.VarChar(100)
   vendorId            Int?
   expenseCategoryId   Int?
   expenseCategoryName String   @db.VarChar(150)
@@ -2072,9 +2102,12 @@ model PettyCashBillAdjustment {
   billSubmissionId    Int
   paymentNo           String    @db.VarChar(60)
   paymentDate         DateTime? @db.Date
-  balanceAmount       Decimal   @default(0) @db.Decimal(18, 2)
-  adjustedAmount      Decimal   @default(0) @db.Decimal(18, 2)
-  adjustedAmountLocal Decimal   @default(0) @db.Decimal(18, 2)
+  balanceAmount        Decimal   @default(0) @db.Decimal(18, 2)
+  adjustedAmount       Decimal   @default(0) @db.Decimal(18, 2)
+  returnAmount         Decimal   @default(0) @db.Decimal(18, 2)
+  remainingAmount      Decimal   @default(0) @db.Decimal(18, 2)
+  autoAdjustedToBillNo String?   @db.VarChar(60)
+  adjustedAmountLocal  Decimal   @default(0) @db.Decimal(18, 2)
   localCurrencyCode   String    @default("MVR") @db.VarChar(10)
   remark              String?   @db.VarChar(255)
 

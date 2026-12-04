@@ -78,6 +78,7 @@ export class UsersService {
       systemUserRoleId: u.roleId,
       roleCode: u.role.code,
       roleName: u.role.name,
+      employeeId: u.employeeId ?? null,
       userGroupId: u.userGroup?.userGroupId || '',
       userGroupName: u.userGroup?.name || '',
       navMenuMode: u.navMenuMode,
@@ -388,10 +389,20 @@ export class UsersService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      const updatedAvatar =
+        dto.fullName !== undefined
+          ? dto.fullName
+              .trim()
+              .split(/\s+/)
+              .slice(0, 2)
+              .map((s) => s[0]?.toUpperCase() || '')
+              .join('') || existing.avatar
+          : undefined;
+
       const updatedUser = await tx.user.update({
         where: { id },
         data: {
-          ...(dto.fullName !== undefined ? { fullName: dto.fullName.trim() } : {}),
+          ...(dto.fullName !== undefined ? { fullName: dto.fullName.trim(), avatar: updatedAvatar } : {}),
           ...(dto.email !== undefined ? { email: dto.email.trim().toLowerCase() } : {}),
           ...(dto.empNo !== undefined ? { empNo: dto.empNo } : {}),
           ...(dto.designation !== undefined ? { designation: dto.designation } : {}),
@@ -399,6 +410,7 @@ export class UsersService {
           ...(dto.address !== undefined ? { address: dto.address } : {}),
           ...(dto.remark !== undefined ? { remark: dto.remark } : {}),
           ...(dto.systemUserRoleId !== undefined ? { roleId: dto.systemUserRoleId } : {}),
+          ...(dto.employeeId !== undefined ? { employeeId: dto.employeeId || null } : {}),
           ...(userGroupDbId !== undefined ? { userGroupId: userGroupDbId } : {}),
           ...(dto.status !== undefined ? { isActive: dto.status === 1 } : {}),
           ...(dto.isConfirmEmail !== undefined ? { isConfirmEmail: dto.isConfirmEmail } : {}),
@@ -739,32 +751,34 @@ export class UsersService {
         },
       });
 
-      if (dto.defaultScreens && dto.defaultScreens.length > 0) {
+      if (Array.isArray(dto.defaultScreens)) {
         await tx.userGroupScreenDefault.deleteMany({ where: { userGroupId: group.id } });
-        const screens = await tx.screen.findMany({
-          where: { screenId: { in: dto.defaultScreens.map((s) => s.screenId) } },
-        });
-        const screenByCode = new Map(screens.map((s) => [s.screenId, s.id]));
-        const rows = dto.defaultScreens
-          .map((sd) => {
-            const screenDbId = screenByCode.get(sd.screenId);
-            if (!screenDbId) return null;
-            return {
-              userGroupId: group.id,
-              screenId: screenDbId,
-              authLevel: sd.authLevel,
-              canAccess: sd.canAccess,
-              canCreate: sd.canCreate,
-              canEdit: sd.canEdit,
-              canApprove: sd.canApprove,
-              canExport: sd.canExport,
-              createUserId: actor.id,
-              updateUserId: actor.id,
-            };
-          })
-          .filter((r): r is NonNullable<typeof r> => r !== null);
-        if (rows.length > 0) {
-          await tx.userGroupScreenDefault.createMany({ data: rows });
+        if (dto.defaultScreens.length > 0) {
+          const screens = await tx.screen.findMany({
+            where: { screenId: { in: dto.defaultScreens.map((s) => s.screenId) } },
+          });
+          const screenByCode = new Map(screens.map((s) => [s.screenId, s.id]));
+          const rows = dto.defaultScreens
+            .map((sd) => {
+              const screenDbId = screenByCode.get(sd.screenId);
+              if (!screenDbId) return null;
+              return {
+                userGroupId: group.id,
+                screenId: screenDbId,
+                authLevel: sd.authLevel,
+                canAccess: sd.canAccess,
+                canCreate: sd.canCreate,
+                canEdit: sd.canEdit,
+                canApprove: sd.canApprove,
+                canExport: sd.canExport,
+                createUserId: actor.id,
+                updateUserId: actor.id,
+              };
+            })
+            .filter((r): r is NonNullable<typeof r> => r !== null);
+          if (rows.length > 0) {
+            await tx.userGroupScreenDefault.createMany({ data: rows });
+          }
         }
       }
 

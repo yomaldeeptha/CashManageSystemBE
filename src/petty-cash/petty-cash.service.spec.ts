@@ -246,4 +246,144 @@ describe('PettyCashService', () => {
       service.verifyBillSubmission(managerUser, 55, { decision: 'approve' }),
     ).rejects.toThrow(ForbiddenException);
   });
+
+  it('rejects non-MVR Petty Cash Requests', async () => {
+    const prisma = {
+      company: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Brew & Feast' }) },
+      branch: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]),
+        findUnique: jest.fn().mockResolvedValue({ id: 1, companyId: 1 }),
+      },
+      outlet: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]),
+        findUnique: jest.fn().mockResolvedValue({ id: 1, branchId: 1, branch: { id: 1, companyId: 1 } }),
+      },
+      department: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Kitchen' }) },
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Ali', empNo: 'E1', designation: 'Chef' }) },
+      expenseCategory: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Supplies' }) },
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 1, code: 'USD' }) },
+      segment: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
+    } as unknown as PrismaService;
+
+    const fx = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new PettyCashService(
+      prisma,
+      {} as AuditService,
+      {} as ApprovalsService,
+      {} as NotificationsService,
+      fx,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    await expect(
+      service.createRequest(cashierUser, {
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        departmentId: 1,
+        requestedById: 1,
+        expenseCategoryId: 1,
+        currency: 'USD',
+        requestAmount: 500,
+        purpose: 'Test MVR enforcement',
+      } as any),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('blocks advance currency not activated in Business Configuration', async () => {
+    const prisma = {
+      company: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Brew & Feast' }) },
+      branch: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]),
+        findUnique: jest.fn().mockResolvedValue({ id: 1, companyId: 1 }),
+      },
+      outlet: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]),
+        findUnique: jest.fn().mockResolvedValue({ id: 1, branchId: 1, branch: { id: 1, companyId: 1 } }),
+      },
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 2, code: 'EUR' }) },
+      businessConfig: { findFirst: jest.fn().mockResolvedValue({ pettyCashAllowedCurrencies: ['MVR'] }) },
+    } as unknown as PrismaService;
+
+    const fx = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new PettyCashService(
+      prisma,
+      {} as AuditService,
+      {} as ApprovalsService,
+      {} as NotificationsService,
+      fx,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    await expect(
+      service.createAdvance(cashierUser, {
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        requester: 'Ali Moosa',
+        requestedAmount: 100,
+        amountPaid: 100,
+        currency: 'EUR',
+      } as any),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('prevents duplicate return postings for the same Bill Submission', async () => {
+    const prisma = {
+      company: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Brew & Feast' }) },
+      branch: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]),
+        findUnique: jest.fn().mockResolvedValue({ id: 1, companyId: 1 }),
+      },
+      outlet: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]),
+        findUnique: jest.fn().mockResolvedValue({ id: 1, branchId: 1, branch: { id: 1, companyId: 1 } }),
+      },
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 3, code: 'MVR' }) },
+      $transaction: jest.fn().mockImplementation(async (cb) =>
+        cb({
+          pettyCashReturn: {
+            findFirst: jest.fn().mockResolvedValue({ id: 9, docNo: 'RET-2026-0009', billSubmissionId: 77 }),
+          },
+        }),
+      ),
+    } as unknown as PrismaService;
+
+    const fx = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+      convertToBase: jest.fn().mockResolvedValue({
+        baseCurrency: 'MVR',
+        rate: new Prisma.Decimal(1),
+        baseAmount: new Prisma.Decimal(50),
+      }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new PettyCashService(
+      prisma,
+      {} as AuditService,
+      {} as ApprovalsService,
+      {} as NotificationsService,
+      fx,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    await expect(
+      service.createReturn(cashierUser, {
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        billSubmissionId: 77,
+        requester: 'Ali Moosa',
+        receiptType: 'Cash',
+        returnAmount: 50,
+        currency: 'MVR',
+      } as any),
+    ).rejects.toThrow(BadRequestException);
+  });
 });

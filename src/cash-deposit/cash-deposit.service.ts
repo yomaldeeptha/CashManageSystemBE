@@ -834,6 +834,247 @@ export class CashDepositService {
     return this.getDeposit(user, createdId);
   }
 
+  async updateDeposit(user: AuthenticatedUser, id: number, dto: CreateCashDepositDto) {
+    const existing = await this.prisma.cashDeposit.findUnique({
+      where: { id },
+      include: { currencies: true, denominations: true },
+    });
+    if (!existing) throw new NotFoundException(`Cash Deposit #${id} not found.`);
+    await assertEntityScope(this.prisma, user, existing);
+    if (!['Draft', 'Rejected'].includes(existing.status)) {
+      throw new BadRequestException(
+        `Only Draft or Rejected Cash Deposits can be edited (current: "${existing.status}").`,
+      );
+    }
+
+    const scope = await assertEntityScope(this.prisma, user, {
+      companyId: dto.companyId,
+      branchId: dto.branchId,
+      outletId: dto.outletId,
+    });
+    if (!scope.outletId) {
+      throw new BadRequestException('Outlet is required for Outlet Cash Collection.');
+    }
+
+    const [cashier, collector, paymentType] = await Promise.all([
+      this.prisma.employee.findUnique({ where: { id: dto.cashierId } }),
+      this.prisma.employee.findUnique({ where: { id: dto.cashCollectorId } }),
+      this.prisma.paymentType.findUnique({ where: { id: dto.paymentTypeId || existing.paymentTypeId } }),
+    ]);
+    if (!cashier) throw new BadRequestException(`Cashier Employee ID ${dto.cashierId} does not exist.`);
+    if (!collector) throw new BadRequestException(`Cash Collector Employee ID ${dto.cashCollectorId} does not exist.`);
+    if (!paymentType) throw new BadRequestException(`Payment Type ID ${dto.paymentTypeId || existing.paymentTypeId} does not exist.`);
+    if (!dto.currencies || dto.currencies.length === 0) {
+      throw new BadRequestException('At least one currency line is required.');
+    }
+
+    const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+    const resolvedLines: Array<{
+      currencyId: number;
+      currencyCode: string;
+      submittedAmount: Decimal;
+      amount: Decimal;
+      difference: Decimal;
+      rate: Decimal;
+      baseAmount: Decimal;
+      submittedBaseAmount: Decimal;
+    }> = [];
+
+    let totalBase = new Decimal(0);
+    let totalSubmittedBase = new Decimal(0);
+    let hasRowDifference = false;
+    const isEnvelopeMode = (dto.collectionMode || existing.collectionMode || 'envelope') === 'envelope';
+
+    for (const line of dto.currencies) {
+      const cur = await this.getCurrencyByCode(line.currency);
+      const amount = toDecimal(line.amount);
+      const submittedAmount =
+        line.submittedAmount !== undefined
+          ? toDecimal(line.submittedAmount)
+          : isEnvelopeMode
+            ? amount
+            : new Decimal(0);
+      if (amount.lt(0) || submittedAmount.lt(0)) {
+        throw new BadRequestException(`Amount for ${cur.code} cannot be negative.`);
+      }
+      const difference = isEnvelopeMode ? roundMoney(submittedAmount.minus(amount)) : new Decimal(0);
+      if (difference.abs().gt(0.009)) hasRowDifference = true;
+      const { rate, baseAmount } = await this.fxResolver.convertToBase(amount, cur.code);
+      const submittedBaseAmount = roundMoney(submittedAmount.times(rate));
+      totalBase = totalBase.plus(baseAmount);
+      totalSubmittedBase = totalSubmittedBase.plus(submittedBaseAmount);
+      resolvedLines.push({
+        currencyId: cur.id,
+        currencyCode: cur.code,
+        submittedAmount,
+        amount,
+        difference,
+        rate,
+        baseAmount,
+        submittedBaseAmount,
+      });
+    }
+
+    if (totalBase.lte(0)) {
+      throw new BadRequestException('Cash Deposit total amount must be greater than zero.');
+    }
+
+    const totalDifferenceBase = isEnvelopeMode
+      ? roundMoney(totalSubmittedBase.minus(totalBase))
+      : new Decimal(0);
+    const hasDifference = hasRowDifference || totalDifferenceBase.abs().gt(0.009);
+    if (hasDifference && (!dto.differenceNarration || !dto.differenceNarration.trim())) {
+      throw new BadRequestException(
+        'Difference Narration is mandatory when there is a difference between Submitted Amount and Receipt Amount.',
+      );
+    }
+
+    const nextStatus = dto.status === 'Submitted' ? 'Submitted' : 'Draft';
+
+    const preResolvedDenoms: Array<{
+      currencyId: number;
+      denominationValue: Prisma.Decimal;
+      noteCount: number;
+    }> = [];
+    if (dto.denominations && Object.keys(dto.denominations).length > 0) {
+      const resolvedByCode = new Map(resolvedLines.map((l) => [l.currencyCode.toUpperCase(), l.currencyId]));
+      const missingCodes = Object.keys(dto.denominations)
+        .map((c) => c.toUpperCase())
+        .filter((code) => !resolvedByCode.has(code));
+      if (missingCodes.length > 0) {
+        const extraCurrencies = await this.prisma.currency.findMany({
+          where: { code: { in: missingCodes } },
+          select: { id: true, code: true },
+        });
+        for (const c of extraCurrencies) resolvedByCode.set(c.code.toUpperCase(), c.id);
+      }
+      for (const [curCode, counts] of Object.entries(dto.denominations)) {
+        const currencyId = resolvedByCode.get(curCode.toUpperCase());
+        if (!currencyId || !counts) continue;
+        for (const [denomVal, qty] of Object.entries(counts)) {
+          const count = Math.max(0, Math.floor(Number(qty) || 0));
+          const numericDenom = Number(denomVal);
+          if (count > 0 && Number.isFinite(numericDenom) && numericDenom > 0) {
+            preResolvedDenoms.push({
+              currencyId,
+              denominationValue: toPrismaDecimal(numericDenom),
+              noteCount: count,
+            });
+          }
+        }
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.cashDeposit.update({
+        where: { id },
+        data: {
+          docDate: parseDateOnly(dto.docDate),
+          collectionDate: parseDateOnly(dto.collectionDate || dto.docDate),
+          collectionTime: dto.collectionTime || existing.collectionTime || '10:00 AM',
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId!,
+          cashierId: cashier.id,
+          cashCollectorId: collector.id,
+          paymentTypeId: paymentType.id,
+          envelopeNo: dto.envelopeNo.trim(),
+          collectionMode: dto.collectionMode || existing.collectionMode || 'envelope',
+          sourceReconId: dto.sourceReconId !== undefined ? dto.sourceReconId || null : existing.sourceReconId,
+          receiveFrom: dto.receiveFrom !== undefined ? dto.receiveFrom : existing.receiveFrom,
+          baseCurrencyCode: baseInfo.code,
+          totalSubmittedBase: toPrismaDecimal(totalSubmittedBase),
+          totalBaseAmount: toPrismaDecimal(totalBase),
+          totalDifferenceBase: toPrismaDecimal(totalDifferenceBase),
+          differenceNarration: dto.differenceNarration?.trim() || null,
+          status: nextStatus,
+          remark: dto.remark ?? '',
+          updatedById: user.id,
+          updateUserId: user.id,
+        },
+      });
+
+      await tx.cashDepositCurrency.deleteMany({ where: { cashDepositId: id } });
+      await tx.cashDepositCurrency.createMany({
+        data: resolvedLines.map((l) => ({
+          cashDepositId: id,
+          currencyId: l.currencyId,
+          submittedAmount: toPrismaDecimal(l.submittedAmount),
+          amount: toPrismaDecimal(l.amount),
+          difference: toPrismaDecimal(l.difference),
+          exRate: toPrismaRate(l.rate),
+          baseAmount: toPrismaDecimal(l.baseAmount),
+          createUserId: user.id,
+          updateUserId: user.id,
+        })),
+      });
+
+      if (dto.denominations !== undefined) {
+        await tx.cashDepositDenomination.deleteMany({ where: { cashDepositId: id } });
+        if (preResolvedDenoms.length > 0) {
+          await tx.cashDepositDenomination.createMany({
+            data: preResolvedDenoms.map((d) => ({
+              cashDepositId: id,
+              currencyId: d.currencyId,
+              denominationValue: d.denominationValue,
+              noteCount: d.noteCount,
+              createUserId: user.id,
+              updateUserId: user.id,
+            })),
+          });
+        }
+      }
+
+      if (this.changeLogService) {
+        await this.changeLogService.logUpdate({
+          tableName: 'CashDeposit',
+          recordId: id,
+          recordCode: updated.docNo,
+          oldValues: existing,
+          newValues: { ...updated, currencies: resolvedLines },
+          actor: user,
+          tx,
+        });
+      }
+
+      if (nextStatus === 'Submitted') {
+        await this.approvalsService.initiateApproval({
+          entityType: 'cash_deposit',
+          documentKey: 'cashCollectionDeposit',
+          entityId: id,
+          docNo: updated.docNo,
+          title: `Cash Handover: ${updated.envelopeNo}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(totalBase),
+          baseCurrencyCode: baseInfo.code,
+          tx,
+        });
+      }
+
+      await this.auditService.log({
+        entityType: 'cash_deposit',
+        entityId: id,
+        docNo: updated.docNo,
+        action: nextStatus === 'Submitted' ? 'UPDATE_AND_SUBMIT' : 'UPDATE_DRAFT',
+        step:
+          nextStatus === 'Submitted'
+            ? `Updated & Submitted Cash Collection Slip (${updated.envelopeNo})`
+            : 'Updated Cash Collection Draft',
+        fromStatus: existing.status,
+        toStatus: nextStatus,
+        performedById: user.id,
+        performedByName: `${user.fullName}${user.empNo ? ` (${user.empNo})` : ''}`,
+        remarks: dto.remark || null,
+        tx,
+      });
+    });
+
+    return this.getDeposit(user, id);
+  }
+
   async submitDeposit(user: AuthenticatedUser, id: number) {
     const dep = await this.prisma.cashDeposit.findUnique({ where: { id } });
     if (!dep) throw new NotFoundException(`Cash Deposit #${id} not found.`);
@@ -1353,6 +1594,7 @@ export class CashDepositService {
       totalBalanceInHand: toNumber(created.totalBalanceInHand),
       approvalStatus: created.approvalStatus,
       approvedBy: created.approvedByName,
+      receiptNumber: created.receiptNumber || '',
       narration: created.narration,
       denominations: created.denominations,
     };
@@ -1431,6 +1673,7 @@ export class CashDepositService {
         where: { id: editId },
         data: {
           docDate: parseDateOnly(dto.docDate),
+          paymentVoucherNo: dto.paymentVoucherNo !== undefined ? dto.paymentVoucherNo : existing.paymentVoucherNo,
           paymentDate: parseDateOnly(dto.paymentDate || dto.docDate),
           companyId: scope.companyId,
           branchId: scope.branchId,
@@ -1452,7 +1695,7 @@ export class CashDepositService {
           baseCurrencyCode: baseCurrency,
           baseAmount: toPrismaDecimal(baseAmount),
           totalBalanceInHand: toPrismaDecimal(balanceAfter),
-          receiptNumber: dto.receiptNumber ?? existing.receiptNumber,
+          receiptNumber: dto.receiptNumber !== undefined ? (dto.receiptNumber || null) : existing.receiptNumber,
           narration: dto.narration ?? existing.narration ?? '',
           denominations: (dto.denominations || existing.denominations || {}) as Prisma.InputJsonValue,
           approvalStatus: dto.approvalStatus === 'Draft' ? 'Draft' : 'Submitted',
@@ -1512,6 +1755,7 @@ export class CashDepositService {
       totalBalanceInHand: toNumber(updated.totalBalanceInHand),
       approvalStatus: updated.approvalStatus,
       approvedBy: updated.approvedByName,
+      receiptNumber: updated.receiptNumber || '',
       narration: updated.narration,
       denominations: updated.denominations,
     };
@@ -2188,10 +2432,14 @@ export class CashDepositService {
             });
           }
         }
+        const refreshedMainFloat = floatAcc
+          ? await tx.floatAccount.findUnique({ where: { id: floatAcc.id } })
+          : null;
         const updated = await tx.mainCashierPayment.update({
           where: { id: editId },
           data: {
             docDate: parseDateOnly(dto.docDate),
+            paymentVoucherNo: dto.paymentVoucherNo !== undefined ? dto.paymentVoucherNo : oldMainPay?.paymentVoucherNo,
             paymentDate: parseDateOnly(dto.paymentDate || dto.docDate),
             companyId: scope.companyId,
             branchId: scope.branchId,
@@ -2206,14 +2454,17 @@ export class CashDepositService {
             amount: toPrismaDecimal(dto.amount),
             baseCurrencyCode: baseCurrency,
             baseAmount: toPrismaDecimal(baseAmount),
+            departmentId: dto.departmentId !== undefined ? (dto.departmentId || null) : oldMainPay?.departmentId ?? null,
             departmentName: dto.department || 'Treasury Operations',
+            requesterId: dto.requesterId !== undefined ? (dto.requesterId || null) : oldMainPay?.requesterId ?? null,
             requesterName: dto.requester || user.fullName,
             floatAccountId: floatAcc?.id || null,
             floatAccountName: floatAcc?.name || dto.floatAccount || 'Main Float',
+            ...(refreshedMainFloat ? { totalBalanceInHand: refreshedMainFloat.currentBalance } : {}),
             balanceCurrency: cur.code,
             approvalStatus: dto.approvalStatus === 'Draft' ? 'Draft' : 'Submitted',
-            receiptNumber: dto.receiptNumber || null,
-            narration: dto.narration || '',
+            receiptNumber: dto.receiptNumber !== undefined ? (dto.receiptNumber || null) : (oldMainPay?.receiptNumber ?? null),
+            narration: dto.narration ?? '',
             denominations: (dto.denominations || {}) as Prisma.InputJsonValue,
             updateUserId: user.id,
           },
@@ -2931,7 +3182,7 @@ export class CashDepositService {
             bankDepositId: bankDep.id,
             depositBankRefNo: bankDep.depositBankRefNo,
             depositDate: bankDep.depositDate,
-            settledAmount: bankDep.totalCollectionAmount,
+            settledAmount: bankDep.settledAmount,
             currencyId: cur.id,
             depositBankName: depositAccountName,
             statementAmount: toPrismaDecimal(0),

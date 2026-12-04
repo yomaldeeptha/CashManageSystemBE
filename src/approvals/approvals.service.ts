@@ -260,6 +260,12 @@ export class ApprovalsService {
             include: { stages: true, originators: true, terms: true },
           })
         : null;
+      const nextIsActive =
+        dto.isActive !== undefined
+          ? dto.isActive
+          : dto.status !== undefined
+            ? dto.status === 1
+            : existing?.isActive ?? true;
       const saved = id
         ? await tx.approvalTemplate.update({
             where: { id },
@@ -268,6 +274,7 @@ export class ApprovalsService {
               name: dto.name.trim(),
               description: dto.description || '',
               governedDocuments,
+              isActive: nextIsActive,
               updateUserId: actor.id,
             },
           })
@@ -277,6 +284,7 @@ export class ApprovalsService {
               name: dto.name.trim(),
               description: dto.description || '',
               governedDocuments,
+              isActive: nextIsActive,
               createUserId: actor.id,
               updateUserId: actor.id,
             },

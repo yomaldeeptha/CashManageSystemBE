@@ -359,7 +359,16 @@ export class SalesReconService {
         where: { code: line.currency.trim().toUpperCase() },
       });
       if (!cur) throw new BadRequestException(`Currency "${line.currency}" not found.`);
-      const { rate, baseAmount } = await this.fxResolver.convertToBase(line.amount, cur.code);
+      let rate: Decimal;
+      let baseAmount: Decimal;
+      if (line.exRate !== undefined && Number(line.exRate) > 0 && cur.code !== baseInfo.code) {
+        rate = toDecimal(line.exRate);
+        baseAmount = roundMoney(toDecimal(line.amount).times(rate));
+      } else {
+        const converted = await this.fxResolver.convertToBase(line.amount, cur.code);
+        rate = converted.rate;
+        baseAmount = converted.baseAmount;
+      }
       totalCollectionBase = totalCollectionBase.plus(baseAmount);
       preparedLines.push({
         shiftId: line.shiftId || null,
@@ -413,7 +422,10 @@ export class SalesReconService {
             varianceStatus,
             rootCauseCategory: dto.rootCauseCategory || null,
             overrideReason: dto.overrideReason || null,
-            linkedCashDepositId: dto.linkedCashDepositId || null,
+            linkedCashDepositId:
+              dto.linkedCashDepositId !== undefined
+                ? dto.linkedCashDepositId || null
+                : oldRecon?.linkedCashDepositId ?? null,
             status: nextStatus,
             remark: dto.remark || '',
             updatedById: user.id,
@@ -800,7 +812,10 @@ export class SalesReconService {
     const totalSales = toNumber(shiftSalesSum.gt(0) ? shiftSalesSum : fallbackSum);
     return this.save(user, {
       companyId: dto.companyId,
+      branchId: dto.branchId,
       outletId: dto.outletId,
+      shiftId: dto.shiftId,
+      cashierId: dto.cashierId,
       docDate: dto.docDate,
       posGrossSales: totalSales,
       returns: 0,

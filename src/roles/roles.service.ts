@@ -17,6 +17,9 @@ const DEFAULT_MODULES = [
   'salesRecon',
   'approvals',
   'masterData',
+  'businessConfig',
+  'numberSeries',
+  'screenAuth',
   'userManagement',
   'rolesPermissions',
   'notifications',
@@ -90,18 +93,21 @@ export class RolesService {
         },
       });
       await tx.rolePermission.createMany({
-        data: DEFAULT_MODULES.map((moduleKey) => ({
-          roleId: created.id,
-          moduleKey,
-          canRead: true,
-          canCreate: false,
-          canUpdate: false,
-          canDelete: false,
-          canApprove: false,
-          canUnblock: false,
-          createUserId: actor.id,
-          updateUserId: actor.id,
-        })),
+        data: DEFAULT_MODULES.map((moduleKey) => {
+          const supplied = dto.permissions?.[moduleKey];
+          return {
+            roleId: created.id,
+            moduleKey,
+            canRead: supplied ? Boolean(supplied.read) : true,
+            canCreate: supplied ? Boolean(supplied.create) : false,
+            canUpdate: supplied ? Boolean(supplied.update) : false,
+            canDelete: supplied ? Boolean(supplied.delete) : false,
+            canApprove: supplied ? Boolean(supplied.approve) : false,
+            canUnblock: supplied ? Boolean(supplied.unblock) : false,
+            createUserId: actor.id,
+            updateUserId: actor.id,
+          };
+        }),
       });
       if (this.changeLogService) {
         await this.changeLogService.logCreate({

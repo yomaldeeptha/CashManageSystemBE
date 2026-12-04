@@ -36,6 +36,7 @@ import {
   CreatePettyCashRequestDto,
   CreatePettyCashReturnDto,
   FloatVoucherInputDto,
+  PostBillReturnDto,
 } from './dto/petty-cash.dto';
 
 @Injectable()
@@ -73,6 +74,36 @@ export class PettyCashService {
     return c;
   }
 
+  private async getPettyCashAllowedCurrencies(): Promise<string[] | null> {
+    if (!this.prisma.businessConfig?.findFirst) {
+      return null;
+    }
+    const cfg = await this.prisma.businessConfig.findFirst({ orderBy: { id: 'asc' } });
+    if (!cfg) return ['MVR'];
+    const list = Array.isArray(cfg.pettyCashAllowedCurrencies) && cfg.pettyCashAllowedCurrencies.length > 0
+      ? cfg.pettyCashAllowedCurrencies.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean)
+      : ['MVR'];
+    return list;
+  }
+
+  private computeAdvanceSettlementCategory(a: {
+    status: string;
+    settledAmount: unknown;
+    refundAmount: unknown;
+    balanceDue: unknown;
+  }): 'Pending' | 'Half Settled' | 'Fully Settled' {
+    const settled = toNumber(a.settledAmount as string);
+    const refunded = toNumber(a.refundAmount as string);
+    const due = toNumber(a.balanceDue as string);
+    if (a.status === 'Settled' || due <= 0.009) {
+      return 'Fully Settled';
+    }
+    if (settled + refunded > 0.009) {
+      return 'Half Settled';
+    }
+    return 'Pending';
+  }
+
   // ============================================================================
   // P1: PETTY CASH REQUESTS
   // ============================================================================
@@ -84,6 +115,7 @@ export class PettyCashService {
         branch: true;
         outlet: true;
         department: true;
+        segment: true;
         requestedBy: true;
         expenseCategory: true;
         currency: true;
@@ -116,6 +148,24 @@ export class PettyCashService {
       available: 0,
     };
 
+    const reqAmt = toNumber(r.requestAmount);
+    const apprAmt = r.approvedAmount !== null ? toNumber(r.approvedAmount) : null;
+    const paidAmt = toNumber(r.paidAmount);
+    const effectiveCap = apprAmt !== null ? apprAmt : reqAmt;
+    const balanceAmount = Math.max(0, Number((effectiveCap - paidAmt).toFixed(2)));
+    let paymentStatus = 'Awaiting Approval';
+    if (r.status === 'Rejected' || r.status === 'Cancelled') {
+      paymentStatus = r.status;
+    } else if (r.status === 'Settled') {
+      paymentStatus = 'Settled';
+    } else if (r.status === 'Paid' || (r.status === 'Approved' && balanceAmount <= 0.009 && paidAmt > 0)) {
+      paymentStatus = 'Paid';
+    } else if (r.status === 'Approved' && paidAmt > 0 && balanceAmount > 0.009) {
+      paymentStatus = 'Partially Paid';
+    } else if (r.status === 'Approved') {
+      paymentStatus = 'Pending Payment';
+    }
+
     return {
       id: r.id,
       requestId: r.requestId,
@@ -128,6 +178,8 @@ export class PettyCashService {
       outlet: r.outlet?.name || '',
       departmentId: r.departmentId,
       department: r.department.name,
+      segmentId: r.segmentId ?? null,
+      segment: r.segment?.name || r.segmentName || '',
       requestedById: r.requestedById,
       requestedBy: r.requestedBy.name,
       createdById: r.createdById ?? r.createUserId ?? null,
@@ -137,11 +189,13 @@ export class PettyCashService {
       expenseCategory: r.expenseCategory.name,
       currencyId: r.currencyId,
       currency: r.currency.code,
-      requestAmount: toNumber(r.requestAmount),
+      requestAmount: reqAmt,
       baseCurrency: r.baseCurrencyCode,
       baseAmount: toNumber(r.baseAmount),
-      approvedAmount: r.approvedAmount !== null ? toNumber(r.approvedAmount) : null,
-      paidAmount: toNumber(r.paidAmount),
+      approvedAmount: apprAmt,
+      paidAmount: paidAmt,
+      balanceAmount,
+      paymentStatus,
       settledAmount: toNumber(r.settledAmount),
       refundAmount: toNumber(r.refundAmount),
       settledDate: formatIsoDate(r.settledDate),
@@ -192,8 +246,17 @@ export class PettyCashService {
     if (query?.category && query.category !== 'all') {
       where.expenseCategory = { name: { equals: query.category, mode: 'insensitive' } };
     }
-    if (query?.status && query.status !== 'all') {
-      where.status = { equals: query.status, mode: 'insensitive' };
+    const statusFilter = query?.status ? query.status.trim().toLowerCase() : 'all';
+    if (statusFilter && statusFilter !== 'all') {
+      if (statusFilter === 'pending') {
+        where.status = { in: ['Draft', 'Submitted', 'Pending', 'In Review', 'Approved'] };
+      } else if (statusFilter === 'approved') {
+        where.status = { in: ['Approved', 'Paid', 'Settled'] };
+      } else if (statusFilter === 'rejected') {
+        where.status = { in: ['Rejected', 'Cancelled'] };
+      } else {
+        where.status = { equals: query!.status, mode: 'insensitive' };
+      }
     }
     if (query?.search) {
       where.OR = [
@@ -201,6 +264,7 @@ export class PettyCashService {
         { purpose: { contains: query.search, mode: 'insensitive' } },
         { requestedBy: { name: { contains: query.search, mode: 'insensitive' } } },
         { department: { name: { contains: query.search, mode: 'insensitive' } } },
+        { segmentName: { contains: query.search, mode: 'insensitive' } },
       ];
     }
 
@@ -212,6 +276,7 @@ export class PettyCashService {
           branch: true,
           outlet: true,
           department: true,
+          segment: true,
           requestedBy: true,
           expenseCategory: true,
           currency: true,
@@ -264,7 +329,7 @@ export class PettyCashService {
       logById.set(l.entityId, bucket);
     }
 
-    return Promise.all(
+    const serialized = await Promise.all(
       rows.map((r) =>
         this.serializeRequest(r, budgetMap, {
           attachments: attById.get(r.id) || [],
@@ -272,6 +337,14 @@ export class PettyCashService {
         }),
       ),
     );
+    if (statusFilter === 'pending') {
+      return serialized.filter(
+        (r) =>
+          ['Draft', 'Submitted', 'Pending', 'In Review'].includes(r.status) ||
+          (r.status === 'Approved' && r.balanceAmount > 0.009),
+      );
+    }
+    return serialized;
   }
 
   async createRequest(user: AuthenticatedUser, dto: CreatePettyCashRequestDto) {
@@ -280,15 +353,23 @@ export class PettyCashService {
       branchId: dto.branchId,
       outletId: dto.outletId,
     });
-    const [dept, emp, expCat, cur] = await Promise.all([
+    const [dept, emp, expCat, cur, seg] = await Promise.all([
       this.prisma.department.findUnique({ where: { id: dto.departmentId } }),
       this.prisma.employee.findUnique({ where: { id: dto.requestedById } }),
       this.prisma.expenseCategory.findUnique({ where: { id: dto.expenseCategoryId } }),
-      this.resolveCurrency(dto.currencyId, dto.currency),
+      this.resolveCurrency(dto.currencyId, dto.currency || 'MVR'),
+      dto.segmentId
+        ? this.prisma.segment.findUnique({ where: { id: dto.segmentId } })
+        : dto.segment
+          ? this.prisma.segment.findFirst({ where: { name: { equals: dto.segment.trim(), mode: 'insensitive' } } })
+          : Promise.resolve(null),
     ]);
     if (!dept) throw new BadRequestException(`Department ID ${dto.departmentId} does not exist.`);
     if (!emp) throw new BadRequestException(`Employee ID ${dto.requestedById} does not exist.`);
     if (!expCat) throw new BadRequestException(`Expense Category ID ${dto.expenseCategoryId} does not exist.`);
+    if (cur.code !== 'MVR') {
+      throw new BadRequestException('Petty Cash Requests support MVR currency only.');
+    }
 
     const { baseCurrency, baseAmount } = await this.fxResolver.convertToBase(dto.requestAmount, cur.code);
     const status = dto.status === 'Draft' ? 'Draft' : 'Submitted';
@@ -311,6 +392,8 @@ export class PettyCashService {
           branchId: scope.branchId,
           outletId: scope.outletId,
           departmentId: dept.id,
+          segmentId: seg?.id || null,
+          segmentName: seg?.name || (dto.segment ? dto.segment.trim() : null),
           requestedById: emp.id,
           requesterTitle: dto.requesterTitle || `${emp.name} (${emp.empNo}) - ${emp.designation}`,
           expenseCategoryId: expCat.id,
@@ -373,6 +456,118 @@ export class PettyCashService {
 
     const list = await this.listRequests(user);
     return list.find((r) => r.id === createdId);
+  }
+
+  async updateRequest(user: AuthenticatedUser, id: number, dto: CreatePettyCashRequestDto) {
+    const existing = await this.prisma.pettyCashRequest.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException(`Petty Cash Request #${id} not found.`);
+    await assertEntityScope(this.prisma, user, existing);
+    if (!['Draft', 'Rejected'].includes(existing.status)) {
+      throw new BadRequestException(
+        `Only Draft or Rejected Petty Cash Requests can be edited (current: "${existing.status}").`,
+      );
+    }
+
+    const scope = await assertEntityScope(this.prisma, user, {
+      companyId: dto.companyId,
+      branchId: dto.branchId,
+      outletId: dto.outletId,
+    });
+    const [dept, emp, expCat, cur, seg] = await Promise.all([
+      this.prisma.department.findUnique({ where: { id: dto.departmentId } }),
+      this.prisma.employee.findUnique({ where: { id: dto.requestedById } }),
+      this.prisma.expenseCategory.findUnique({ where: { id: dto.expenseCategoryId } }),
+      this.resolveCurrency(dto.currencyId, dto.currency || 'MVR'),
+      dto.segmentId
+        ? this.prisma.segment.findUnique({ where: { id: dto.segmentId } })
+        : dto.segment
+          ? this.prisma.segment.findFirst({ where: { name: { equals: dto.segment.trim(), mode: 'insensitive' } } })
+          : Promise.resolve(null),
+    ]);
+    if (!dept) throw new BadRequestException(`Department ID ${dto.departmentId} does not exist.`);
+    if (!emp) throw new BadRequestException(`Employee ID ${dto.requestedById} does not exist.`);
+    if (!expCat) throw new BadRequestException(`Expense Category ID ${dto.expenseCategoryId} does not exist.`);
+    if (cur.code !== 'MVR') {
+      throw new BadRequestException('Petty Cash Requests support MVR currency only.');
+    }
+
+    const { baseCurrency, baseAmount } = await this.fxResolver.convertToBase(dto.requestAmount, cur.code);
+    const nextStatus = dto.status === 'Submitted' ? 'Submitted' : 'Draft';
+
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.pettyCashRequest.update({
+        where: { id },
+        data: {
+          requestDate: parseDateOnly(dto.requestDate),
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          departmentId: dept.id,
+          segmentId: seg?.id || null,
+          segmentName: seg?.name || (dto.segment ? dto.segment.trim() : null),
+          requestedById: emp.id,
+          requesterTitle: dto.requesterTitle || `${emp.name} (${emp.empNo}) - ${emp.designation}`,
+          expenseCategoryId: expCat.id,
+          currencyId: cur.id,
+          requestAmount: toPrismaDecimal(dto.requestAmount),
+          baseCurrencyCode: baseCurrency,
+          baseAmount: toPrismaDecimal(baseAmount),
+          purpose: dto.purpose.trim(),
+          remark: dto.remark ?? '',
+          status: nextStatus,
+          updateUserId: user.id,
+        },
+      });
+
+      if (this.changeLogService) {
+        await this.changeLogService.logUpdate({
+          tableName: 'PettyCashRequest',
+          recordId: id,
+          recordCode: updated.requestId,
+          oldValues: existing,
+          newValues: updated,
+          actor: user,
+          tx,
+        });
+      }
+
+      if (nextStatus === 'Submitted') {
+        await this.approvalsService.initiateApproval({
+          entityType: 'petty_cash_request',
+          documentKey: 'pettyCashAdvance',
+          entityId: id,
+          docNo: updated.requestId,
+          title: `Advance: ${updated.purpose.slice(0, 80)}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(baseAmount),
+          baseCurrencyCode: baseCurrency,
+          tx,
+        });
+      }
+
+      await this.auditService.log({
+        entityType: 'petty_cash_request',
+        entityId: id,
+        docNo: updated.requestId,
+        action: nextStatus === 'Submitted' ? 'UPDATE_AND_SUBMIT' : 'UPDATE_DRAFT',
+        step:
+          nextStatus === 'Submitted'
+            ? 'Updated & Submitted Petty Cash Request for Approval'
+            : 'Updated Petty Cash Request Draft',
+        fromStatus: existing.status,
+        toStatus: nextStatus,
+        performedById: user.id,
+        performedByName: user.fullName,
+        remarks: dto.remark || null,
+        tx,
+      });
+    });
+
+    const list = await this.listRequests(user);
+    return list.find((r) => r.id === id);
   }
 
   async submitRequest(user: AuthenticatedUser, id: number) {
@@ -462,14 +657,16 @@ export class PettyCashService {
       },
     );
 
-    if (body?.approvedAmount !== undefined) {
-      await this.prisma.$transaction(async (tx) => {
-        const currentReq = await tx.pettyCashRequest.findUnique({ where: { id } });
+    const resolvedApprovedAmount =
+      body?.approvedAmount !== undefined ? body.approvedAmount : toNumber(req.requestAmount);
+    await this.prisma.$transaction(async (tx) => {
+      const currentReq = await tx.pettyCashRequest.findUnique({ where: { id } });
+      if (currentReq && (body?.approvedAmount !== undefined || currentReq.approvedAmount === null)) {
         const next = await tx.pettyCashRequest.update({
           where: { id },
-          data: { approvedAmount: toPrismaDecimal(body.approvedAmount!), updateUserId: user.id },
+          data: { approvedAmount: toPrismaDecimal(resolvedApprovedAmount), updateUserId: user.id },
         });
-        if (this.changeLogService && currentReq) {
+        if (this.changeLogService) {
           await this.changeLogService.logUpdate({
             tableName: 'PettyCashRequest',
             recordId: id,
@@ -480,8 +677,8 @@ export class PettyCashService {
             tx,
           });
         }
-      });
-    }
+      }
+    });
 
     return decisionResult;
   }
@@ -559,7 +756,7 @@ export class PettyCashService {
 
   async listAdvances(
     user: AuthenticatedUser,
-    query?: { companyId?: number; outletId?: string; category?: string; search?: string },
+    query?: { companyId?: number; outletId?: string; category?: string; settlementStatus?: string; search?: string },
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
     const canSeeHiddenApproved = this.isApproverRole(user);
@@ -588,40 +785,65 @@ export class PettyCashService {
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((a) => ({
-      id: a.id,
-      docNo: a.docNo,
-      docDate: formatIsoDate(a.docDate),
-      requestId: a.requestId,
-      reqNoDate: a.requestRefLabel || (a.request ? `${a.request.requestId} / ${formatIsoDate(a.request.requestDate)}` : ''),
-      companyId: a.companyId,
-      company: a.company.name,
-      branchId: a.branchId,
-      branch: a.branch.name,
-      outletId: a.outletId,
-      outlet: a.outlet?.name || '',
-      requester: a.requesterName,
-      employeeNo: a.employeeNo,
-      department: a.departmentName,
-      expenseCategory: a.expenseCategory,
-      requestedAmount: toNumber(a.requestedAmount),
-      approvedAmount: canSeeHiddenApproved ? toNumber(a.approvedAmount) : null,
-      amountPaid: toNumber(a.amountPaid),
-      settledAmount: toNumber(a.settledAmount),
-      refundAmount: toNumber(a.refundAmount),
-      refundDate: formatIsoDate(a.refundDate),
-      balanceDue: toNumber(a.balanceDue),
-      paymentType: a.paymentType,
-      bankOrCash: a.bankOrCashAccount,
-      currency: a.currency.code,
-      exRate: toNumber(a.exRate, 6),
-      baseCurrency: a.baseCurrencyCode,
-      baseAmountPaid: toNumber(a.baseAmountPaid),
-      amountInWords: a.amountInWords || '',
-      narration: a.narration || '',
-      settledStatus: a.settledStatus,
-      status: a.status,
-    }));
+    const mapped = rows.map((a) => {
+      const settlementCategory = this.computeAdvanceSettlementCategory(a);
+      return {
+        id: a.id,
+        docNo: a.docNo,
+        docDate: formatIsoDate(a.docDate),
+        requestId: a.requestId,
+        reqNoDate: a.requestRefLabel || (a.request ? `${a.request.requestId} / ${formatIsoDate(a.request.requestDate)}` : ''),
+        companyId: a.companyId,
+        company: a.company.name,
+        branchId: a.branchId,
+        branch: a.branch.name,
+        outletId: a.outletId,
+        outlet: a.outlet?.name || '',
+        requesterId: a.requesterId ?? null,
+        requester: a.requesterName,
+        employeeNo: a.employeeNo,
+        departmentId: a.departmentId ?? null,
+        department: a.departmentName,
+        expenseCategoryId: a.expenseCategoryId ?? null,
+        expenseCategory: a.expenseCategory,
+        requestedAmount: toNumber(a.requestedAmount),
+        approvedAmount: canSeeHiddenApproved ? toNumber(a.approvedAmount) : null,
+        amountPaid: toNumber(a.amountPaid),
+        settledAmount: toNumber(a.settledAmount),
+        refundAmount: toNumber(a.refundAmount),
+        refundDate: formatIsoDate(a.refundDate),
+        balanceDue: toNumber(a.balanceDue),
+        paymentType: a.paymentType,
+        floatAccountId: a.floatAccountId ?? null,
+        bankOrCash: a.bankOrCashAccount,
+        currency: a.currency.code,
+        exRate: toNumber(a.exRate, 6),
+        baseCurrency: a.baseCurrencyCode,
+        baseAmountPaid: toNumber(a.baseAmountPaid),
+        amountInWords: a.amountInWords || '',
+        narration: a.narration || '',
+        settledStatus: a.settledStatus,
+        settlementCategory,
+        status: a.status,
+      };
+    });
+
+    const stFilter = query?.settlementStatus ? query.settlementStatus.trim().toLowerCase() : 'all';
+    if (stFilter === 'pending') {
+      return mapped.filter((a) => a.settlementCategory === 'Pending');
+    }
+    if (stFilter === 'half_settled' || stFilter === 'half settled') {
+      return mapped.filter((a) => a.settlementCategory === 'Half Settled');
+    }
+    if (stFilter === 'fully_settled' || stFilter === 'fully settled') {
+      return mapped.filter((a) => a.settlementCategory === 'Fully Settled');
+    }
+    if (stFilter === 'pending_and_half') {
+      return mapped.filter(
+        (a) => a.settlementCategory === 'Pending' || a.settlementCategory === 'Half Settled',
+      );
+    }
+    return mapped;
   }
 
   async createAdvance(user: AuthenticatedUser, dto: CreatePettyCashAdvanceDto) {
@@ -630,7 +852,13 @@ export class PettyCashService {
       branchId: dto.branchId,
       outletId: dto.outletId,
     });
-    const cur = await this.resolveCurrency(undefined, dto.currency);
+    const cur = await this.resolveCurrency(undefined, dto.currency || 'MVR');
+    const allowedCurrencies = await this.getPettyCashAllowedCurrencies();
+    if (allowedCurrencies && !allowedCurrencies.includes(cur.code)) {
+      throw new BadRequestException(
+        `Currency "${cur.code}" is not activated for Petty Cash. Activate it under Business Configuration → Currency Configuration (active: ${allowedCurrencies.join(', ')}).`,
+      );
+    }
     const { baseCurrency, rate, baseAmount } = await this.fxResolver.convertToBase(dto.amountPaid, cur.code);
 
     const createdId = await this.prisma.$transaction(async (tx) => {
@@ -764,7 +992,7 @@ export class PettyCashService {
           baseAmountPaid: toPrismaDecimal(baseAmount),
           amountInWords: dto.amountInWords || null,
           narration: dto.narration || '',
-          settledStatus: 'Unsettled (Active Advance)',
+          settledStatus: 'Pending',
           status: dto.status || 'Paid',
           createdById: user.id,
           createUserId: user.id,
@@ -784,11 +1012,14 @@ export class PettyCashService {
       }
 
       if (linkedReq) {
+        const nextPaidTotal = toDecimal(linkedReq.paidAmount).plus(toDecimal(dto.amountPaid));
+        const approvedCap = toDecimal(linkedReq.approvedAmount ?? linkedReq.requestAmount);
+        const fullyPaid = nextPaidTotal.gte(approvedCap.minus(0.01));
         const nextReq = await tx.pettyCashRequest.update({
           where: { id: linkedReq.id },
           data: {
-            paidAmount: toPrismaDecimal(toDecimal(linkedReq.paidAmount).plus(toDecimal(dto.amountPaid))),
-            status: 'Paid',
+            paidAmount: toPrismaDecimal(nextPaidTotal),
+            status: fullyPaid ? 'Paid' : 'Approved',
             updateUserId: user.id,
           },
         });
@@ -863,7 +1094,7 @@ export class PettyCashService {
 
   async listBillSubmissions(
     user: AuthenticatedUser,
-    query?: { companyId?: number; outletId?: string; submissionType?: string; search?: string },
+    query?: { companyId?: number; outletId?: string; submissionType?: string; view?: string; search?: string },
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
     const where: Prisma.PettyCashBillSubmissionWhereInput = {};
@@ -873,7 +1104,16 @@ export class PettyCashService {
       { companyId: query?.companyId, outletId: query?.outletId },
       { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
     );
-    if (query?.submissionType && query.submissionType !== 'all') {
+    const viewFilter = query?.view ? query.view.trim().toLowerCase() : '';
+    if (viewFilter === 'direct') {
+      where.submissionType = { equals: 'Direct', mode: 'insensitive' };
+    } else if (viewFilter === 'advance') {
+      where.submissionType = { equals: 'Advance Settlement Direct', mode: 'insensitive' };
+    } else if (viewFilter === 'pending_approval') {
+      where.status = {
+        in: ['Pending Verification', 'Pending Approval', 'Submitted', 'Draft / Pending', 'Draft'],
+      };
+    } else if (query?.submissionType && query.submissionType !== 'all') {
       where.submissionType = { equals: query.submissionType, mode: 'insensitive' };
     }
     if (query?.search) {
@@ -891,68 +1131,108 @@ export class PettyCashService {
         outlet: true,
         request: true,
         advance: true,
-        lines: { include: { currency: true } },
+        lines: { include: { currency: true, vendor: true } },
         adjustments: true,
+        returns: { orderBy: { id: 'desc' } },
       },
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((b) => ({
-      id: b.id,
-      docNo: b.docNo,
-      docDate: formatIsoDate(b.docDate),
-      companyId: b.companyId,
-      company: b.company.name,
-      branchId: b.branchId,
-      branch: b.branch.name,
-      outletId: b.outletId,
-      outlet: b.outlet?.name || '',
-      department: b.departmentName,
-      employeeName: b.employeeName,
-      employeeId: b.employeeNo,
-      submissionType: b.submissionType,
-      requestId: b.requestId,
-      pettyCashRequestNo: b.request?.requestId || 'N/A (Direct Bill)',
-      advanceId: b.advanceId,
-      pettyVoucherNo: b.advance?.docNo || 'DIR-EXP',
-      baseCurrency: b.baseCurrencyCode,
-      totalAdvanceBalance: toNumber(b.totalAdvanceBalance),
-      advanceAmount: toNumber(b.totalAdvanceBalance),
-      totalBillAmount: toNumber(b.totalBillAmount),
-      taxTotal: toNumber(b.taxTotal),
-      balanceToReturn: toNumber(b.balanceToReturn),
-      dueDays: b.dueDays,
-      cashierNotified: b.cashierNotified,
-      approverAction: b.approverAction,
-      approverRemark: b.approverRemark || '',
-      status: b.status,
-      expenseItems: b.lines.map((l) => ({
-        id: l.id,
-        billDate: formatIsoDate(l.billDate),
-        billNo: l.billNo,
-        supplier: l.supplierName,
-        expenseCategory: l.expenseCategoryName,
-        location: l.location || '',
-        description: l.description,
-        currency: l.currency.code,
-        amount: toNumber(l.amount),
-        exRate: toNumber(l.exRate, 6),
-        baseAmount: toNumber(l.baseAmount),
-        taxRate: toNumber(l.taxRate),
-        tax: toNumber(l.taxAmount),
-        attachmentName: l.attachmentName || '',
-      })),
-      adjustments: b.adjustments.map((adj) => ({
-        id: adj.id,
-        paymentNo: adj.paymentNo,
-        paymentDate: formatIsoDate(adj.paymentDate),
-        balanceAmount: toNumber(adj.balanceAmount),
-        adjustedAmount: toNumber(adj.adjustedAmount),
-        adjustedAmountLocal: toNumber(adj.adjustedAmountLocal),
-        localCurrencyCode: adj.localCurrencyCode,
-        remark: adj.remark || '',
-      })),
-    }));
+    return rows.map((b) => {
+      const linkedRet = b.returns?.[0] || null;
+      const totalBillAmount = toNumber(b.totalBillAmount);
+      const totalAdvanceBalance = toNumber(b.totalAdvanceBalance);
+      const storedAdvSettle = toNumber(b.totalAdvanceSettlement);
+      const totalAdvanceSettlement =
+        storedAdvSettle > 0
+          ? storedAdvSettle
+          : b.submissionType === 'Advance Settlement Direct'
+            ? Math.min(totalAdvanceBalance, totalBillAmount)
+            : 0;
+      const returnAmount = toNumber(b.returnAmount) || (linkedRet ? toNumber(linkedRet.returnAmount) : 0);
+      const remainingAmount =
+        toNumber(b.remainingAmount) ||
+        Math.max(0, Number((totalAdvanceBalance - totalAdvanceSettlement - returnAmount).toFixed(2)));
+
+      return {
+        id: b.id,
+        docNo: b.docNo,
+        docDate: formatIsoDate(b.docDate),
+        companyId: b.companyId,
+        company: b.company.name,
+        branchId: b.branchId,
+        branch: b.branch.name,
+        outletId: b.outletId,
+        outlet: b.outlet?.name || '',
+        departmentId: b.departmentId ?? null,
+        department: b.departmentName,
+        employeeDbId: b.employeeId ?? null,
+        employeeName: b.employeeName,
+        employeeId: b.employeeNo,
+        submissionType: b.submissionType,
+        requestId: b.requestId,
+        pettyCashRequestNo: b.request?.requestId || 'N/A (Direct Bill)',
+        advanceId: b.advanceId,
+        pettyVoucherNo: b.advance?.docNo || 'DIR-EXP',
+        baseCurrency: b.baseCurrencyCode || 'MVR',
+        totalAdvanceBalance,
+        advanceAmount: totalAdvanceBalance,
+        totalBillAmount,
+        totalAdvanceSettlement,
+        remainingAmount,
+        returnAmount,
+        autoAdjustedBillId: b.autoAdjustedBillId ?? null,
+        autoAdjustedBillNo: b.autoAdjustedBillNo || null,
+        taxTotal: toNumber(b.taxTotal),
+        balanceToReturn: toNumber(b.balanceToReturn),
+        dueDays: b.dueDays,
+        cashierNotified: b.cashierNotified,
+        approverAction: b.approverAction,
+        approverRemark: b.approverRemark || '',
+        status: b.status,
+        linkedReturn: linkedRet
+          ? {
+              id: linkedRet.id,
+              docNo: linkedRet.docNo,
+              docDate: formatIsoDate(linkedRet.docDate),
+              returnAmount: toNumber(linkedRet.returnAmount),
+              status: linkedRet.status,
+            }
+          : null,
+        expenseItems: b.lines.map((l) => ({
+          id: l.id,
+          billDate: formatIsoDate(l.billDate),
+          billNo: l.billNo,
+          vendorId: l.vendorId ?? null,
+          supplier: l.supplierName,
+          supplierGstNo: l.supplierGstNo || l.vendor?.taxId || '',
+          expenseCategoryId: l.expenseCategoryId ?? null,
+          expenseCategory: l.expenseCategoryName,
+          location: l.location || '',
+          description: l.description,
+          currency: l.currency.code,
+          amount: toNumber(l.amount),
+          exRate: toNumber(l.exRate, 6),
+          baseAmount: toNumber(l.baseAmount),
+          taxRate: toNumber(l.taxRate),
+          tax: toNumber(l.taxAmount),
+          attachmentName: l.attachmentName || '',
+        })),
+        adjustments: b.adjustments.map((adj) => ({
+          id: adj.id,
+          paymentNo: adj.paymentNo,
+          paymentDate: formatIsoDate(adj.paymentDate),
+          balanceAmount: toNumber(adj.balanceAmount),
+          adjustedAmount: toNumber(adj.adjustedAmount),
+          returnAmount: toNumber(adj.returnAmount),
+          remainingAmount: toNumber(adj.remainingAmount),
+          autoAdjustedToBillNo: adj.autoAdjustedToBillNo || '',
+          adjustedAmountLocal: toNumber(adj.adjustedAmountLocal),
+          localCurrencyCode: adj.localCurrencyCode,
+          remark: adj.remark || '',
+        })),
+      };
+    });
   }
 
   async createBillSubmission(user: AuthenticatedUser, dto: CreateBillSubmissionDto) {
@@ -966,7 +1246,8 @@ export class PettyCashService {
     }
 
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
-    const localRate = await this.fxResolver.resolveRate(baseInfo.code, baseInfo.operationalCurrency);
+    const mvrCurrency = await this.resolveCurrency(undefined, 'MVR');
+    const localRate = await this.fxResolver.resolveRate('MVR', baseInfo.operationalCurrency || 'MVR');
 
     const advance = dto.advanceId
       ? await this.prisma.pettyCashAdvance.findUnique({ where: { id: dto.advanceId } })
@@ -984,7 +1265,9 @@ export class PettyCashService {
     const preparedLines: Array<{
       billDate: Date;
       billNo: string;
+      vendorId: number | null;
       supplierName: string;
+      supplierGstNo: string | null;
       expenseCategoryId: number | null;
       expenseCategoryName: string;
       location: string;
@@ -999,33 +1282,77 @@ export class PettyCashService {
     }> = [];
 
     for (const item of dto.expenseItems) {
-      const cur = await this.resolveCurrency(undefined, item.currency || baseInfo.code);
-      const { rate, baseAmount } = await this.fxResolver.convertToBase(item.amount, cur.code);
+      const requestedCode = (item.currency || 'MVR').trim().toUpperCase();
+      if (requestedCode !== 'MVR') {
+        throw new BadRequestException('Bill Submission Transaction supports MVR currency only.');
+      }
+      const lineAmount = roundMoney(toDecimal(item.amount), baseInfo.decimalPrecision, baseInfo.roundingMethod);
       const taxRate = item.taxRate !== undefined ? toDecimal(item.taxRate) : baseInfo.pettyCashGstRate;
-      const taxAmount = roundMoney(baseAmount.times(taxRate).div(100), baseInfo.decimalPrecision, baseInfo.roundingMethod);
-      totalBillBase = totalBillBase.plus(baseAmount);
+      const taxAmount = roundMoney(lineAmount.times(taxRate).div(100), baseInfo.decimalPrecision, baseInfo.roundingMethod);
+      totalBillBase = totalBillBase.plus(lineAmount);
       totalTaxBase = totalTaxBase.plus(taxAmount);
+
+      let matchedVendor = null;
+      if (item.vendorId && this.prisma.vendor?.findUnique) {
+        matchedVendor = await this.prisma.vendor.findUnique({ where: { id: item.vendorId } });
+      } else if (item.supplier && this.prisma.vendor?.findFirst) {
+        matchedVendor = await this.prisma.vendor.findFirst({
+          where: { name: { equals: item.supplier.trim(), mode: 'insensitive' } },
+        });
+      }
 
       preparedLines.push({
         billDate: parseDateOnly(item.billDate),
         billNo: item.billNo.trim(),
-        supplierName: item.supplier.trim(),
+        vendorId: matchedVendor?.id || item.vendorId || null,
+        supplierName: matchedVendor?.name || item.supplier.trim(),
+        supplierGstNo: (item.supplierGstNo || matchedVendor?.taxId || '').trim() || null,
         expenseCategoryId: item.expenseCategoryId || null,
         expenseCategoryName: item.expenseCategory || 'General Expense',
         location: item.location || '',
         description: item.description.trim(),
-        currencyId: cur.id,
-        amount: toDecimal(item.amount),
-        rate,
-        baseAmount,
+        currencyId: mvrCurrency.id,
+        amount: lineAmount,
+        rate: new Decimal(1),
+        baseAmount: lineAmount,
         taxRate,
         taxAmount,
         attachmentName: item.attachmentName || null,
       });
     }
 
-    const balance = roundMoney(advanceBalanceBase.minus(totalBillBase));
-    const returnAmount = dto.submissionType === 'Advance Settlement Direct' && balance.gt(0) ? balance : new Decimal(0);
+    const isAdvanceMode = dto.submissionType === 'Advance Settlement Direct';
+    const rawAdjTotal =
+      dto.adjustments && dto.adjustments.length > 0
+        ? dto.adjustments.reduce((acc, a) => acc.plus(toDecimal(a.adjustedAmount || 0)), new Decimal(0))
+        : dto.totalAdvanceSettlement !== undefined
+          ? toDecimal(dto.totalAdvanceSettlement)
+          : isAdvanceMode
+            ? Decimal.min(advanceBalanceBase, totalBillBase)
+            : new Decimal(0);
+    const totalAdvanceSettlement = isAdvanceMode
+      ? roundMoney(Decimal.max(0, Decimal.min(advanceBalanceBase, rawAdjTotal)))
+      : new Decimal(0);
+
+    const unsettledAfterAdvance = isAdvanceMode
+      ? roundMoney(Decimal.max(0, advanceBalanceBase.minus(totalAdvanceSettlement)))
+      : new Decimal(0);
+
+    const rawReturnFromAdj =
+      dto.adjustments && dto.adjustments.some((a) => a.returnAmount !== undefined)
+        ? dto.adjustments.reduce((acc, a) => acc.plus(toDecimal(a.returnAmount || 0)), new Decimal(0))
+        : toDecimal(dto.returnAmount || 0);
+    const enteredReturnAmount = isAdvanceMode ? roundMoney(Decimal.max(0, rawReturnFromAdj)) : new Decimal(0);
+
+    if (isAdvanceMode && enteredReturnAmount.gt(unsettledAfterAdvance.plus(0.009))) {
+      throw new BadRequestException(
+        `Return Amount (MVR ${toNumber(enteredReturnAmount).toFixed(2)}) cannot exceed remaining advance balance after settlement (MVR ${toNumber(unsettledAfterAdvance).toFixed(2)}).`,
+      );
+    }
+
+    const initialRemaining = isAdvanceMode
+      ? roundMoney(Decimal.max(0, unsettledAfterAdvance.minus(enteredReturnAmount)))
+      : new Decimal(0);
 
     const createdId = await this.prisma.$transaction(async (tx) => {
       const docNo =
@@ -1036,6 +1363,64 @@ export class PettyCashService {
             tx,
             fallbackPrefix: 'BSUB-2026-',
           });
+
+      let finalTotalAdvanceSettlement = totalAdvanceSettlement;
+      let finalRemaining = initialRemaining;
+      let autoAdjustedBillId: number | null = null;
+      let autoAdjustedBillNo: string | null = null;
+      let autoAdjustedApplied = new Decimal(0);
+
+      // Case B: No Return Amount entered & remaining balance > 0 -> automatically adjust against another outstanding bill
+      if (isAdvanceMode && enteredReturnAmount.eq(0) && initialRemaining.gt(0)) {
+        const candidateBills = dto.adjustAgainstBillId
+          ? await tx.pettyCashBillSubmission.findMany({
+              where: {
+                id: dto.adjustAgainstBillId,
+                companyId: scope.companyId,
+                status: { notIn: ['Rejected', 'Cancelled'] },
+              },
+            })
+          : await tx.pettyCashBillSubmission.findMany({
+              where: {
+                companyId: scope.companyId,
+                status: { notIn: ['Rejected', 'Cancelled'] },
+                ...(dto.employeeId
+                  ? { employeeId: dto.employeeId }
+                  : { employeeName: { equals: dto.employeeName.trim(), mode: 'insensitive' } }),
+              },
+              orderBy: { docDate: 'asc' },
+            });
+
+        const targetBill = candidateBills.find((cand) => {
+          const candOutstanding = toDecimal(cand.totalBillAmount).minus(toDecimal(cand.totalAdvanceSettlement));
+          return candOutstanding.gt(0.009);
+        });
+
+        if (targetBill) {
+          const targetOutstanding = roundMoney(
+            toDecimal(targetBill.totalBillAmount).minus(toDecimal(targetBill.totalAdvanceSettlement)),
+          );
+          autoAdjustedApplied = roundMoney(Decimal.min(initialRemaining, targetOutstanding));
+          if (autoAdjustedApplied.gt(0)) {
+            autoAdjustedBillId = targetBill.id;
+            autoAdjustedBillNo = targetBill.docNo;
+            finalTotalAdvanceSettlement = roundMoney(totalAdvanceSettlement.plus(autoAdjustedApplied));
+            finalRemaining = roundMoney(Decimal.max(0, initialRemaining.minus(autoAdjustedApplied)));
+
+            const nextTargetSettled = roundMoney(
+              toDecimal(targetBill.totalAdvanceSettlement).plus(autoAdjustedApplied),
+            );
+            await tx.pettyCashBillSubmission.update({
+              where: { id: targetBill.id },
+              data: {
+                totalAdvanceSettlement: toPrismaDecimal(nextTargetSettled),
+                approverRemark: `${targetBill.approverRemark ? `${targetBill.approverRemark} | ` : ''}Auto-adjusted MVR ${toNumber(autoAdjustedApplied).toFixed(2)} from ${docNo}`,
+                updateUserId: user.id,
+              },
+            });
+          }
+        }
+      }
 
       const sub = await tx.pettyCashBillSubmission.create({
         data: {
@@ -1052,11 +1437,16 @@ export class PettyCashService {
           submissionType: dto.submissionType,
           requestId: dto.requestId || advance?.requestId || null,
           advanceId: advance?.id || null,
-          baseCurrencyCode: baseInfo.code,
+          baseCurrencyCode: 'MVR',
           totalAdvanceBalance: toPrismaDecimal(advanceBalanceBase),
           totalBillAmount: toPrismaDecimal(totalBillBase),
+          totalAdvanceSettlement: toPrismaDecimal(finalTotalAdvanceSettlement),
+          remainingAmount: toPrismaDecimal(finalRemaining),
+          returnAmount: toPrismaDecimal(enteredReturnAmount),
+          autoAdjustedBillId,
+          autoAdjustedBillNo,
           taxTotal: toPrismaDecimal(totalTaxBase),
-          balanceToReturn: toPrismaDecimal(returnAmount),
+          balanceToReturn: toPrismaDecimal(enteredReturnAmount.gt(0) ? enteredReturnAmount : finalRemaining),
           dueDays: advance
             ? Math.max(0, Math.floor((Date.now() - advance.docDate.getTime()) / (1000 * 60 * 60 * 24)))
             : 0,
@@ -1084,7 +1474,9 @@ export class PettyCashService {
           billSubmissionId: sub.id,
           billDate: l.billDate,
           billNo: l.billNo,
+          vendorId: l.vendorId,
           supplierName: l.supplierName,
+          supplierGstNo: l.supplierGstNo,
           expenseCategoryId: l.expenseCategoryId,
           expenseCategoryName: l.expenseCategoryName,
           location: l.location,
@@ -1101,17 +1493,47 @@ export class PettyCashService {
 
       const adjustments =
         dto.adjustments && dto.adjustments.length > 0
-          ? dto.adjustments
+          ? dto.adjustments.map((a, idx) => ({
+              paymentNo: a.paymentNo,
+              paymentDate: a.paymentDate,
+              balanceAmount: a.balanceAmount,
+              adjustedAmount:
+                idx === 0 && autoAdjustedApplied.gt(0)
+                  ? toNumber(toDecimal(a.adjustedAmount || 0).plus(autoAdjustedApplied))
+                  : a.adjustedAmount,
+              returnAmount: a.returnAmount ?? (idx === 0 ? toNumber(enteredReturnAmount) : 0),
+              remainingAmount:
+                idx === 0
+                  ? toNumber(finalRemaining)
+                  : (a.remainingAmount ?? 0),
+              autoAdjustedToBillNo:
+                idx === 0 && autoAdjustedBillNo
+                  ? autoAdjustedBillNo
+                  : (a.autoAdjustedToBillNo || null),
+              remark:
+                idx === 0 && autoAdjustedBillNo
+                  ? `${a.remark ? `${a.remark} | ` : ''}Auto-adjusted MVR ${toNumber(autoAdjustedApplied).toFixed(2)} against ${autoAdjustedBillNo}`
+                  : a.remark || '',
+            }))
           : advance
             ? [
-              {
-                paymentNo: advance.docNo,
-                paymentDate: formatIsoDate(advance.docDate) || undefined,
-                balanceAmount: toNumber(advanceBalanceBase),
-                adjustedAmount: toNumber(totalBillBase),
-                remark: 'Auto-linked settlement adjustment',
-              },
-            ]
+                {
+                  paymentNo: advance.docNo,
+                  paymentDate: formatIsoDate(advance.docDate) || undefined,
+                  balanceAmount: toNumber(advanceBalanceBase),
+                  adjustedAmount: toNumber(finalTotalAdvanceSettlement),
+                  returnAmount: toNumber(enteredReturnAmount),
+                  remainingAmount: toNumber(finalRemaining),
+                  autoAdjustedToBillNo: autoAdjustedBillNo,
+                  remark: autoAdjustedBillNo
+                    ? `Auto-adjusted MVR ${toNumber(autoAdjustedApplied).toFixed(2)} against outstanding bill ${autoAdjustedBillNo}`
+                    : enteredReturnAmount.gt(0)
+                      ? `Return MVR ${toNumber(enteredReturnAmount).toFixed(2)} auto-posted to Return Transaction`
+                      : finalRemaining.gt(0)
+                        ? 'Remaining balance carried forward for adjustment against next outstanding bill'
+                        : 'Auto-linked settlement adjustment',
+                },
+              ]
             : [];
 
       if (adjustments.length > 0) {
@@ -1122,10 +1544,148 @@ export class PettyCashService {
             paymentDate: a.paymentDate ? parseDateOnly(a.paymentDate) : null,
             balanceAmount: toPrismaDecimal(a.balanceAmount),
             adjustedAmount: toPrismaDecimal(a.adjustedAmount),
+            returnAmount: toPrismaDecimal(a.returnAmount || 0),
+            remainingAmount: toPrismaDecimal(a.remainingAmount || 0),
+            autoAdjustedToBillNo: a.autoAdjustedToBillNo || null,
             adjustedAmountLocal: toPrismaDecimal(toDecimal(a.adjustedAmount).times(localRate)),
-            localCurrencyCode: baseInfo.operationalCurrency,
+            localCurrencyCode: 'MVR',
             remark: a.remark || '',
           })),
+        });
+      }
+
+      // Case A: User entered Return Amount > 0 -> automatically post linked Return Transaction
+      if (isAdvanceMode && enteredReturnAmount.gt(0)) {
+        const retDocNo = await this.numberSeries.allocateNextNumber('FRM-RET-CASH', {
+          branchId: scope.branchId,
+          tx,
+          fallbackPrefix: 'RET-2026-',
+        });
+        const { baseCurrency: retBaseCur, rate: retRate, baseAmount: retBaseAmt } =
+          await this.fxResolver.convertToBase(toNumber(enteredReturnAmount), 'MVR');
+
+        const ret = await tx.pettyCashReturn.create({
+          data: {
+            docNo: retDocNo,
+            docDate: parseDateOnly(dto.docDate),
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            requestId: sub.requestId,
+            advanceId: advance?.id || null,
+            billSubmissionId: sub.id,
+            departmentId: sub.departmentId,
+            departmentName: sub.departmentName,
+            requesterName: sub.employeeName,
+            employeeNo: sub.employeeNo,
+            receivedByName: user.fullName,
+            advanceAmount: toPrismaDecimal(advanceBalanceBase),
+            settledAmount: toPrismaDecimal(finalTotalAdvanceSettlement),
+            balance: toPrismaDecimal(unsettledAfterAdvance),
+            receiptType: dto.receiptType || 'Cash',
+            bankOrCashAccount: dto.bankOrCash || advance?.bankOrCashAccount || 'Treasury Counter Physical Vault',
+            returnAmount: toPrismaDecimal(enteredReturnAmount),
+            currencyId: mvrCurrency.id,
+            exRate: toPrismaRate(retRate),
+            baseCurrencyCode: retBaseCur,
+            baseReturnAmount: toPrismaDecimal(retBaseAmt),
+            narration: `Auto-posted unspent cash return from Bill Submission ${sub.docNo}.`,
+            status: 'Receipt Issued & Settled',
+            createdById: user.id,
+            createUserId: user.id,
+            updateUserId: user.id,
+          },
+        });
+
+        if (this.changeLogService) {
+          await this.changeLogService.logCreate({
+            tableName: 'PettyCashReturn',
+            recordId: ret.id,
+            recordCode: ret.docNo,
+            newValues: ret,
+            description: `Auto-posted Return Transaction ${ret.docNo} from Bill Submission ${sub.docNo}`,
+            actor: user,
+            tx,
+          });
+        }
+
+        if (advance?.floatAccountId) {
+          const floatBefore = await tx.floatAccount.findUnique({ where: { id: advance.floatAccountId } });
+          if (floatBefore && floatBefore.currencyId === mvrCurrency.id) {
+            await tx.floatAccount.update({
+              where: { id: advance.floatAccountId },
+              data: {
+                currentBalance: { increment: toPrismaDecimal(enteredReturnAmount) },
+                updateUserId: user.id,
+              },
+            });
+          }
+        }
+
+        if (advance) {
+          const nextRefund = toDecimal(advance.refundAmount).plus(enteredReturnAmount);
+          const nextDue = Decimal.max(
+            0,
+            toDecimal(advance.amountPaid).minus(toDecimal(advance.settledAmount)).minus(nextRefund),
+          );
+          const closed = nextDue.lt(0.01);
+          await tx.pettyCashAdvance.update({
+            where: { id: advance.id },
+            data: {
+              refundAmount: toPrismaDecimal(nextRefund),
+              refundDate: parseDateOnly(dto.docDate),
+              balanceDue: toPrismaDecimal(nextDue),
+              settledStatus: closed ? 'Fully Settled' : 'Half Settled',
+              status: closed ? 'Settled' : advance.status,
+              updateUserId: user.id,
+            },
+          });
+
+          const existingIou = await tx.pettyCashIOU.findFirst({ where: { advanceId: advance.id } });
+          if (existingIou) {
+            const nextIouRetBase = toDecimal(existingIou.returnAmount).plus(retBaseAmt);
+            const nextIouPendingBase = closed
+              ? new Decimal(0)
+              : Decimal.max(
+                  0,
+                  toDecimal(existingIou.advAmount)
+                    .minus(toDecimal(existingIou.settledAmount))
+                    .minus(nextIouRetBase),
+                );
+            await tx.pettyCashIOU.update({
+              where: { id: existingIou.id },
+              data: {
+                returnAmount: toPrismaDecimal(nextIouRetBase),
+                pendingAmount: toPrismaDecimal(nextIouPendingBase),
+                settledVfApproved: closed ? 'Verified' : 'Half Settled',
+                status: closed ? 'Fully Closed' : 'Active Advance',
+                updateUserId: user.id,
+              },
+            });
+          }
+          if (advance.requestId) {
+            await tx.pettyCashRequest.update({
+              where: { id: advance.requestId },
+              data: {
+                refundAmount: toPrismaDecimal(nextRefund),
+                refundDate: parseDateOnly(dto.docDate),
+                ...(closed ? { status: 'Settled' } : {}),
+                updateUserId: user.id,
+              },
+            });
+          }
+        }
+
+        await this.auditService.log({
+          entityType: 'petty_cash_return',
+          entityId: ret.id,
+          docNo: ret.docNo,
+          action: 'AUTO_RETURN_POST',
+          step: `Auto-posted Return Receipt ${ret.docNo} (MVR ${toNumber(enteredReturnAmount).toFixed(2)}) linked to Bill Submission ${sub.docNo}`,
+          toStatus: ret.status,
+          performedById: user.id,
+          performedByName: user.fullName,
+          tx,
         });
       }
 
@@ -1134,7 +1694,7 @@ export class PettyCashService {
         entityId: sub.id,
         docNo: sub.docNo,
         action: 'CREATE',
-        step: `Submitted ${preparedLines.length} expense bill(s) totaling ${baseInfo.code} ${toNumber(totalBillBase)} (GST: ${toNumber(totalTaxBase)})`,
+        step: `Submitted ${preparedLines.length} expense bill(s) totaling MVR ${toNumber(totalBillBase).toFixed(2)} (GST: ${toNumber(totalTaxBase).toFixed(2)}, Return: ${toNumber(enteredReturnAmount).toFixed(2)}, Remaining: ${toNumber(finalRemaining).toFixed(2)})`,
         toStatus: sub.status,
         performedById: user.id,
         performedByName: user.fullName,
@@ -1146,6 +1706,57 @@ export class PettyCashService {
 
     const list = await this.listBillSubmissions(user);
     return list.find((b) => b.id === createdId);
+  }
+
+  async postBillReturn(user: AuthenticatedUser, billSubmissionId: number, dto: PostBillReturnDto) {
+    const bill = await this.prisma.pettyCashBillSubmission.findUnique({
+      where: { id: billSubmissionId },
+      include: { advance: true, returns: true },
+    });
+    if (!bill) throw new NotFoundException(`Bill Submission #${billSubmissionId} not found.`);
+    await assertEntityScope(this.prisma, user, bill);
+
+    if (bill.returns && bill.returns.length > 0) {
+      throw new BadRequestException(
+        `Duplicate return posting blocked: Return Transaction ${bill.returns[0].docNo} is already posted for Bill Submission ${bill.docNo}.`,
+      );
+    }
+    const maxReturnable = Math.max(
+      0,
+      toNumber(bill.totalAdvanceBalance) - toNumber(bill.totalAdvanceSettlement),
+    );
+    if (toDecimal(dto.returnAmount).gt(toDecimal(maxReturnable).plus(0.009))) {
+      throw new BadRequestException(
+        `Return Amount (MVR ${dto.returnAmount.toFixed(2)}) exceeds remaining unsettled balance (MVR ${maxReturnable.toFixed(2)}).`,
+      );
+    }
+
+    const ret = await this.createReturn(user, {
+      docDate: formatIsoDate(new Date()) || undefined,
+      companyId: bill.companyId,
+      branchId: bill.branchId,
+      outletId: bill.outletId || undefined,
+      requestId: bill.requestId || undefined,
+      advanceId: bill.advanceId || undefined,
+      billSubmissionId: bill.id,
+      department: bill.departmentName,
+      requester: bill.employeeName,
+      employeeNo: bill.employeeNo,
+      receivedBy: user.fullName,
+      advanceAmount: toNumber(bill.totalAdvanceBalance),
+      settledAmount: toNumber(bill.totalAdvanceSettlement),
+      receiptType: (dto.receiptType as 'Cash' | 'Bank' | 'Cash Handover' | 'Bank Deposit') || 'Cash',
+      bankOrCash: dto.bankOrCash || bill.advance?.bankOrCashAccount || 'Treasury Counter Physical Vault',
+      returnAmount: dto.returnAmount,
+      currency: 'MVR',
+      narration: dto.narration || `Return posted from Bill Submission ${bill.docNo}.`,
+    });
+
+    const list = await this.listBillSubmissions(user);
+    return {
+      billSubmission: list.find((b) => b.id === billSubmissionId),
+      returnTransaction: ret,
+    };
   }
 
   async verifyBillSubmission(
@@ -1220,7 +1831,7 @@ export class PettyCashService {
             data: {
               settledAmount: toPrismaDecimal(nextSettledNative),
               balanceDue: toPrismaDecimal(nextDueNative),
-              settledStatus: fullyClosed ? 'Settled via Bills' : 'Partially Settled (Return Due)',
+              settledStatus: fullyClosed ? 'Fully Settled' : 'Half Settled',
               status: fullyClosed ? 'Settled' : 'Paid',
               updateUserId: user.id,
             },
@@ -1350,7 +1961,7 @@ export class PettyCashService {
 
     const rows = await this.prisma.pettyCashReturn.findMany({
       where,
-      include: { company: true, branch: true, request: true, advance: true, billSubmission: true, currency: true },
+      include: { company: true, branch: true, outlet: true, request: true, advance: true, billSubmission: true, currency: true },
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
@@ -1358,11 +1969,19 @@ export class PettyCashService {
       id: r.id,
       docNo: r.docNo,
       docDate: formatIsoDate(r.docDate),
+      requestId: r.requestId ?? null,
+      advanceId: r.advanceId ?? null,
+      billSubmissionId: r.billSubmissionId ?? null,
       pettyCashRequestNo: r.request?.requestId || '-',
       pettyCashVoucherNo: r.advance?.docNo || '-',
       billSubmissionNo: r.billSubmission?.docNo || '-',
+      companyId: r.companyId,
       company: r.company.name,
+      branchId: r.branchId,
       branch: r.branch.name,
+      outletId: r.outletId ?? null,
+      outlet: r.outlet?.name || '',
+      departmentId: r.departmentId ?? null,
       department: r.departmentName,
       requester: r.requesterName,
       employeeNo: r.employeeNo,
@@ -1386,10 +2005,22 @@ export class PettyCashService {
       branchId: dto.branchId,
       outletId: dto.outletId,
     });
-    const cur = await this.resolveCurrency(undefined, dto.currency);
+    const cur = await this.resolveCurrency(undefined, dto.currency || 'MVR');
     const { baseCurrency, rate, baseAmount } = await this.fxResolver.convertToBase(dto.returnAmount, cur.code);
 
     const createdId = await this.prisma.$transaction(async (tx) => {
+      // Prevent duplicate return postings for the same Bill Submission
+      if (dto.billSubmissionId) {
+        const existingForBill = await tx.pettyCashReturn.findFirst({
+          where: { billSubmissionId: dto.billSubmissionId },
+        });
+        if (existingForBill) {
+          throw new BadRequestException(
+            `Duplicate return posting blocked: Return Transaction ${existingForBill.docNo} already exists for Bill Submission #${dto.billSubmissionId}.`,
+          );
+        }
+      }
+
       const adv = dto.advanceId
         ? await tx.pettyCashAdvance.findUnique({ where: { id: dto.advanceId } })
         : dto.pettyCashVoucherNo
@@ -1437,6 +2068,7 @@ export class PettyCashService {
           requestId: dto.requestId || adv?.requestId || null,
           advanceId: adv?.id || null,
           billSubmissionId: dto.billSubmissionId || null,
+          departmentId: dto.departmentId ?? adv?.departmentId ?? null,
           departmentName: dto.department || adv?.departmentName || 'Operations',
           requesterName: dto.requester,
           employeeNo: dto.employeeNo || adv?.employeeNo || 'EMP',
@@ -1515,7 +2147,7 @@ export class PettyCashService {
             refundAmount: toPrismaDecimal(nextRefund),
             refundDate: parseDateOnly(dto.docDate),
             balanceDue: toPrismaDecimal(nextDue),
-            settledStatus: closed ? 'Settled & Refunded' : 'Partially Refunded',
+            settledStatus: closed ? 'Fully Settled' : 'Half Settled',
             status: closed ? 'Settled' : adv.status,
             updateUserId: user.id,
           },
@@ -1561,6 +2193,30 @@ export class PettyCashService {
               refundAmount: toPrismaDecimal(nextRefund),
               refundDate: parseDateOnly(dto.docDate),
               ...(closed ? { status: 'Settled' } : {}),
+              updateUserId: user.id,
+            },
+          });
+        }
+      }
+
+      if (dto.billSubmissionId) {
+        const linkedBill = await tx.pettyCashBillSubmission.findUnique({
+          where: { id: dto.billSubmissionId },
+        });
+        if (linkedBill) {
+          const nextBillRet = toDecimal(linkedBill.returnAmount).plus(toDecimal(dto.returnAmount));
+          const nextBillRem = Decimal.max(
+            0,
+            toDecimal(linkedBill.totalAdvanceBalance)
+              .minus(toDecimal(linkedBill.totalAdvanceSettlement))
+              .minus(nextBillRet),
+          );
+          await tx.pettyCashBillSubmission.update({
+            where: { id: linkedBill.id },
+            data: {
+              returnAmount: toPrismaDecimal(nextBillRet),
+              remainingAmount: toPrismaDecimal(nextBillRem),
+              balanceToReturn: toPrismaDecimal(nextBillRem),
               updateUserId: user.id,
             },
           });
@@ -1690,6 +2346,7 @@ export class PettyCashService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId,
+          locationName: dto.locationName?.trim() || null,
           floatAccountId: dto.floatAccountId || null,
           floatAccountName: dto.floatAccountName,
           baseCurrencyCode: baseInfo.code,
@@ -1851,6 +2508,80 @@ export class PettyCashService {
 
     const list = await this.listReimbursements(user);
     return list.find((r) => r.id === id);
+  }
+
+  // ============================================================================
+  // FLOAT OVERVIEW HEADER SUMMARY (Bill Submission & Float Reimbursement)
+  // ============================================================================
+
+  async getFloatOverview(
+    user: AuthenticatedUser,
+    query?: { companyId?: number; outletId?: string },
+  ) {
+    const scope = await getEffectiveScope(this.prisma, user);
+    const advWhere: Prisma.PettyCashAdvanceWhereInput = {};
+    applyEntityScopeToWhere(
+      advWhere as Record<string, unknown>,
+      scope,
+      { companyId: query?.companyId, outletId: query?.outletId },
+      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    );
+
+    const reimbWhere: Prisma.FloatReimbursementWhereInput = {};
+    applyEntityScopeToWhere(
+      reimbWhere as Record<string, unknown>,
+      scope,
+      { companyId: query?.companyId, outletId: query?.outletId },
+      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    );
+
+    const billWhere: Prisma.PettyCashBillSubmissionWhereInput = {};
+    applyEntityScopeToWhere(
+      billWhere as Record<string, unknown>,
+      scope,
+      { companyId: query?.companyId, outletId: query?.outletId },
+      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    );
+
+    const floats = await this.prisma.floatAccount.findMany({
+      where: {
+        isActive: true,
+        ...(query?.outletId && query.outletId !== 'all' ? { outletId: Number(query.outletId) } : {}),
+      },
+      include: { currency: { select: { code: true } } },
+      orderBy: { id: 'asc' },
+    });
+    const advAgg = await this.prisma.pettyCashAdvance.aggregate({
+      where: advWhere,
+      _sum: { settledAmount: true },
+    });
+    const reimbAgg = await this.prisma.floatReimbursement.aggregate({
+      where: { ...reimbWhere, status: { notIn: ['Cleared', 'Completed'] } },
+      _sum: { reimburseAmount: true },
+    });
+    const verifiedBillsAgg = await this.prisma.pettyCashBillSubmission.aggregate({
+      where: { ...billWhere, status: 'Verified & Settled' },
+      _sum: { totalBillAmount: true },
+    });
+
+    const mvrFloats = floats.filter((f) => f.currency?.code === 'MVR');
+    const activeFloats = mvrFloats.length > 0 ? mvrFloats : floats;
+
+    const floatAmount = activeFloats.reduce((s, f) => s + toNumber(f.baseLimit), 0);
+    const cashInHand = activeFloats.reduce((s, f) => s + toNumber(f.currentBalance), 0);
+    const settledAdvances = toNumber(advAgg._sum.settledAmount);
+    const reimbFromClaims = toNumber(reimbAgg._sum.reimburseAmount);
+    const verifiedBillsTotal = toNumber(verifiedBillsAgg._sum.totalBillAmount);
+    const reimbursementClaim = reimbFromClaims > 0 ? reimbFromClaims : verifiedBillsTotal;
+
+    return {
+      currency: activeFloats[0]?.currency?.code || 'MVR',
+      floatAccountName: activeFloats[0]?.name || 'Petty Cash Float (MVR)',
+      floatAmount: Number(floatAmount.toFixed(2)),
+      reimbursementClaim: Number(reimbursementClaim.toFixed(2)),
+      settledAdvances: Number(settledAdvances.toFixed(2)),
+      cashInHand: Number(cashInHand.toFixed(2)),
+    };
   }
 
   // ============================================================================

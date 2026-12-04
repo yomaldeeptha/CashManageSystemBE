@@ -195,7 +195,7 @@ export class NumberSeriesService {
           nextNumber: dto.nextNumber,
           lastNumber: dto.lastNumber || existing.lastNumber,
           numDigits: dto.numDigits,
-          periodIndicator: dto.periodIndicator || existing.periodIndicator,
+          periodIndicator: dto.periodIndicator !== undefined ? dto.periodIndicator : existing.periodIndicator,
           branchId,
           isDefault: dto.isDefault ?? existing.isDefault,
           isLocked: dto.isLocked ?? existing.isLocked,
@@ -474,28 +474,33 @@ export class NumberSeriesService {
 
       if (dto.screenId) {
         const screenId = dto.screenId.trim().toUpperCase();
-        await tx.screen.upsert({
-          where: { screenId },
-          create: {
-            screenId,
-            formId,
-            screenName: dto.formName.trim(),
-            category: dto.category,
-            routeKey: dto.routeKey || 'custom',
-            description: dto.description || '',
-            makerCheckerType: dto.makerCheckerType || 'Standard',
-            isActive,
-          },
-          update: {
-            formId,
-            screenName: dto.formName.trim(),
-            category: dto.category,
-            ...(dto.routeKey ? { routeKey: dto.routeKey } : {}),
-            description: dto.description || '',
-            makerCheckerType: dto.makerCheckerType || 'Standard',
-            isActive,
-          },
-        });
+        const existingScreen = await tx.screen.findUnique({ where: { screenId } });
+        if (!existingScreen) {
+          await tx.screen.create({
+            data: {
+              screenId,
+              formId,
+              screenName: dto.formName.trim(),
+              category: dto.category,
+              routeKey: dto.routeKey || 'custom',
+              description: dto.description || '',
+              makerCheckerType: dto.makerCheckerType || 'Standard',
+              isActive,
+            },
+          });
+        } else if (existingScreen.formId === formId) {
+          await tx.screen.update({
+            where: { screenId },
+            data: {
+              screenName: dto.formName.trim(),
+              category: dto.category,
+              ...(dto.routeKey ? { routeKey: dto.routeKey } : {}),
+              description: dto.description || '',
+              makerCheckerType: dto.makerCheckerType || 'Standard',
+              isActive,
+            },
+          });
+        }
       }
 
       await this.auditService.log({

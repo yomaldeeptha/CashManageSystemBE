@@ -176,6 +176,11 @@ export class UpdateUserDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
+  employeeId?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
   status?: number;
 
   @IsOptional()

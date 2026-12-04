@@ -18,6 +18,20 @@ export class SaveRoleDto {
   @Type(() => Number)
   @IsInt()
   status?: number;
+
+  @IsOptional()
+  @IsObject()
+  permissions?: Record<
+    string,
+    {
+      read?: boolean;
+      create?: boolean;
+      update?: boolean;
+      delete?: boolean;
+      approve?: boolean;
+      unblock?: boolean;
+    }
+  >;
 }
 
 export class UpdateRolePermissionsDto {

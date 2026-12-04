@@ -4,6 +4,7 @@ import {
   Get,
   Param,
   ParseIntPipe,
+  Patch,
   Post,
   Query,
 } from '@nestjs/common';
@@ -19,13 +20,14 @@ import {
   CreatePettyCashRequestDto,
   CreatePettyCashReturnDto,
   FloatVoucherInputDto,
+  PostBillReturnDto,
 } from './dto/petty-cash.dto';
 
 @ApiTags('Process 02 — Petty Cash Management & IOU Aging')
 @ApiBearerAuth('JWT-auth')
 @Controller('petty-cash')
 export class PettyCashController {
-  constructor(private readonly service: PettyCashService) {}
+  constructor(private readonly service: PettyCashService) { }
 
   // ---- P1: Requests ----
   @Get('requests')
@@ -53,6 +55,17 @@ export class PettyCashController {
   @ApiOperation({ summary: 'Create or submit a Petty Cash Request (P1)' })
   createRequest(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreatePettyCashRequestDto) {
     return this.service.createRequest(user, dto);
+  }
+
+  @Patch('requests/:id')
+  @RequirePermission('pettyCash', 'update')
+  @ApiOperation({ summary: 'Update a Draft or Rejected Petty Cash Request in place' })
+  updateRequest(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CreatePettyCashRequestDto,
+  ) {
+    return this.service.updateRequest(user, id, dto);
   }
 
   @Post('requests/:id/submit')
@@ -104,12 +117,14 @@ export class PettyCashController {
     @Query('companyId') companyId?: string,
     @Query('outletId') outletId?: string,
     @Query('category') category?: string,
+    @Query('settlementStatus') settlementStatus?: string,
     @Query('search') search?: string,
   ) {
     return this.service.listAdvances(user, {
       companyId: companyId ? Number(companyId) : undefined,
       outletId,
       category,
+      settlementStatus,
       search,
     });
   }
@@ -130,21 +145,34 @@ export class PettyCashController {
     @Query('companyId') companyId?: string,
     @Query('outletId') outletId?: string,
     @Query('submissionType') submissionType?: string,
+    @Query('view') view?: string,
     @Query('search') search?: string,
   ) {
     return this.service.listBillSubmissions(user, {
       companyId: companyId ? Number(companyId) : undefined,
       outletId,
       submissionType,
+      view,
       search,
     });
   }
 
   @Post('bill-submissions')
   @RequirePermission('pettyCash', 'create')
-  @ApiOperation({ summary: 'Submit supplier bills with server-side FX conversion and GST computation' })
+  @ApiOperation({ summary: 'Submit supplier bills with MVR settlement, return auto-posting, and auto-adjustment' })
   createBill(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreateBillSubmissionDto) {
     return this.service.createBillSubmission(user, dto);
+  }
+
+  @Post('bill-submissions/:id/post-return')
+  @RequirePermission('pettyCash', 'create')
+  @ApiOperation({ summary: 'Post a linked Return Transaction from an existing Bill Submission (duplicate-protected)' })
+  postBillReturn(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: PostBillReturnDto,
+  ) {
+    return this.service.postBillReturn(user, id, dto);
   }
 
   @Post('bill-submissions/:id/verify')
@@ -230,6 +258,21 @@ export class PettyCashController {
   @ApiOperation({ summary: 'Submit a Float Reimbursement Claim for Treasury Clearing' })
   submitReimbursement(@CurrentUser() user: AuthenticatedUser, @Param('id', ParseIntPipe) id: number) {
     return this.service.submitReimbursement(user, id);
+  }
+
+  // ---- Float Overview Summary ----
+  @Get('float-overview')
+  @RequirePermission('pettyCash', 'read')
+  @ApiOperation({ summary: 'Get live Float Amount, Reimbursement Claim, Settled Advances, and Cash in Hand overview' })
+  getFloatOverview(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId?: string,
+    @Query('outletId') outletId?: string,
+  ) {
+    return this.service.getFloatOverview(user, {
+      companyId: companyId ? Number(companyId) : undefined,
+      outletId,
+    });
   }
 
   // ---- Step 6: IOU Aging Matrix ----

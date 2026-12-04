@@ -48,7 +48,13 @@ export class BusinessConfigService {
     timeFormat: string;
     currencyPosition: string;
     businessWeekDays: string[];
+    pettyCashAllowedCurrencies?: string[];
   }) {
+    const pettyCashAllowedCurrencies =
+      Array.isArray(cfg.pettyCashAllowedCurrencies) && cfg.pettyCashAllowedCurrencies.length > 0
+        ? cfg.pettyCashAllowedCurrencies
+        : ['MVR'];
+
     return {
       id: cfg.id,
       currency: {
@@ -62,6 +68,7 @@ export class BusinessConfigService {
         decimalPrecision: cfg.decimalPrecision,
         roundingMethod: cfg.roundingMethod,
         varianceTolerancePercent: toNumber(cfg.varianceTolerancePercent as string, 3),
+        pettyCashAllowedCurrencies,
       },
       fiscal: {
         primaryOperatingCompany: cfg.primaryOperatingCompanyId || 1,
@@ -189,7 +196,10 @@ export class BusinessConfigService {
         const opCode = dto.currency.operationalCurrency.trim().toUpperCase();
         const opCur = await tx.currency.findUnique({ where: { code: opCode } });
         resolvedOpCurrency = opCode;
-        resolvedOpSymbol = dto.currency.operationalSymbol || opCur?.symbol || opCode;
+        const currencyChanged = opCode !== existing.operationalCurrency;
+        resolvedOpSymbol = currencyChanged
+          ? opCur?.symbol || dto.currency.operationalSymbol || opCode
+          : dto.currency.operationalSymbol || opCur?.symbol || opCode;
       }
 
       let primaryCompanyId = existing.primaryOperatingCompanyId;
@@ -197,6 +207,29 @@ export class BusinessConfigService {
         const raw = String(dto.fiscal.primaryOperatingCompany);
         const parsed = /(\d+)$/.exec(raw);
         if (parsed) primaryCompanyId = Number(parsed[1]);
+      }
+
+      let resolvedPettyCashCurrencies: string[] | undefined = undefined;
+      if (Array.isArray(dto.currency?.pettyCashAllowedCurrencies)) {
+        const normalized = Array.from(
+          new Set(
+            dto.currency.pettyCashAllowedCurrencies
+              .map((c) => String(c || '').trim().toUpperCase())
+              .filter(Boolean),
+          ),
+        );
+        if (normalized.length === 0) {
+          throw new BadRequestException('At least one Petty Cash currency (default MVR) must remain active.');
+        }
+        for (const code of normalized) {
+          const curRec = await tx.currency.findUnique({ where: { code } });
+          if (!curRec || !curRec.isActive) {
+            throw new BadRequestException(
+              `Petty Cash currency "${code}" must exist and be Active in the Currency Master catalog.`,
+            );
+          }
+        }
+        resolvedPettyCashCurrencies = normalized;
       }
 
       const next = await tx.businessConfig.update({
@@ -207,6 +240,9 @@ export class BusinessConfigService {
           baseSymbol: resolvedBaseSymbol,
           operationalCurrency: resolvedOpCurrency,
           operationalSymbol: resolvedOpSymbol,
+          ...(resolvedPettyCashCurrencies !== undefined
+            ? { pettyCashAllowedCurrencies: resolvedPettyCashCurrencies }
+            : {}),
           ...(dto.currency?.exchangeRateMode !== undefined
             ? { exchangeRateMode: dto.currency.exchangeRateMode }
             : {}),

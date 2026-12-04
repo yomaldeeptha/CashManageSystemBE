@@ -101,6 +101,17 @@ export class CashDepositController {
     return this.service.createDeposit(user, dto);
   }
 
+  @Patch('cash-deposits/:id')
+  @RequirePermission('cashDeposit', 'update')
+  @ApiOperation({ summary: 'Update a Draft or Rejected Outlet Cash Collection slip in place' })
+  updateDeposit(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CreateCashDepositDto,
+  ) {
+    return this.service.updateDeposit(user, id, dto);
+  }
+
   @Post('cash-deposits/:id/submit')
   @RequirePermission('cashDeposit', 'update')
   @ApiOperation({ summary: 'Submit a Draft/Rejected Cash Collection slip into the multi-stage approval workflow' })
