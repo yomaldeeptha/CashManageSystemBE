@@ -6,7 +6,7 @@ import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 
-describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
+describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
   const makerUser: AuthenticatedUser = {
     id: 1,
     username: 'ashujau',
@@ -26,6 +26,22 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
     screenAuthorizations: {},
   };
 
+  const approverPerms = {
+    approvals: { read: true, create: false, update: false, delete: false, approve: true, unblock: false },
+  };
+
+  const supervisorUser: AuthenticatedUser = {
+    ...makerUser,
+    id: 3,
+    username: 'freema',
+    fullName: 'Fathimath Reema',
+    empNo: 'CSH-012',
+    roleId: 4,
+    roleCode: 'MAIN-CSH',
+    roleName: 'Main Cashier',
+    permissions: approverPerms,
+  };
+
   const checkerUser: AuthenticatedUser = {
     ...makerUser,
     id: 4,
@@ -35,6 +51,7 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
     roleId: 3,
     roleCode: 'FIN-CHK',
     roleName: 'Finance Checker',
+    permissions: approverPerms,
   };
 
   const managerUser: AuthenticatedUser = {
@@ -46,36 +63,99 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
     roleId: 2,
     roleCode: 'FIN-MGR',
     roleName: 'Finance Manager',
+    permissions: approverPerms,
   };
 
-  const createService = (instanceMock: Record<string, unknown>) => {
+  const adminUser: AuthenticatedUser = {
+    ...makerUser,
+    id: 6,
+    username: 'superadmin',
+    fullName: 'Super Administrator',
+    empNo: 'ADM-001',
+    roleId: 1,
+    roleCode: 'ADM',
+    roleName: 'System Administrator',
+    permissions: {
+      approvals: { read: true, create: true, update: true, delete: true, approve: true, unblock: true },
+    },
+  };
+
+  const createService = (
+    instanceMock?: Record<string, unknown> | null,
+    extraPrisma?: Record<string, unknown>,
+  ) => {
     const tx = {
       approvalDecision: { create: jest.fn() },
       approvalInstance: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         update: jest.fn().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
-          id: 10,
+          id: instanceMock?.id ?? 10,
           ...data,
-          totalStages: instanceMock.totalStages,
+          totalStages: instanceMock?.totalStages ?? 1,
+        })),
+        create: jest.fn().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
+          id: 501,
+          ...data,
         })),
       },
       cashDeposit: {
         findUnique: jest.fn().mockResolvedValue({ id: 99, docNo: 'CCD-2026-0099', status: 'Pending' }),
         update: jest.fn().mockResolvedValue({ id: 99, docNo: 'CCD-2026-0099', status: 'In Review' }),
       },
-      pettyCashRequest: { findUnique: jest.fn(), update: jest.fn() },
-      salesReconciliation: { findUnique: jest.fn(), update: jest.fn() },
+      pettyCashRequest: {
+        findUnique: jest.fn().mockResolvedValue({ id: 22, docNo: 'PCV-2026-0022', status: 'Submitted' }),
+        update: jest.fn().mockResolvedValue({ id: 22, docNo: 'PCV-2026-0022', status: 'Approved' }),
+      },
+      pettyCashBillSubmission: {
+        findUnique: jest.fn().mockResolvedValue({ id: 33, docNo: 'PCB-2026-0033', status: 'Pending Verification' }),
+        update: jest.fn().mockResolvedValue({ id: 33, docNo: 'PCB-2026-0033', status: 'Verified & Settled' }),
+      },
+      salesReconciliation: {
+        findUnique: jest.fn().mockResolvedValue({ id: 44, docNo: 'SREC-2026-0044', status: 'Submitted' }),
+        update: jest.fn().mockResolvedValue({ id: 44, docNo: 'SREC-2026-0044', status: 'Approved' }),
+      },
+      cashierPayment: {
+        findUnique: jest.fn().mockResolvedValue({ id: 55, docNo: 'CPY-2026-0055', approvalStatus: 'Submitted', narration: '' }),
+        update: jest.fn().mockResolvedValue({ id: 55, docNo: 'CPY-2026-0055', approvalStatus: 'Approved' }),
+      },
+      floatReimbursement: {
+        findUnique: jest.fn().mockResolvedValue({ id: 66, docNo: 'FRB-2026-0066', status: 'Submitted' }),
+        update: jest.fn().mockResolvedValue({ id: 66, docNo: 'FRB-2026-0066', status: 'Approved' }),
+      },
+      approvalStage: {
+        findUnique: jest.fn(),
+        create: jest.fn(),
+        update: jest.fn(),
+        delete: jest.fn(),
+      },
+      approvalStageUser: { deleteMany: jest.fn(), createMany: jest.fn() },
     };
 
     const prisma = {
-      approvalInstance: { findUnique: jest.fn().mockResolvedValue(instanceMock) },
+      approvalInstance: {
+        findUnique: jest.fn().mockResolvedValue(instanceMock ?? null),
+        updateMany: tx.approvalInstance.updateMany,
+        create: tx.approvalInstance.create,
+      },
+      approvalTemplate: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      approvalStage: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        delete: jest.fn(),
+      },
       $transaction: jest.fn(async (cb: (client: typeof tx) => unknown) => cb(tx)),
+      ...(extraPrisma || {}),
     } as unknown as PrismaService;
 
     const audit = { log: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
     const notif = { createSystemAlert: jest.fn().mockResolvedValue(undefined) } as unknown as NotificationsService;
-    return { service: new ApprovalsService(prisma, audit, notif), tx, audit };
+    return { service: new ApprovalsService(prisma, audit, notif), tx, prisma, audit, notif };
   };
+
+  // =========================================================================
+  // 1. CORE MAKER-CHECKER & STAGE DECISION RULES
+  // =========================================================================
 
   it('blocks Maker from self-approving their own submitted document', async () => {
     const { service } = createService({
@@ -119,6 +199,7 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
               id: 2,
               name: 'Finance Checker Audit',
               noOfApproval: 1,
+              noOfReject: 1,
               approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
             },
           },
@@ -131,8 +212,8 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
     ).rejects.toThrow(ForbiddenException);
   });
 
-  it('advances Stage 1 to Stage 2 (In Review) and approves on final stage', async () => {
-    const { service, tx } = createService({
+  it('advances Stage 1 to Stage 2 (In Review) and notifies next-stage authorizers', async () => {
+    const { service, tx, notif } = createService({
       id: 10,
       entityType: 'cash_deposit',
       entityId: 99,
@@ -152,6 +233,7 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
               id: 2,
               name: 'Finance Checker Audit',
               noOfApproval: 1,
+              noOfReject: 1,
               approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
             },
           },
@@ -161,6 +243,7 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
               id: 3,
               name: 'Finance Manager Sign-off',
               noOfApproval: 1,
+              noOfReject: 1,
               approvers: [{ userId: managerUser.id, maxLimitBase: new Prisma.Decimal(50000) }],
             },
           },
@@ -174,6 +257,9 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
     expect(stage1Result.currentStageOrder).toBe(2);
     expect(tx.cashDeposit.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ status: 'In Review' }) }),
+    );
+    expect(notif.createSystemAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ recipientUserId: managerUser.id }),
     );
   });
 
@@ -195,6 +281,9 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
 
     await expect(
       service.decide(checkerUser, 10, { decision: 'reject', comment: '   ' }),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      service.decide(checkerUser, 10, { decision: 'clarify', comment: '' }),
     ).rejects.toThrow(BadRequestException);
   });
 
@@ -219,6 +308,7 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
               id: 2,
               name: 'Finance Manager Sign-off',
               noOfApproval: 1,
+              noOfReject: 1,
               approvers: [{ userId: managerUser.id, maxLimitBase: new Prisma.Decimal(50000) }],
             },
           },
@@ -255,6 +345,7 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
               id: 2,
               name: 'Finance Checker Audit',
               noOfApproval: 1,
+              noOfReject: 1,
               approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
             },
           },
@@ -292,5 +383,526 @@ describe('ApprovalsService (Multi-Stage Maker-Checker Engine)', () => {
     await expect(
       service.decide(checkerUser, 10, { decision: 'approve' }),
     ).rejects.toThrow(BadRequestException);
+  });
+
+  // =========================================================================
+  // 2. SAP B1 QUORUM, DEADLOCK RESOLUTION & CLARIFICATION
+  // =========================================================================
+
+  it('enforces multi-approver quorum (noOfApproval=2): stays In Review on 1st vote, approves on 2nd', async () => {
+    const stageDef = {
+      id: 10,
+      name: 'Dual Sign-Off Stage',
+      noOfApproval: 2,
+      noOfReject: 2,
+      approvers: [
+        { userId: supervisorUser.id, maxLimitBase: new Prisma.Decimal(10000) },
+        { userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(20000) },
+      ],
+    };
+
+    // Vote 1 by supervisor -> stays In Review (1/2)
+    const { service: s1 } = createService({
+      id: 11,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0100',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(3000),
+      baseCurrencyCode: 'USD',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      decisions: [],
+      template: { stages: [{ stageOrder: 1, stage: stageDef }] },
+    });
+    const res1 = await s1.decide(supervisorUser, 11, { decision: 'approve', comment: 'First check OK' });
+    expect(res1.status).toBe('In Review');
+    expect(res1.message).toContain('1/2');
+
+    // Duplicate vote by supervisor blocked
+    const { service: sDup } = createService({
+      id: 11,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0100',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(3000),
+      baseCurrencyCode: 'USD',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'In Review',
+      decisions: [{ stageOrder: 1, decidedById: supervisorUser.id, decision: 'approve' }],
+      template: { stages: [{ stageOrder: 1, stage: stageDef }] },
+    });
+    await expect(sDup.decide(supervisorUser, 11, { decision: 'approve' })).rejects.toThrow(BadRequestException);
+
+    // Vote 2 by checker -> meets quorum 2/2 -> Approved
+    const res2 = await sDup.decide(checkerUser, 11, { decision: 'approve', comment: 'Second check OK' });
+    expect(res2.status).toBe('Approved');
+    expect(res2.documentStatus).toBe('Approved');
+  });
+
+  it('auto-resolves quorum deadlock to Rejected when required approvals become unreachable', async () => {
+    const stageDef = {
+      id: 10,
+      name: 'Unanimous 2-of-2 Stage',
+      noOfApproval: 2,
+      noOfReject: 2,
+      approvers: [
+        { userId: supervisorUser.id, maxLimitBase: new Prisma.Decimal(10000) },
+        { userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(20000) },
+      ],
+    };
+
+    // Supervisor approved; now Checker rejects -> only 1 approval possible out of 2 required -> Deadlock resolves to Rejected!
+    const { service } = createService({
+      id: 12,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0101',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(3000),
+      baseCurrencyCode: 'USD',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'In Review',
+      decisions: [{ stageOrder: 1, decidedById: supervisorUser.id, decision: 'approve' }],
+      template: { stages: [{ stageOrder: 1, stage: stageDef }] },
+    });
+
+    const res = await service.decide(checkerUser, 12, { decision: 'reject', comment: 'Variance found' });
+    expect(res.status).toBe('Rejected');
+    expect(res.documentStatus).toBe('Rejected');
+    expect(res.message).toContain('no longer reachable');
+  });
+
+  it('handles Return for Clarification and syncs parent status to Rejected while instance is Clarification', async () => {
+    const { service, tx } = createService({
+      id: 13,
+      entityType: 'petty_cash_request',
+      entityId: 22,
+      docNo: 'PCV-2026-0022',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(500),
+      baseCurrencyCode: 'USD',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      decisions: [],
+      template: {
+        stages: [
+          {
+            stageOrder: 1,
+            stage: {
+              id: 2,
+              name: 'Finance Checker Audit',
+              noOfApproval: 1,
+              noOfReject: 1,
+              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+            },
+          },
+        ],
+      },
+    });
+
+    const res = await service.decide(checkerUser, 13, {
+      decision: 'clarify',
+      comment: 'Attach supplier quotation',
+    });
+    expect(res.status).toBe('Clarification');
+    expect(res.documentStatus).toBe('Rejected');
+    expect(tx.pettyCashRequest.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'Rejected' }) }),
+    );
+  });
+
+  // =========================================================================
+  // 3. SAP B1 STAGE VALIDATION & SAFE DELETE
+  // =========================================================================
+
+  it('rejects saving a stage when noOfApproval or noOfReject exceeds assigned authorizers', async () => {
+    const { service } = createService();
+    await expect(
+      service.saveStage(adminUser, {
+        code: 'STG-BAD',
+        name: 'Invalid Quorum Stage',
+        noOfApproval: 3,
+        noOfReject: 1,
+        users: [{ userId: checkerUser.id, maxLimit: 5000 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.saveStage(adminUser, {
+        code: 'STG-BAD2',
+        name: 'Invalid Reject Quorum Stage',
+        noOfApproval: 1,
+        noOfReject: 2,
+        users: [{ userId: checkerUser.id, maxLimit: 5000 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('blocks deleting an approval stage that is referenced by an active template', async () => {
+    const { service, tx } = createService();
+    (tx.approvalStage.findUnique as jest.Mock).mockResolvedValue({
+      id: 2,
+      code: 'STG-02',
+      name: 'Finance Checker Audit',
+      approvers: [],
+    });
+    (tx as Record<string, unknown>).approvalTemplateStage = {
+      count: jest.fn().mockResolvedValue(1),
+    };
+
+    await expect(service.deleteStage(adminUser, 2)).rejects.toThrow(BadRequestException);
+  });
+
+  // =========================================================================
+  // 4. SAP B1 RULE ENGINE (ALWAYS, CONDITIONAL AND/OR, ORIGINATORS, ON-UPDATE)
+  // =========================================================================
+
+  it('auto-approves directly when conditional template terms do NOT match', async () => {
+    const tpl = {
+      id: 1,
+      code: 'TPL-CCD-HIGH',
+      name: 'High-Value Deposit',
+      isActive: true,
+      governedDocuments: ['cashCollectionDeposit', '__mode:conditional', '__logic:AND', '__onUpdate:false'],
+      stages: [
+        {
+          stageId: 1,
+          stageOrder: 1,
+          stage: { id: 1, code: 'STG-01', name: 'Stage 1', noOfApproval: 1, noOfReject: 1, approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }] },
+        },
+      ],
+      originators: [],
+      terms: [{ field: 'Total Base', operator: '>=', value: '1000', description: 'High value' }],
+    };
+
+    const { service, tx } = createService(null, {
+      approvalTemplate: { findMany: jest.fn().mockResolvedValue([tpl]) },
+    });
+
+    // Amount 450 < 1000 -> Auto-Approved!
+    const lowRes = await service.initiateApproval({
+      entityType: 'cash_deposit',
+      entityId: 101,
+      docNo: 'CCD-LOW-01',
+      title: 'Low Value Deposit',
+      documentKey: 'cashCollectionDeposit',
+      companyId: 1,
+      submittedById: makerUser.id,
+      amountBase: 450,
+      baseCurrencyCode: 'USD',
+    });
+    expect(lowRes.triggered).toBe(false);
+    expect(lowRes.autoApproved).toBe(true);
+    expect(lowRes.instance).toBeNull();
+    expect(tx.approvalInstance.create).not.toHaveBeenCalled();
+
+    // Amount 1500 >= 1000 -> Triggers ApprovalInstance!
+    const highRes = await service.initiateApproval({
+      entityType: 'cash_deposit',
+      entityId: 102,
+      docNo: 'CCD-HIGH-01',
+      title: 'High Value Deposit',
+      documentKey: 'cashCollectionDeposit',
+      companyId: 1,
+      submittedById: makerUser.id,
+      amountBase: 1500,
+      baseCurrencyCode: 'USD',
+    });
+    expect(highRes.triggered).toBe(true);
+    expect(highRes.autoApproved).toBe(false);
+    expect(highRes.instance).toBeTruthy();
+    expect(tx.approvalInstance.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('respects Originators (WTM1), OR logic, Always mode, and Active When Updating Documents', async () => {
+    const tplOr = {
+      id: 2,
+      code: 'TPL-OR',
+      name: 'OR Variance or High Value',
+      isActive: true,
+      governedDocuments: ['salesReconciliation', '__mode:conditional', '__logic:OR', '__onUpdate:true'],
+      stages: [
+        {
+          stageId: 2,
+          stageOrder: 1,
+          stage: { id: 2, code: 'STG-02', name: 'Checker', noOfApproval: 1, noOfReject: 1, approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }] },
+        },
+      ],
+      originators: [{ userId: makerUser.id }],
+      terms: [
+        { field: 'Total Base', operator: '>=', value: '5000', description: 'High total' },
+        { field: 'Variance Diff', operator: '!=', value: '0', description: 'Any variance' },
+      ],
+    };
+
+    const { service } = createService(null, {
+      approvalTemplate: { findMany: jest.fn().mockResolvedValue([tplOr]) },
+    });
+
+    // Different originator (supervisorUser) -> Skipped & Auto-Approved
+    const otherOrig = await service.initiateApproval({
+      entityType: 'sales_reconciliation',
+      entityId: 201,
+      docNo: 'SREC-01',
+      title: 'Recon 1',
+      documentKey: 'salesReconciliation',
+      companyId: 1,
+      submittedById: supervisorUser.id,
+      amountBase: 9000,
+      varianceBase: 50,
+      baseCurrencyCode: 'USD',
+    });
+    expect(otherOrig.autoApproved).toBe(true);
+
+    // Matching originator + Update mode + small amount BUT non-zero variance (OR matches!) -> Triggered
+    const matchedOr = await service.initiateApproval({
+      entityType: 'sales_reconciliation',
+      entityId: 202,
+      docNo: 'SREC-02',
+      title: 'Recon 2',
+      documentKey: 'salesReconciliation',
+      companyId: 1,
+      submittedById: makerUser.id,
+      amountBase: 100,
+      varianceBase: -12.5,
+      isUpdate: true,
+      baseCurrencyCode: 'USD',
+    });
+    expect(matchedOr.triggered).toBe(true);
+    expect(matchedOr.autoApproved).toBe(false);
+  });
+
+  it('triggers Always mode unconditionally and skips non-update templates when isUpdate=true', async () => {
+    const tplAlwaysNoUpdate = {
+      id: 3,
+      code: 'TPL-ALWAYS',
+      name: 'Always Govern New Docs',
+      isActive: true,
+      governedDocuments: ['pettyCashAdvance', '__mode:always', '__logic:AND', '__onUpdate:false'],
+      stages: [
+        {
+          stageId: 2,
+          stageOrder: 1,
+          stage: { id: 2, code: 'STG-02', name: 'Checker', noOfApproval: 1, noOfReject: 1, approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }] },
+        },
+      ],
+      originators: [],
+      terms: [],
+    };
+
+    const { service } = createService(null, {
+      approvalTemplate: { findMany: jest.fn().mockResolvedValue([tplAlwaysNoUpdate]) },
+    });
+
+    // New document with tiny amount $5 -> Always triggers!
+    const created = await service.initiateApproval({
+      entityType: 'petty_cash_request',
+      entityId: 301,
+      docNo: 'PCV-01',
+      title: 'Tiny Petty Cash',
+      documentKey: 'pettyCashAdvance',
+      companyId: 1,
+      submittedById: makerUser.id,
+      amountBase: 5,
+      baseCurrencyCode: 'USD',
+    });
+    expect(created.triggered).toBe(true);
+
+    // Update of existing document when __onUpdate:false -> Skipped & Auto-Approved!
+    const updated = await service.initiateApproval({
+      entityType: 'petty_cash_request',
+      entityId: 301,
+      docNo: 'PCV-01',
+      title: 'Tiny Petty Cash',
+      documentKey: 'pettyCashAdvance',
+      companyId: 1,
+      submittedById: makerUser.id,
+      amountBase: 5,
+      isUpdate: true,
+      baseCurrencyCode: 'USD',
+    });
+    expect(updated.autoApproved).toBe(true);
+  });
+
+  // =========================================================================
+  // 5. SAP B1 BATCH DECIDE, CANCEL, RESTORE, SIMULATE & PARENT SYNC
+  // =========================================================================
+
+  it('processes batchDecide with per-item success and error isolation', async () => {
+    const validInstance = {
+      id: 10,
+      entityType: 'petty_cash_bill',
+      entityId: 33,
+      docNo: 'PCB-2026-0033',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(400),
+      baseCurrencyCode: 'USD',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      decisions: [],
+      template: {
+        stages: [
+          {
+            stageOrder: 1,
+            stage: {
+              id: 2,
+              name: 'Finance Checker Audit',
+              noOfApproval: 1,
+              noOfReject: 1,
+              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+            },
+          },
+        ],
+      },
+    };
+
+    const { service, tx } = createService(validInstance);
+    (service as unknown as { prisma: { approvalInstance: { findUnique: jest.Mock } } }).prisma.approvalInstance.findUnique
+      .mockResolvedValueOnce(validInstance)
+      .mockResolvedValueOnce(null);
+
+    const batchRes = await service.batchDecide(checkerUser, {
+      decisions: [
+        { instanceId: 10, decision: 'approve', comment: 'Verified bill' },
+        { instanceId: 9999, decision: 'approve' },
+      ],
+    });
+
+    expect(batchRes.total).toBe(2);
+    expect(batchRes.succeeded).toBe(1);
+    expect(batchRes.failed).toBe(1);
+    expect(tx.pettyCashBillSubmission.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'Verified & Settled' }) }),
+    );
+  });
+
+  it('allows Originator to cancel pending approval and restore rejected document to Draft, blocking third parties', async () => {
+    const pendingInst = {
+      id: 20,
+      entityType: 'cashier_payment',
+      entityId: 55,
+      docNo: 'CPY-2026-0055',
+      submittedById: makerUser.id,
+      status: 'Pending',
+    };
+
+    const { service, tx } = createService(pendingInst);
+
+    // Non-originator non-admin blocked
+    await expect(service.cancelApprovalRequest(checkerUser, 20, 'Nope')).rejects.toThrow(ForbiddenException);
+
+    // Originator cancels -> reverts parent to Draft
+    const cancelled = await service.cancelApprovalRequest(makerUser, 20, 'Wrong amount entered');
+    expect(cancelled.status).toBe('Cancelled');
+    expect(cancelled.documentStatus).toBe('Draft');
+    expect(tx.cashierPayment.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ approvalStatus: 'Draft' }) }),
+    );
+
+    // Restore rejected/cancelled doc to Draft
+    const { service: sRestore, tx: txRestore } = createService({
+      ...pendingInst,
+      entityType: 'float_reimbursement',
+      entityId: 66,
+      docNo: 'FRB-2026-0066',
+      status: 'Rejected',
+    });
+    await expect(sRestore.restoreApprovalRequest(checkerUser, 20)).rejects.toThrow(ForbiddenException);
+    const restored = await sRestore.restoreApprovalRequest(makerUser, 20);
+    expect(restored.documentStatus).toBe('Draft');
+    expect(txRestore.floatReimbursement.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'Draft' }) }),
+    );
+  });
+
+  it('simulates SAP B1 approval routing without writing to database', async () => {
+    const tpl = {
+      id: 1,
+      code: 'TPL-SIM',
+      name: 'Simulation Template',
+      isActive: true,
+      governedDocuments: ['cashCollectionDeposit', '__mode:conditional', '__logic:AND', '__onUpdate:false'],
+      stages: [
+        {
+          stageId: 1,
+          stageOrder: 1,
+          stage: {
+            id: 1,
+            code: 'STG-01',
+            name: 'Supervisor Stage',
+            noOfApproval: 1,
+            noOfReject: 1,
+            approvers: [
+              { userId: supervisorUser.id, maxLimitBase: new Prisma.Decimal(5000), user: { fullName: 'Fathimath Reema' } },
+              { userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000), user: { fullName: 'Hassan Shareef' } },
+            ],
+          },
+        },
+      ],
+      originators: [],
+      terms: [{ field: 'Total Base', operator: '>=', value: '1000', description: null }],
+    };
+
+    const { service, tx } = createService(null, {
+      approvalTemplate: { findMany: jest.fn().mockResolvedValue([tpl]) },
+    });
+
+    const sim = await service.simulateApproval(adminUser, {
+      documentKey: 'cashCollectionDeposit',
+      originatorUserId: makerUser.id,
+      amountBase: 8000,
+    });
+
+    expect(sim.willTriggerApproval).toBe(true);
+    expect(sim.matchedTemplate?.code).toBe('TPL-SIM');
+    expect(sim.stageChain[0].approvers[0].withinLimit).toBe(false); // 5000 < 8000
+    expect(sim.stageChain[0].approvers[1].withinLimit).toBe(true);  // 15000 >= 8000
+    expect(tx.approvalInstance.create).not.toHaveBeenCalled();
+  });
+
+  it('allows explicitly assigned Stage Authorizer to decide even without global approvals.approve role flag', async () => {
+    const stageOnlyAuthorizer: AuthenticatedUser = {
+      ...supervisorUser,
+      permissions: { approvals: { read: true, create: false, update: false, delete: false, approve: false, unblock: false } },
+    };
+
+    const { service } = createService({
+      id: 30,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0130',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(2500),
+      baseCurrencyCode: 'MVR',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      decisions: [],
+      template: {
+        stages: [
+          {
+            stageOrder: 1,
+            stage: {
+              id: 1,
+              name: 'Cashier Supervisor Verification',
+              noOfApproval: 1,
+              noOfReject: 1,
+              approvers: [{ userId: stageOnlyAuthorizer.id, maxLimitBase: new Prisma.Decimal(5000) }],
+            },
+          },
+        ],
+      },
+    });
+
+    const res = await service.decide(stageOnlyAuthorizer, 30, { decision: 'approve', comment: 'Stage authorizer verified' });
+    expect(res.status).toBe('Approved');
+    expect(res.documentStatus).toBe('Approved');
   });
 });

@@ -12,15 +12,29 @@ import { ChangeLogService } from '../common/audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { applyEntityScopeToWhere, getEffectiveScope, isUnrestrictedAdmin } from '../common/utils/scope.util';
-import { toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
+import { parseDateOnly, toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
 import {
   ApprovalDecisionDto,
+  BatchApprovalDecisionDto,
   SaveApprovalStageDto,
   SaveApprovalTemplateDto,
+  SimulateApprovalDto,
 } from './dto/approvals.dto';
 
+export type ApprovalEntityType =
+  | 'cash_deposit'
+  | 'cashier_payment'
+  | 'main_cashier_payment'
+  | 'cashier_settlement'
+  | 'main_cashier_settlement'
+  | 'outlet_bank_deposit'
+  | 'petty_cash_request'
+  | 'petty_cash_bill'
+  | 'float_reimbursement'
+  | 'sales_reconciliation';
+
 export interface InitiateApprovalParams {
-  entityType: 'cash_deposit' | 'petty_cash_request' | 'sales_reconciliation';
+  entityType: ApprovalEntityType;
   documentKey: string;
   entityId: number;
   docNo: string;
@@ -32,8 +46,54 @@ export interface InitiateApprovalParams {
   amountBase: number;
   baseCurrencyCode: string;
   varianceBase?: number;
+  department?: string;
+  currency?: string;
+  iouAgeDays?: number;
+  originatorRemarks?: string;
+  isUpdate?: boolean;
+  isResubmission?: boolean;
+  forceApproval?: boolean;
   tx?: Prisma.TransactionClient;
 }
+
+export interface InitiateApprovalResult {
+  triggered: boolean;
+  autoApproved: boolean;
+  instance: {
+    id: number;
+    docNo: string;
+    status: string;
+    currentStageOrder: number;
+    totalStages: number;
+    templateId: number | null;
+    triggerSummary: string | null;
+  } | null;
+  templateName: string | null;
+  totalStages: number;
+  triggerSummary: string;
+}
+
+export const ALL_GOVERNED_DOC_KEYS = [
+  'cashCollectionDeposit',
+  'pettyCashAdvance',
+  'pettyCashBillSettlement',
+  'cashierTransfer',
+  'salesReconciliation',
+  'bankDepositJournal',
+] as const;
+
+const ENTITY_TO_GROUP: Record<string, { itemType: string; label: string }> = {
+  cash_deposit: { itemType: 'deposit', label: 'Outlet Cash Collection' },
+  cashier_payment: { itemType: 'cashier_transfer', label: 'Cashier Payment Voucher' },
+  main_cashier_payment: { itemType: 'cashier_transfer', label: 'Main Cashier Payment' },
+  cashier_settlement: { itemType: 'cashier_transfer', label: 'Cashier Settlement Handover' },
+  main_cashier_settlement: { itemType: 'cashier_transfer', label: 'Main Cashier Bank Settlement' },
+  outlet_bank_deposit: { itemType: 'bank_deposit', label: 'Outlet Bank Deposit Batch' },
+  petty_cash_request: { itemType: 'petty', label: 'Petty Cash Request' },
+  petty_cash_bill: { itemType: 'petty_bill', label: 'Petty Cash Bill Submission' },
+  float_reimbursement: { itemType: 'bank_deposit', label: 'Float Reimbursement Claim' },
+  sales_reconciliation: { itemType: 'recon', label: 'Sales Day-End Reconciliation' },
+};
 
 @Injectable()
 export class ApprovalsService {
@@ -44,13 +104,61 @@ export class ApprovalsService {
     @Optional() private readonly changeLogService?: ChangeLogService,
   ) {}
 
-  // ---- Stages CRUD ----
+  // ==========================================================================
+  // SAP B1 TEMPLATE METADATA HELPERS (Zero-Migration Storage on governedDocuments)
+  // ==========================================================================
+
+  private parseTemplateMeta(
+    governedDocuments: string[] = [],
+    terms: Array<{ id?: number; field: string; operator: string; value: string; description?: string | null }> = [],
+  ) {
+    const cleanDocKeys = governedDocuments.filter((k) => !k.startsWith('__'));
+    const modeTag = governedDocuments.find((k) => k.startsWith('__mode:'));
+    const logicTag = governedDocuments.find((k) => k.startsWith('__logic:'));
+    const updateTag = governedDocuments.find((k) => k.startsWith('__onUpdate:'));
+
+    const termMode: 'always' | 'conditional' =
+      modeTag === '__mode:always'
+        ? 'always'
+        : modeTag === '__mode:conditional'
+          ? 'conditional'
+          : terms.length > 0
+            ? 'conditional'
+            : 'always';
+
+    const termLogic: 'AND' | 'OR' = logicTag === '__logic:OR' ? 'OR' : 'AND';
+    const triggerOnUpdate = updateTag === '__onUpdate:true';
+
+    return { cleanDocKeys, termMode, termLogic, triggerOnUpdate };
+  }
+
+  private encodeGovernedDocuments(
+    documents: Record<string, boolean>,
+    meta: { termMode: 'always' | 'conditional'; termLogic: 'AND' | 'OR'; triggerOnUpdate: boolean },
+  ): string[] {
+    const docKeys = Object.entries(documents || {})
+      .filter(([key, enabled]) => Boolean(enabled) && !key.startsWith('__'))
+      .map(([key]) => key);
+
+    return [
+      ...docKeys,
+      `__mode:${meta.termMode}`,
+      `__logic:${meta.termLogic}`,
+      `__onUpdate:${meta.triggerOnUpdate ? 'true' : 'false'}`,
+    ];
+  }
+
+  // ==========================================================================
+  // 1. SAP B1 APPROVAL STAGES (OWST / WST1)
+  // ==========================================================================
+
   async listStages() {
     const stages = await this.prisma.approvalStage.findMany({
       include: {
         approvers: {
           include: { user: { select: { id: true, empNo: true, fullName: true, designation: true } } },
         },
+        _count: { select: { templateStages: true } },
       },
       orderBy: { id: 'asc' },
     });
@@ -63,6 +171,7 @@ export class ApprovalsService {
       noOfApproval: s.noOfApproval,
       noOfReject: s.noOfReject,
       description: s.description || '',
+      linkedTemplatesCount: s._count?.templateStages ?? 0,
       users: s.approvers.map((a) => ({
         userId: a.userId,
         code: a.user.empNo || `USR-${a.userId}`,
@@ -76,6 +185,19 @@ export class ApprovalsService {
   async saveStage(actor: AuthenticatedUser, dto: SaveApprovalStageDto, id?: number) {
     if (!dto.users || dto.users.length === 0) {
       throw new BadRequestException('At least one authorized approver must be assigned to the stage.');
+    }
+    const uniqueUsers = Array.from(
+      new Map(dto.users.map((u) => [Number(u.userId), u])).values(),
+    );
+    if (dto.noOfApproval > uniqueUsers.length) {
+      throw new BadRequestException(
+        `No. of Approvals Required (${dto.noOfApproval}) cannot exceed the number of assigned authorizers (${uniqueUsers.length}).`,
+      );
+    }
+    if (dto.noOfReject > uniqueUsers.length) {
+      throw new BadRequestException(
+        `No. of Rejections Required (${dto.noOfReject}) cannot exceed the number of assigned authorizers (${uniqueUsers.length}).`,
+      );
     }
 
     const stage = await this.prisma.$transaction(async (tx) => {
@@ -108,7 +230,7 @@ export class ApprovalsService {
 
       await tx.approvalStageApprover.deleteMany({ where: { stageId: saved.id } });
       await tx.approvalStageApprover.createMany({
-        data: dto.users.map((u) => ({
+        data: uniqueUsers.map((u) => ({
           stageId: saved.id,
           userId: u.userId,
           maxLimitBase: toPrismaDecimal(u.maxLimit),
@@ -125,7 +247,7 @@ export class ApprovalsService {
             recordId: saved.id,
             recordCode: saved.code,
             oldValues: existing,
-            newValues: { ...saved, approvers: dto.users },
+            newValues: { ...saved, approvers: uniqueUsers },
             actor,
             tx,
           });
@@ -134,7 +256,7 @@ export class ApprovalsService {
             tableName: 'ApprovalStage',
             recordId: saved.id,
             recordCode: saved.code,
-            newValues: { ...saved, approvers: dto.users },
+            newValues: { ...saved, approvers: uniqueUsers },
             actor,
             tx,
           });
@@ -146,7 +268,7 @@ export class ApprovalsService {
         entityId: saved.id,
         docNo: saved.code,
         action: id ? 'UPDATE' : 'CREATE',
-        step: `${id ? 'Updated' : 'Created'} approval stage ${saved.name}`,
+        step: `${id ? 'Updated' : 'Created'} SAP B1 approval stage ${saved.name} (Approvals: ${saved.noOfApproval}, Rejects: ${saved.noOfReject})`,
         performedById: actor.id,
         performedByName: actor.fullName,
         tx,
@@ -166,6 +288,14 @@ export class ApprovalsService {
         include: { approvers: true },
       });
       if (!existing) throw new NotFoundException(`Approval stage #${id} not found.`);
+
+      const linkedCount = await tx.approvalTemplateStage.count({ where: { stageId: id } });
+      if (linkedCount > 0) {
+        throw new BadRequestException(
+          `Cannot delete Approval Stage "${existing.name}" because it is linked to ${linkedCount} Approval Template(s). Unlink it first.`,
+        );
+      }
+
       await tx.approvalStage.delete({ where: { id } });
       if (this.changeLogService) {
         await this.changeLogService.logDelete({
@@ -191,30 +321,32 @@ export class ApprovalsService {
     return { deleted: true, id };
   }
 
-  // ---- Templates CRUD ----
+  // ==========================================================================
+  // 2. SAP B1 APPROVAL TEMPLATES (OWTM / WTM1–WTM4)
+  // ==========================================================================
+
   async listTemplates() {
     const templates = await this.prisma.approvalTemplate.findMany({
       include: {
-        stages: { include: { stage: true }, orderBy: { stageOrder: 'asc' } },
+        stages: {
+          include: {
+            stage: {
+              include: { _count: { select: { approvers: true } } },
+            },
+          },
+          orderBy: { stageOrder: 'asc' },
+        },
         originators: { include: { user: { include: { role: true } } } },
         terms: { orderBy: { id: 'asc' } },
       },
       orderBy: { id: 'asc' },
     });
 
-    const allDocKeys = [
-      'cashCollectionDeposit',
-      'pettyCashAdvance',
-      'pettyCashBillSettlement',
-      'cashierTransfer',
-      'salesReconciliation',
-      'bankDepositJournal',
-    ];
-
     return templates.map((t) => {
+      const meta = this.parseTemplateMeta(t.governedDocuments, t.terms);
       const docMap: Record<string, boolean> = {};
-      for (const key of allDocKeys) {
-        docMap[key] = t.governedDocuments.includes(key);
+      for (const key of ALL_GOVERNED_DOC_KEYS) {
+        docMap[key] = meta.cleanDocKeys.includes(key);
       }
       return {
         approvalTemplateId: t.id,
@@ -223,10 +355,18 @@ export class ApprovalsService {
         name: t.name,
         description: t.description || '',
         status: t.isActive ? 1 : 0,
+        isActive: t.isActive,
+        termMode: meta.termMode,
+        termLogic: meta.termLogic,
+        triggerOnUpdate: meta.triggerOnUpdate,
         documents: docMap,
         stages: t.stages.map((st) => ({
           stageId: st.stageId,
+          stageCode: st.stage.code,
           stageName: st.stage.name,
+          noOfApproval: st.stage.noOfApproval,
+          noOfReject: st.stage.noOfReject,
+          approversCount: st.stage._count?.approvers ?? 0,
           order: st.stageOrder,
         })),
         originators: t.originators.map((o) => ({
@@ -249,9 +389,31 @@ export class ApprovalsService {
     if (!dto.stages || dto.stages.length === 0) {
       throw new BadRequestException('At least one approval stage must be linked to the template.');
     }
-    const governedDocuments = Object.entries(dto.documents || {})
-      .filter(([, enabled]) => Boolean(enabled))
-      .map(([key]) => key);
+
+    const activeDocCount = Object.entries(dto.documents || {}).filter(
+      ([k, v]) => !k.startsWith('__') && Boolean(v),
+    ).length;
+    if (activeDocCount === 0) {
+      throw new BadRequestException('Select at least one Governed Document for this SAP B1 Approval Template.');
+    }
+
+    const termsInput = dto.terms || [];
+    const termMode: 'always' | 'conditional' =
+      dto.termMode ?? (termsInput.length > 0 ? 'conditional' : 'always');
+    const termLogic: 'AND' | 'OR' = dto.termLogic === 'OR' ? 'OR' : 'AND';
+    const triggerOnUpdate = Boolean(dto.triggerOnUpdate);
+
+    if (termMode === 'conditional' && termsInput.length === 0) {
+      throw new BadRequestException(
+        'At least one Term condition is required when Terms Mode is set to "When the Following Applies". Switch to "Always" for unconditional approval.',
+      );
+    }
+
+    const governedDocuments = this.encodeGovernedDocuments(dto.documents || {}, {
+      termMode,
+      termLogic,
+      triggerOnUpdate,
+    });
 
     const template = await this.prisma.$transaction(async (tx) => {
       const existing = id
@@ -266,6 +428,7 @@ export class ApprovalsService {
           : dto.status !== undefined
             ? dto.status === 1
             : existing?.isActive ?? true;
+
       const saved = id
         ? await tx.approvalTemplate.update({
             where: { id },
@@ -295,7 +458,7 @@ export class ApprovalsService {
         data: dto.stages.map((st, idx) => ({
           templateId: saved.id,
           stageId: st.stageId,
-          stageOrder: st.order || idx + 1,
+          stageOrder: idx + 1,
           createUserId: actor.id,
           updateUserId: actor.id,
         })),
@@ -315,9 +478,9 @@ export class ApprovalsService {
       }
 
       await tx.approvalTemplateTerm.deleteMany({ where: { templateId: saved.id } });
-      if (dto.terms && dto.terms.length > 0) {
+      if (termsInput.length > 0) {
         await tx.approvalTemplateTerm.createMany({
-          data: dto.terms.map((tm) => ({
+          data: termsInput.map((tm) => ({
             templateId: saved.id,
             field: tm.field,
             operator: tm.operator,
@@ -336,7 +499,7 @@ export class ApprovalsService {
             recordId: saved.id,
             recordCode: saved.code,
             oldValues: existing,
-            newValues: { ...saved, stages: dto.stages, originators: dto.originators, terms: dto.terms },
+            newValues: { ...saved, termMode, termLogic, triggerOnUpdate, stages: dto.stages, originators: dto.originators, terms: termsInput },
             actor,
             tx,
           });
@@ -345,7 +508,7 @@ export class ApprovalsService {
             tableName: 'ApprovalTemplate',
             recordId: saved.id,
             recordCode: saved.code,
-            newValues: { ...saved, stages: dto.stages, originators: dto.originators, terms: dto.terms },
+            newValues: { ...saved, termMode, termLogic, triggerOnUpdate, stages: dto.stages, originators: dto.originators, terms: termsInput },
             actor,
             tx,
           });
@@ -357,7 +520,7 @@ export class ApprovalsService {
         entityId: saved.id,
         docNo: saved.code,
         action: id ? 'UPDATE' : 'CREATE',
-        step: `${id ? 'Updated' : 'Created'} approval template ${saved.name}`,
+        step: `${id ? 'Updated' : 'Created'} SAP B1 approval template ${saved.name} (${termMode}/${termLogic}, onUpdate=${triggerOnUpdate})`,
         performedById: actor.id,
         performedByName: actor.fullName,
         tx,
@@ -407,17 +570,54 @@ export class ApprovalsService {
     return { deleted: true, id };
   }
 
-  // ---- Runtime Multi-Stage Approval Engine ----
+  // ==========================================================================
+  // 3. SAP B1 RULE EVALUATION ENGINE & WORKFLOW SIMULATOR
+  // ==========================================================================
+
   private evaluateTermCondition(
     term: { field: string; operator: string; value: string },
-    context: { amountBase: number; varianceBase: number },
+    context: {
+      amountBase: number;
+      varianceBase: number;
+      department?: string;
+      currency?: string;
+      iouAgeDays?: number;
+    },
   ): boolean {
-    const numVal = Number(term.value);
+    const fieldLower = (term.field || '').toLowerCase();
+    const rawTarget = String(term.value ?? '').trim();
+
+    // Text / Categorical conditions (Department, Currency)
+    if (fieldLower.includes('department') || fieldLower.includes('currency')) {
+      const actualStr = fieldLower.includes('department')
+        ? String(context.department || '').trim().toLowerCase()
+        : String(context.currency || '').trim().toLowerCase();
+      const targetStr = rawTarget.toLowerCase();
+      switch (term.operator) {
+        case '==':
+          return actualStr === targetStr;
+        case '!=':
+          return actualStr !== targetStr;
+        case 'contains':
+          return actualStr.includes(targetStr);
+        default:
+          return actualStr === targetStr;
+      }
+    }
+
+    // Numeric conditions (Total Base Amount, Request Amount, Variance Diff, IOU Age Days)
+    const numVal = Number(rawTarget);
     if (Number.isNaN(numVal)) return true;
 
-    let actual = context.amountBase;
-    if (term.field.toLowerCase().includes('variance') || term.field.toLowerCase().includes('shortage')) {
-      actual = Math.abs(context.varianceBase);
+    let actual = Number(context.amountBase) || 0;
+    if (
+      fieldLower.includes('variance') ||
+      fieldLower.includes('shortage') ||
+      fieldLower.includes('diff')
+    ) {
+      actual = Math.abs(Number(context.varianceBase) || 0);
+    } else if (fieldLower.includes('age') || fieldLower.includes('days')) {
+      actual = Number(context.iouAgeDays) || 0;
     }
 
     switch (term.operator) {
@@ -427,16 +627,239 @@ export class ApprovalsService {
         return actual > numVal;
       case '<=':
         return actual <= numVal;
+      case '<':
+        return actual < numVal;
       case '==':
-        return actual === numVal;
+        return Math.abs(actual - numVal) < 0.0001;
       case '!=':
-        return actual !== numVal;
+        return Math.abs(actual - numVal) >= 0.0001;
       default:
         return true;
     }
   }
 
-  async initiateApproval(params: InitiateApprovalParams) {
+  private evaluateSingleTemplate(
+    tpl: {
+      id: number;
+      code: string;
+      name: string;
+      isActive: boolean;
+      governedDocuments: string[];
+      stages: Array<{
+        stageId: number;
+        stageOrder: number;
+        stage?: {
+          id: number;
+          code: string;
+          name: string;
+          noOfApproval: number;
+          noOfReject: number;
+          approvers?: Array<{ userId: number; maxLimitBase?: Prisma.Decimal; user?: { fullName: string } }>;
+        };
+      }>;
+      originators: Array<{ userId: number }>;
+      terms: Array<{ field: string; operator: string; value: string; description: string | null }>;
+    },
+    ctx: {
+      documentKey: string;
+      submittedById: number;
+      amountBase: number;
+      varianceBase: number;
+      department?: string;
+      currency?: string;
+      iouAgeDays?: number;
+      isUpdate?: boolean;
+      isResubmission?: boolean;
+    },
+  ) {
+    const meta = this.parseTemplateMeta(tpl.governedDocuments, tpl.terms);
+
+    if (!tpl.isActive) {
+      return { matched: false, reason: 'Template is Inactive', meta, matchedTerms: [] as typeof tpl.terms };
+    }
+    if (!meta.cleanDocKeys.includes(ctx.documentKey)) {
+      return { matched: false, reason: `Document "${ctx.documentKey}" is not governed by this template`, meta, matchedTerms: [] as typeof tpl.terms };
+    }
+    if (tpl.stages.length === 0) {
+      return { matched: false, reason: 'Template has no approval stages assigned', meta, matchedTerms: [] as typeof tpl.terms };
+    }
+
+    // SAP B1 Tab 1: Originators (empty = applies to all originators)
+    if (tpl.originators.length > 0 && !tpl.originators.some((o) => o.userId === ctx.submittedById)) {
+      return {
+        matched: false,
+        reason: 'Originator is not listed in this template’s Originators tab',
+        meta,
+        matchedTerms: [] as typeof tpl.terms,
+      };
+    }
+
+    // SAP B1 Update Policy: "Active When Updating Documents"
+    if (ctx.isUpdate && !ctx.isResubmission && !meta.triggerOnUpdate) {
+      return {
+        matched: false,
+        reason: 'Template is not configured as "Active When Updating Documents"',
+        meta,
+        matchedTerms: [] as typeof tpl.terms,
+      };
+    }
+
+    // SAP B1 Tab 4: Terms ("Always" vs "When the Following Applies")
+    if (meta.termMode === 'always' || tpl.terms.length === 0) {
+      return {
+        matched: true,
+        reason: 'Terms Mode: Always (Unconditional Approval)',
+        meta,
+        matchedTerms: [] as typeof tpl.terms,
+      };
+    }
+
+    const evals = tpl.terms.map((tm) => ({
+      term: tm,
+      passed: this.evaluateTermCondition(tm, {
+        amountBase: ctx.amountBase,
+        varianceBase: ctx.varianceBase,
+        department: ctx.department,
+        currency: ctx.currency,
+        iouAgeDays: ctx.iouAgeDays,
+      }),
+    }));
+
+    const passedTerms = evals.filter((e) => e.passed).map((e) => e.term);
+    const failedTerms = evals.filter((e) => !e.passed).map((e) => e.term);
+    const overallMatch =
+      meta.termLogic === 'OR'
+        ? evals.some((e) => e.passed)
+        : evals.every((e) => e.passed);
+
+    if (!overallMatch) {
+      const failedSummary = failedTerms
+        .map((t) => `${t.field} ${t.operator} ${t.value}`)
+        .join(` ${meta.termLogic} `);
+      return {
+        matched: false,
+        reason: `Terms not met (${meta.termLogic}): ${failedSummary}`,
+        meta,
+        matchedTerms: passedTerms,
+      };
+    }
+
+    const matchedSummary = passedTerms
+      .map((t) => t.description || `${t.field} ${t.operator} ${t.value}`)
+      .join(` ${meta.termLogic} `);
+
+    return {
+      matched: true,
+      reason: `Matched Terms (${meta.termLogic}): ${matchedSummary}`,
+      meta,
+      matchedTerms: passedTerms,
+    };
+  }
+
+  async simulateApproval(actor: AuthenticatedUser, dto: SimulateApprovalDto) {
+    const originatorId = dto.originatorUserId || actor.id;
+    const templates = await this.prisma.approvalTemplate.findMany({
+      include: {
+        stages: {
+          include: {
+            stage: {
+              include: {
+                approvers: {
+                  include: { user: { select: { id: true, fullName: true, empNo: true } } },
+                },
+              },
+            },
+          },
+          orderBy: { stageOrder: 'asc' },
+        },
+        originators: { select: { userId: true } },
+        terms: { orderBy: { id: 'asc' } },
+      },
+      orderBy: { id: 'asc' },
+    });
+
+    const ctx = {
+      documentKey: dto.documentKey,
+      submittedById: originatorId,
+      amountBase: Number(dto.amountBase) || 0,
+      varianceBase: Number(dto.varianceBase) || 0,
+      department: dto.department,
+      currency: dto.currency,
+      iouAgeDays: dto.iouAgeDays,
+      isUpdate: Boolean(dto.isUpdate),
+      isResubmission: false,
+    };
+
+    const evaluations = templates.map((tpl) => {
+      const res = this.evaluateSingleTemplate(tpl, ctx);
+      return {
+        templateId: tpl.id,
+        code: tpl.code,
+        name: tpl.name,
+        isActive: tpl.isActive,
+        termMode: res.meta.termMode,
+        termLogic: res.meta.termLogic,
+        triggerOnUpdate: res.meta.triggerOnUpdate,
+        matched: res.matched,
+        reason: res.reason,
+        stagesCount: tpl.stages.length,
+        tpl,
+      };
+    });
+
+    const matchedList = evaluations
+      .filter((e) => e.matched)
+      .sort((a, b) => b.stagesCount - a.stagesCount || a.templateId - b.templateId);
+
+    const winner = matchedList[0] || null;
+
+    const stageChain = winner
+      ? winner.tpl.stages.map((ts) => ({
+          order: ts.stageOrder,
+          stageId: ts.stageId,
+          code: ts.stage.code,
+          name: ts.stage.name,
+          noOfApproval: ts.stage.noOfApproval,
+          noOfReject: ts.stage.noOfReject,
+          approvers: ts.stage.approvers.map((a) => {
+            const limit = toNumber(a.maxLimitBase);
+            const isOriginator = a.userId === originatorId;
+            const withinLimit = limit >= ctx.amountBase;
+            return {
+              userId: a.userId,
+              name: a.user.fullName,
+              empNo: a.user.empNo || '',
+              maxLimit: limit,
+              withinLimit,
+              isOriginator,
+              eligible: !isOriginator && withinLimit,
+            };
+          }),
+        }))
+      : [];
+
+    return {
+      willTriggerApproval: Boolean(winner),
+      outcome: winner
+        ? `Approval Required — Routed via "${winner.name}" (${winner.stagesCount} Stage${winner.stagesCount > 1 ? 's' : ''})`
+        : 'Direct Auto-Approval — No Active SAP B1 Approval Template Triggered',
+      matchedTemplate: winner
+        ? {
+            id: winner.templateId,
+            code: winner.code,
+            name: winner.name,
+            termMode: winner.termMode,
+            termLogic: winner.termLogic,
+            reason: winner.reason,
+          }
+        : null,
+      matchedCount: matchedList.length,
+      stageChain,
+      evaluations: evaluations.map(({ tpl: _ignored, ...rest }) => rest),
+    };
+  }
+
+  async initiateApproval(params: InitiateApprovalParams): Promise<InitiateApprovalResult> {
     const db = params.tx || this.prisma;
 
     const templates = await this.prisma.approvalTemplate.findMany({
@@ -445,34 +868,36 @@ export class ApprovalsService {
         governedDocuments: { has: params.documentKey },
       },
       include: {
-        stages: { select: { id: true, stageOrder: true }, orderBy: { stageOrder: 'asc' } },
+        stages: {
+          include: {
+            stage: {
+              include: { approvers: { select: { userId: true, maxLimitBase: true } } },
+            },
+          },
+          orderBy: { stageOrder: 'asc' },
+        },
         originators: { select: { userId: true } },
-        terms: true,
+        terms: { orderBy: { id: 'asc' } },
       },
       orderBy: { id: 'asc' },
     });
 
-    const matchedTemplate =
-      templates.find((tpl) => {
-        const originatorMatch =
-          tpl.originators.length === 0 ||
-          tpl.originators.some((o) => o.userId === params.submittedById);
-        return originatorMatch;
-      }) || templates[0] || null;
+    const ctx = {
+      documentKey: params.documentKey,
+      submittedById: params.submittedById,
+      amountBase: Number(params.amountBase) || 0,
+      varianceBase: Number(params.varianceBase) || 0,
+      department: params.department,
+      currency: params.currency,
+      iouAgeDays: params.iouAgeDays,
+      isUpdate: Boolean(params.isUpdate),
+      isResubmission: Boolean(params.isResubmission),
+    };
 
-    const totalStages = matchedTemplate ? Math.max(1, matchedTemplate.stages.length) : 1;
-
-    const matchedTerms = (matchedTemplate?.terms || []).filter((tm) =>
-      this.evaluateTermCondition(tm, {
-        amountBase: params.amountBase,
-        varianceBase: params.varianceBase || 0,
-      }),
-    );
-
-    const triggerSummary =
-      matchedTerms.length > 0
-        ? matchedTerms.map((t) => t.description || `${t.field} ${t.operator} ${t.value}`).join(' • ')
-        : 'Standard Maker-Checker Workflow';
+    const matchedEvaluations = templates
+      .map((tpl) => ({ tpl, evalResult: this.evaluateSingleTemplate(tpl, ctx) }))
+      .filter((x) => x.evalResult.matched)
+      .sort((a, b) => b.tpl.stages.length - a.tpl.stages.length || a.tpl.id - b.tpl.id);
 
     // Close any previous open approval instance for the same document (e.g., resubmission after rejection)
     await db.approvalInstance.updateMany({
@@ -484,7 +909,34 @@ export class ApprovalsService {
       data: { status: 'Superseded' },
     });
 
-    return db.approvalInstance.create({
+    // SAP B1 Rule: If NO active template matches (and not forced by variance control), Auto-Approve directly!
+    if (matchedEvaluations.length === 0 && !params.forceApproval) {
+      return {
+        triggered: false,
+        autoApproved: true,
+        instance: null,
+        templateName: null,
+        totalStages: 0,
+        triggerSummary: 'Auto-Approved (No SAP B1 Approval Template Conditions Triggered)',
+      };
+    }
+
+    const winner = matchedEvaluations[0] || null;
+    const fallbackTemplate = !winner && params.forceApproval ? templates.find((t) => t.stages.length > 0) || null : null;
+    const matchedTemplate = winner?.tpl || fallbackTemplate;
+    const totalStages = matchedTemplate ? Math.max(1, matchedTemplate.stages.length) : 1;
+
+    const baseTriggerSummary = winner
+      ? `${winner.evalResult.reason}${matchedEvaluations.length > 1 ? ` (+${matchedEvaluations.length - 1} matching template)` : ''}`
+      : fallbackTemplate
+        ? `Variance Dual-Control Exception (${fallbackTemplate.name})`
+        : 'Dual-Control Exception Review';
+
+    const triggerSummary = params.originatorRemarks?.trim()
+      ? `${baseTriggerSummary} | Originator Note: ${params.originatorRemarks.trim()}`.slice(0, 255)
+      : baseTriggerSummary.slice(0, 255);
+
+    const instance = await db.approvalInstance.create({
       data: {
         templateId: matchedTemplate?.id || null,
         entityType: params.entityType,
@@ -505,42 +957,94 @@ export class ApprovalsService {
         updateUserId: params.submittedById,
       },
     });
+
+    // Notify Stage 1 authorizers non-blockingly (outside tx to avoid extra Neon RTT inside transaction)
+    const stage1 = matchedTemplate?.stages.find((s) => s.stageOrder === 1) || matchedTemplate?.stages[0];
+    const stage1ApproverIds = (stage1?.stage?.approvers || [])
+      .map((a) => a.userId)
+      .filter((uid) => uid !== params.submittedById);
+
+    if (stage1ApproverIds.length > 0 && !params.tx) {
+      await this.notifyStageApprovers(
+        stage1ApproverIds,
+        instance.docNo,
+        params.entityType,
+        params.entityId,
+        stage1?.stage?.name || 'Stage 1 Review',
+        params.amountBase,
+        params.baseCurrencyCode,
+      );
+    }
+
+    return {
+      triggered: true,
+      autoApproved: false,
+      instance,
+      templateName: matchedTemplate?.name || 'Standard Dual-Control Review',
+      totalStages,
+      triggerSummary,
+    };
   }
 
-  async getQueue(
-    user: AuthenticatedUser,
-    filterType?: string,
-    companyId?: number,
-    outletId?: string,
+  private async notifyStageApprovers(
+    userIds: number[],
+    docNo: string,
+    entityType: string,
+    entityId: number,
+    stageName: string,
+    amountBase: number,
+    baseCurrencyCode: string,
   ) {
-    const scope = await getEffectiveScope(this.prisma, user);
-    const where: Prisma.ApprovalInstanceWhereInput = {
-      status: { in: ['Pending', 'In Review'] },
-    };
-
-    applyEntityScopeToWhere(
-      where as Record<string, unknown>,
-      scope,
-      { companyId, outletId },
-      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    if (!this.notificationsService || userIds.length === 0) return;
+    await Promise.all(
+      userIds.map((uid) =>
+        this.notificationsService
+          .createSystemAlert({
+            title: `Approval Required: ${docNo}`,
+            message: `Document ${docNo} (${baseCurrencyCode} ${Number(amountBase || 0).toFixed(2)}) is awaiting your decision at stage "${stageName}".`,
+            severity: 'info',
+            entityType,
+            entityId,
+            recipientUserId: uid,
+          })
+          .catch(() => undefined),
+      ),
     );
+  }
 
-    if (filterType === 'deposit') where.entityType = 'cash_deposit';
-    else if (filterType === 'petty') where.entityType = 'petty_cash_request';
-    else if (filterType === 'recon') where.entityType = 'sales_reconciliation';
+  // ==========================================================================
+  // 4. SHARED SERIALIZER & REPORTS (DECISION REPORT + STATUS REPORT)
+  // ==========================================================================
 
+  private buildEntityTypeFilter(filterType?: string): Prisma.ApprovalInstanceWhereInput['entityType'] | undefined {
+    if (!filterType || filterType === 'all') return undefined;
+    if (filterType === 'deposit') return 'cash_deposit';
+    if (filterType === 'petty') return { in: ['petty_cash_request', 'petty_cash_bill'] };
+    if (filterType === 'petty_bill') return 'petty_cash_bill';
+    if (filterType === 'recon') return 'sales_reconciliation';
+    if (filterType === 'cashier_transfer') {
+      return { in: ['cashier_payment', 'main_cashier_payment', 'cashier_settlement', 'main_cashier_settlement'] };
+    }
+    if (filterType === 'bank_deposit') {
+      return { in: ['outlet_bank_deposit', 'float_reimbursement'] };
+    }
+    return filterType;
+  }
+
+  private async fetchEnrichedInstances(where: Prisma.ApprovalInstanceWhereInput, take = 200) {
     const instances = await this.prisma.approvalInstance.findMany({
       where,
       include: {
         submittedBy: { select: { id: true, fullName: true, empNo: true } },
         template: {
           include: {
+            terms: true,
             stages: {
               include: {
                 stage: {
                   include: {
                     approvers: {
-                      include: { user: { select: { id: true, fullName: true } } },
+                      include: { user: { select: { id: true, fullName: true, empNo: true } } },
                     },
                   },
                 },
@@ -550,11 +1054,12 @@ export class ApprovalsService {
           },
         },
         decisions: {
-          include: { decidedBy: { select: { id: true, fullName: true } } },
+          include: { decidedBy: { select: { id: true, fullName: true, empNo: true } } },
           orderBy: { decidedAt: 'asc' },
         },
       },
       orderBy: { createdAt: 'desc' },
+      take,
     });
 
     const outletIdsToFetch = Array.from(
@@ -569,81 +1074,543 @@ export class ApprovalsService {
         : [];
     const outletNameMap = new Map(outletsList.map((o) => [o.id, o.name]));
 
-    return instances.map((inst) => {
-      const stages =
-        inst.template?.stages.map((ts) => ({
-          stageId: ts.stageId,
-          order: ts.stageOrder,
-          name: ts.stage.name,
-          noOfApproval: ts.stage.noOfApproval,
-          approvers: ts.stage.approvers.map((a) => ({
-            userId: a.userId,
-            name: a.user.fullName,
-            maxLimit: toNumber(a.maxLimitBase),
-          })),
-        })) || [];
-
-      const activeStage = stages.find((s) => s.order === inst.currentStageOrder) || stages[0] || null;
-      const itemType =
-        inst.entityType === 'cash_deposit'
-          ? 'deposit'
-          : inst.entityType === 'petty_cash_request'
-            ? 'petty'
-            : 'recon';
-
-      const alreadyDecidedThisStage = inst.decisions.some(
-        (d) => d.stageOrder === inst.currentStageOrder && d.decidedById === user.id,
-      );
-      const hasApprovePerm =
-        user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.approve);
-      const canCurrentUserApprove =
-        hasApprovePerm &&
-        !alreadyDecidedThisStage &&
-        inst.submittedById !== user.id &&
-        (user.roleCode === 'ADM' ||
-          !activeStage ||
-          activeStage.approvers.some(
-            (a) => a.userId === user.id && toDecimal(a.maxLimit).gte(toDecimal(inst.amountBase)),
-          ));
-
-      const stageName = activeStage?.name || 'Finance Review';
-      return {
-        id: inst.id,
-        entityType: inst.entityType,
-        entityId: inst.entityId,
-        itemType,
-        docNo: inst.docNo,
-        title: inst.title,
-        companyId: inst.companyId,
-        branchId: inst.branchId,
-        outletId: inst.outletId,
-        outlet: inst.outletId ? outletNameMap.get(inst.outletId) || '' : 'Central / Head Office',
-        requester: inst.submittedBy.fullName,
-        submittedById: inst.submittedById,
-        amount: toNumber(inst.amountBase),
-        baseCurrency: inst.baseCurrencyCode,
-        baseCurrencyCode: inst.baseCurrencyCode,
-        templateName: inst.template?.name || 'Standard Approval Flow',
-        triggerTerm: inst.triggerSummary || 'Standard Workflow',
-        currentStageOrder: inst.currentStageOrder,
-        totalStages: inst.totalStages,
-        activeStageName: stageName,
-        currentStageName: stageName,
-        stages,
-        status: inst.status,
-        canCurrentUserApprove,
-        createdAt: inst.createdAt.toISOString(),
-        decisions: inst.decisions.map((d) => ({
-          id: d.id,
-          stageOrder: d.stageOrder,
-          decision: d.decision,
-          comment: d.comment,
-          decidedBy: d.decidedBy.fullName,
-          decidedAt: d.decidedAt.toISOString(),
-        })),
-      };
-    });
+    return { instances, outletNameMap };
   }
+
+  private serializeInstance(
+    inst: Awaited<ReturnType<ApprovalsService['fetchEnrichedInstances']>>['instances'][number],
+    user: AuthenticatedUser,
+    outletNameMap: Map<number, string>,
+  ) {
+    const stages =
+      inst.template?.stages.map((ts) => ({
+        stageId: ts.stageId,
+        code: ts.stage.code,
+        order: ts.stageOrder,
+        name: ts.stage.name,
+        noOfApproval: ts.stage.noOfApproval,
+        noOfReject: ts.stage.noOfReject,
+        approvers: ts.stage.approvers.map((a) => ({
+          userId: a.userId,
+          name: a.user.fullName,
+          empNo: a.user.empNo || '',
+          maxLimit: toNumber(a.maxLimitBase),
+        })),
+      })) || [];
+
+    const activeStage = stages.find((s) => s.order === inst.currentStageOrder) || stages[0] || null;
+    const mapping = ENTITY_TO_GROUP[inst.entityType] || { itemType: 'deposit', label: inst.entityType };
+    const meta = inst.template
+      ? this.parseTemplateMeta(inst.template.governedDocuments, inst.template.terms)
+      : { termMode: 'always' as const, termLogic: 'AND' as const, triggerOnUpdate: false };
+
+    const stageDecisions = inst.decisions.filter((d) => d.stageOrder === inst.currentStageOrder);
+    const stageApprovalsCount = stageDecisions.filter((d) => d.decision === 'approve').length;
+    const stageRejectsCount = stageDecisions.filter((d) => d.decision === 'reject').length;
+    const stageApprovalsRequired = activeStage?.noOfApproval || 1;
+    const stageRejectsRequired = activeStage?.noOfReject || 1;
+
+    const isOpen = ['Pending', 'In Review'].includes(inst.status);
+    const alreadyDecidedThisStage = stageDecisions.some((d) => d.decidedById === user.id);
+    const hasApprovePerm = user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.approve);
+    const isSelfMaker = inst.submittedById === user.id;
+
+    let canCurrentUserApprove = false;
+    let cannotApproveReason = '';
+
+    if (!isOpen) {
+      cannotApproveReason = `Already finalized (${inst.status})`;
+    } else if (isSelfMaker) {
+      cannotApproveReason = 'Maker cannot approve own document';
+    } else if (alreadyDecidedThisStage) {
+      cannotApproveReason = 'Already voted in this stage';
+    } else if (user.roleCode === 'ADM') {
+      canCurrentUserApprove = true;
+    } else if (activeStage) {
+      const assigned = activeStage.approvers.find((a) => a.userId === user.id);
+      if (!assigned) {
+        cannotApproveReason = `Not assigned to "${activeStage.name}"`;
+      } else if (toDecimal(assigned.maxLimit).lt(toDecimal(inst.amountBase))) {
+        cannotApproveReason = `Exceeds signing limit (${inst.baseCurrencyCode} ${assigned.maxLimit.toFixed(2)})`;
+      } else {
+        canCurrentUserApprove = true;
+      }
+    } else if (hasApprovePerm) {
+      canCurrentUserApprove = true;
+    } else {
+      cannotApproveReason = 'No approval permission on role';
+    }
+
+    const canCancel = isOpen && (isSelfMaker || user.roleCode === 'ADM');
+    const canRestore =
+      ['Rejected', 'Clarification', 'Cancelled'].includes(inst.status) &&
+      (isSelfMaker || user.roleCode === 'ADM');
+
+    const stageName = activeStage?.name || 'Finance Review';
+    return {
+      id: inst.id,
+      entityType: inst.entityType,
+      entityId: inst.entityId,
+      itemType: mapping.itemType,
+      documentLabel: mapping.label,
+      docNo: inst.docNo,
+      title: inst.title,
+      companyId: inst.companyId,
+      branchId: inst.branchId,
+      outletId: inst.outletId,
+      outlet: inst.outletId ? outletNameMap.get(inst.outletId) || '' : 'Central / Head Office',
+      requester: inst.submittedBy.fullName,
+      requesterEmpNo: inst.submittedBy.empNo || '',
+      submittedById: inst.submittedById,
+      amount: toNumber(inst.amountBase),
+      baseCurrency: inst.baseCurrencyCode,
+      baseCurrencyCode: inst.baseCurrencyCode,
+      currency: inst.baseCurrencyCode,
+      templateId: inst.templateId,
+      templateCode: inst.template?.code || '',
+      templateName: inst.template?.name || 'Standard Approval Flow',
+      termMode: meta.termMode,
+      triggerTerm: inst.triggerSummary || 'Standard Workflow',
+      triggerSummary: inst.triggerSummary || 'Standard Workflow',
+      currentStageOrder: inst.currentStageOrder,
+      totalStages: inst.totalStages,
+      activeStageName: stageName,
+      currentStageName: stageName,
+      stageApprovalsCount,
+      stageApprovalsRequired,
+      stageRejectsCount,
+      stageRejectsRequired,
+      stages,
+      status: inst.status,
+      isSelfMaker,
+      canCurrentUserApprove,
+      cannotApproveReason,
+      canCancel,
+      canRestore,
+      createdAt: inst.createdAt.toISOString(),
+      completedAt: inst.completedAt ? inst.completedAt.toISOString() : null,
+      decisions: inst.decisions.map((d) => ({
+        id: d.id,
+        stageOrder: d.stageOrder,
+        decision: d.decision,
+        comment: d.comment,
+        decidedBy: d.decidedBy.fullName,
+        decidedByEmpNo: d.decidedBy.empNo || '',
+        decidedAt: d.decidedAt.toISOString(),
+      })),
+    };
+  }
+
+  async getQueue(
+    user: AuthenticatedUser,
+    filterType?: string,
+    companyId?: number,
+    outletId?: string,
+    mineOnly = false,
+    search?: string,
+  ) {
+    const scope = await getEffectiveScope(this.prisma, user);
+    const where: Prisma.ApprovalInstanceWhereInput = {
+      status: { in: ['Pending', 'In Review'] },
+    };
+
+    applyEntityScopeToWhere(
+      where as Record<string, unknown>,
+      scope,
+      { companyId, outletId },
+      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    );
+
+    const entityFilter = this.buildEntityTypeFilter(filterType);
+    if (entityFilter) where.entityType = entityFilter;
+
+    if (search?.trim()) {
+      const q = search.trim();
+      where.OR = [
+        { docNo: { contains: q, mode: 'insensitive' } },
+        { title: { contains: q, mode: 'insensitive' } },
+        { submittedBy: { fullName: { contains: q, mode: 'insensitive' } } },
+      ];
+    }
+
+    const { instances, outletNameMap } = await this.fetchEnrichedInstances(where);
+    const hasGlobalQueueRead = user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.read);
+    const serialized = instances
+      .map((inst) => this.serializeInstance(inst, user, outletNameMap))
+      .filter((item) => hasGlobalQueueRead || item.canCurrentUserApprove || item.submittedById === user.id);
+    return mineOnly ? serialized.filter((item) => item.canCurrentUserApprove) : serialized;
+  }
+
+  async getStatusReport(
+    user: AuthenticatedUser,
+    query?: {
+      status?: string;
+      type?: string;
+      originatorId?: number;
+      templateId?: number;
+      mineOriginated?: boolean;
+      fromDate?: string;
+      toDate?: string;
+      search?: string;
+      companyId?: number;
+      outletId?: string;
+    },
+  ) {
+    const scope = await getEffectiveScope(this.prisma, user);
+    const where: Prisma.ApprovalInstanceWhereInput = {};
+
+    applyEntityScopeToWhere(
+      where as Record<string, unknown>,
+      scope,
+      { companyId: query?.companyId, outletId: query?.outletId },
+      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    );
+
+    if (query?.status && query.status !== 'all') {
+      where.status = { equals: query.status, mode: 'insensitive' };
+    }
+    const entityFilter = this.buildEntityTypeFilter(query?.type);
+    if (entityFilter) where.entityType = entityFilter;
+    const hasGlobalStatusRead = user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.read);
+    if (query?.mineOriginated || !hasGlobalStatusRead) {
+      where.submittedById = user.id;
+    } else if (query?.originatorId) {
+      where.submittedById = query.originatorId;
+    }
+    if (query?.templateId) {
+      where.templateId = query.templateId;
+    }
+    if (query?.fromDate || query?.toDate) {
+      where.createdAt = {};
+      if (query.fromDate) where.createdAt.gte = parseDateOnly(query.fromDate);
+      if (query.toDate) {
+        const end = parseDateOnly(query.toDate);
+        end.setUTCHours(23, 59, 59, 999);
+        where.createdAt.lte = end;
+      }
+    }
+    if (query?.search?.trim()) {
+      const q = query.search.trim();
+      where.OR = [
+        { docNo: { contains: q, mode: 'insensitive' } },
+        { title: { contains: q, mode: 'insensitive' } },
+        { submittedBy: { fullName: { contains: q, mode: 'insensitive' } } },
+        { triggerSummary: { contains: q, mode: 'insensitive' } },
+      ];
+    }
+
+    const { instances, outletNameMap } = await this.fetchEnrichedInstances(where, 250);
+    const items = instances.map((inst) => this.serializeInstance(inst, user, outletNameMap));
+    const summary = {
+      total: items.length,
+      pending: items.filter((i) => i.status === 'Pending').length,
+      inReview: items.filter((i) => i.status === 'In Review').length,
+      approved: items.filter((i) => i.status === 'Approved').length,
+      rejected: items.filter((i) => i.status === 'Rejected').length,
+      clarification: items.filter((i) => i.status === 'Clarification').length,
+      cancelled: items.filter((i) => i.status === 'Cancelled').length,
+      superseded: items.filter((i) => i.status === 'Superseded').length,
+    };
+    return { items, summary };
+  }
+
+  // ==========================================================================
+  // 5. PARENT DOCUMENT STATUS SYNCHRONIZATION (ALL 10 ENTITY TYPES)
+  // ==========================================================================
+
+  private async syncParentDocumentStatus(
+    tx: Prisma.TransactionClient,
+    instance: { entityType: string; entityId: number; docNo: string },
+    nextDocStatus: string,
+    actor: AuthenticatedUser,
+    remarkNote: string | undefined,
+    auditStep: string,
+    changeAction: 'APPROVE' | 'REJECT' | 'CANCEL' | 'STATUS_CHANGE',
+    comment?: string,
+  ) {
+    if (instance.entityType === 'cash_deposit') {
+      const oldDep = await tx.cashDeposit.findUnique({ where: { id: instance.entityId } });
+      if (!oldDep) return;
+      const nextDep = await tx.cashDeposit.update({
+        where: { id: instance.entityId },
+        data: {
+          status: nextDocStatus,
+          ...(nextDocStatus === 'Approved' ? { approvedById: actor.id, approvedAt: new Date() } : {}),
+          ...(remarkNote ? { remark: remarkNote } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'CashDeposit',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldDep,
+          newValues: nextDep,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'petty_cash_request') {
+      const reqRecord = await tx.pettyCashRequest.findUnique({ where: { id: instance.entityId } });
+      if (!reqRecord) return;
+      const nextReq = await tx.pettyCashRequest.update({
+        where: { id: instance.entityId },
+        data: {
+          status: nextDocStatus,
+          ...(nextDocStatus === 'Approved'
+            ? {
+                approvedById: actor.id,
+                approvedByName: actor.fullName,
+                approvedDate: new Date(),
+                approvedAmount: reqRecord.approvedAmount ?? reqRecord.requestAmount,
+              }
+            : {}),
+          ...(remarkNote ? { remark: remarkNote } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'PettyCashRequest',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: reqRecord,
+          newValues: nextReq,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'petty_cash_bill') {
+      const bill = await tx.pettyCashBillSubmission.findUnique({ where: { id: instance.entityId } });
+      if (!bill) return;
+      const mappedStatus =
+        nextDocStatus === 'Approved'
+          ? 'Verified & Settled'
+          : nextDocStatus === 'Draft'
+            ? 'Draft / Pending'
+            : nextDocStatus;
+      const nextBill = await tx.pettyCashBillSubmission.update({
+        where: { id: instance.entityId },
+        data: {
+          status: mappedStatus,
+          ...(nextDocStatus === 'Approved' ? { verifiedById: actor.id, verifiedAt: new Date() } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'PettyCashBillSubmission',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: bill,
+          newValues: nextBill,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'sales_reconciliation') {
+      const oldRecon = await tx.salesReconciliation.findUnique({ where: { id: instance.entityId } });
+      if (!oldRecon) return;
+      const nextRecon = await tx.salesReconciliation.update({
+        where: { id: instance.entityId },
+        data: {
+          status: nextDocStatus,
+          ...(nextDocStatus === 'Approved'
+            ? {
+                approvedById: actor.id,
+                approverName: actor.fullName,
+                approvedAt: new Date(),
+                approverRemarks: comment?.trim() || 'Certified & Approved',
+              }
+            : {}),
+          ...(remarkNote ? { remark: remarkNote } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'SalesReconciliation',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldRecon,
+          newValues: nextRecon,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'cashier_payment') {
+      const oldPay = await tx.cashierPayment.findUnique({ where: { id: instance.entityId } });
+      if (!oldPay) return;
+      const nextPay = await tx.cashierPayment.update({
+        where: { id: instance.entityId },
+        data: {
+          approvalStatus: nextDocStatus,
+          ...(nextDocStatus === 'Approved' ? { approvedByName: actor.fullName } : {}),
+          ...(remarkNote ? { narration: `${oldPay.narration ? `${oldPay.narration} | ` : ''}${remarkNote}` } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'CashierPayment',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldPay,
+          newValues: nextPay,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'main_cashier_payment') {
+      const oldPay = await tx.mainCashierPayment.findUnique({ where: { id: instance.entityId } });
+      if (!oldPay) return;
+      const nextPay = await tx.mainCashierPayment.update({
+        where: { id: instance.entityId },
+        data: {
+          approvalStatus: nextDocStatus,
+          ...(nextDocStatus === 'Approved' ? { approvedByName: actor.fullName } : {}),
+          ...(remarkNote ? { narration: `${oldPay.narration ? `${oldPay.narration} | ` : ''}${remarkNote}` } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'MainCashierPayment',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldPay,
+          newValues: nextPay,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'cashier_settlement') {
+      const oldSet = await tx.cashierSettlement.findUnique({ where: { id: instance.entityId } });
+      if (!oldSet) return;
+      const mappedStatus = nextDocStatus === 'Approved' ? 'Accepted & Settled' : nextDocStatus;
+      const nextSet = await tx.cashierSettlement.update({
+        where: { id: instance.entityId },
+        data: {
+          status: mappedStatus,
+          ...(nextDocStatus === 'Approved' ? { acceptedById: actor.id, acceptedAt: new Date() } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'CashierSettlement',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldSet,
+          newValues: nextSet,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'main_cashier_settlement') {
+      const oldSet = await tx.mainCashierSettlement.findUnique({ where: { id: instance.entityId } });
+      if (!oldSet) return;
+      const nextSet = await tx.mainCashierSettlement.update({
+        where: { id: instance.entityId },
+        data: { status: nextDocStatus, updateUserId: actor.id },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'MainCashierSettlement',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldSet,
+          newValues: nextSet,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'outlet_bank_deposit') {
+      const oldBd = await tx.outletBankDeposit.findUnique({
+        where: { id: instance.entityId },
+        include: { collectionItems: true },
+      });
+      if (!oldBd) return;
+      const mappedStatus =
+        nextDocStatus === 'Approved'
+          ? oldBd.processFlowDecision === 'bank'
+            ? 'Completed Deposit'
+            : 'Carried Forward'
+          : nextDocStatus;
+      const nextBd = await tx.outletBankDeposit.update({
+        where: { id: instance.entityId },
+        data: { status: mappedStatus, updateUserId: actor.id },
+      });
+      if (nextDocStatus === 'Approved' && oldBd.processFlowDecision === 'bank' && oldBd.collectionItems.length > 0) {
+        const fullySettledIds = oldBd.collectionItems
+          .filter((item) => item.cashDepositId != null && toDecimal(item.balance).lte(0.009))
+          .map((item) => item.cashDepositId as number);
+        if (fullySettledIds.length > 0) {
+          await tx.cashDeposit.updateMany({
+            where: { id: { in: fullySettledIds }, status: 'Approved' },
+            data: { status: 'Posted', updateUserId: actor.id },
+          });
+        }
+      }
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'OutletBankDeposit',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldBd,
+          newValues: nextBd,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'float_reimbursement') {
+      const oldFr = await tx.floatReimbursement.findUnique({ where: { id: instance.entityId } });
+      if (!oldFr) return;
+      const nextFr = await tx.floatReimbursement.update({
+        where: { id: instance.entityId },
+        data: {
+          status: nextDocStatus,
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'FloatReimbursement',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldFr,
+          newValues: nextFr,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    }
+  }
+
+  // ==========================================================================
+  // 6. SAP B1 DECISION EXECUTION, BATCH DECIDE, CANCEL & RESTORE
+  // ==========================================================================
 
   async decide(
     actor: AuthenticatedUser,
@@ -683,7 +1650,7 @@ export class ApprovalsService {
       );
     }
 
-    // Entity scope enforcement for non-ADM approvers (when scope info is present on instance)
+    // Entity scope enforcement for non-ADM approvers
     if (!isUnrestrictedAdmin(actor)) {
       if (instance.companyId && actor.companyIds.length > 0 && !actor.companyIds.includes(instance.companyId)) {
         throw new ForbiddenException(
@@ -708,26 +1675,28 @@ export class ApprovalsService {
     );
     const activeStage = activeTemplateStage?.stage || null;
 
-    // Enforce stage assignment & max signing limit for non-ADM approvers
-    if (activeStage && actor.roleCode !== 'ADM') {
-      const assigned = activeStage.approvers.find((a) => a.userId === actor.id);
-      if (!assigned) {
-        throw new ForbiddenException(
-          `You are not an authorized approver for Stage ${instance.currentStageOrder} ("${activeStage.name}").`,
-        );
-      }
-      if (dto.decision === 'approve' && toDecimal(assigned.maxLimitBase).lt(toDecimal(instance.amountBase))) {
-        throw new ForbiddenException(
-          `Document amount (${instance.baseCurrencyCode} ${toNumber(instance.amountBase).toFixed(2)}) exceeds your signing limit (${instance.baseCurrencyCode} ${toNumber(assigned.maxLimitBase).toFixed(2)}) for stage "${activeStage.name}".`,
-        );
+    // Enforce SAP B1 stage assignment & max signing limit for non-ADM approvers
+    if (actor.roleCode !== 'ADM') {
+      if (activeStage) {
+        const assigned = activeStage.approvers.find((a) => a.userId === actor.id);
+        if (!assigned) {
+          throw new ForbiddenException(
+            `You are not an authorized approver for Stage ${instance.currentStageOrder} ("${activeStage.name}").`,
+          );
+        }
+        if (dto.decision === 'approve' && toDecimal(assigned.maxLimitBase).lt(toDecimal(instance.amountBase))) {
+          throw new ForbiddenException(
+            `Document amount (${instance.baseCurrencyCode} ${toNumber(instance.amountBase).toFixed(2)}) exceeds your signing limit (${instance.baseCurrencyCode} ${toNumber(assigned.maxLimitBase).toFixed(2)}) for stage "${activeStage.name}".`,
+          );
+        }
+      } else if (!actor.permissions?.approvals?.approve) {
+        throw new ForbiddenException('You do not have approval authorization for this document.');
       }
     }
 
-    // Prevent duplicate decision (approve or reject) by same user in the same stage
+    // Prevent duplicate decision by same user in the same stage
     const alreadyDecidedThisStage = instance.decisions.some(
-      (d) =>
-        d.stageOrder === instance.currentStageOrder &&
-        d.decidedById === actor.id,
+      (d) => d.stageOrder === instance.currentStageOrder && d.decidedById === actor.id,
     );
     if (alreadyDecidedThisStage) {
       throw new BadRequestException('You have already recorded a decision for this approval stage.');
@@ -741,9 +1710,7 @@ export class ApprovalsService {
           status: instance.status,
           currentStageOrder: instance.currentStageOrder,
         },
-        data: {
-          updateUserId: actor.id,
-        },
+        data: { updateUserId: actor.id },
       });
       if (claimed.count === 0) {
         throw new BadRequestException(
@@ -764,16 +1731,18 @@ export class ApprovalsService {
         },
       });
 
+      const priorStageDecisions = instance.decisions.filter(
+        (d) => d.stageOrder === instance.currentStageOrder,
+      );
       let nextInstanceStatus = instance.status;
       let nextStageOrder = instance.currentStageOrder;
       let nextDocStatus: string;
       let auditStep: string;
+      let advancedToStage = false;
 
       if (dto.decision === 'approve') {
         const approvalsInStage =
-          instance.decisions.filter(
-            (d) => d.stageOrder === instance.currentStageOrder && d.decision === 'approve',
-          ).length + 1;
+          priorStageDecisions.filter((d) => d.decision === 'approve').length + 1;
         const requiredInStage = activeStage?.noOfApproval || 1;
 
         if (approvalsInStage < requiredInStage) {
@@ -784,6 +1753,7 @@ export class ApprovalsService {
           nextStageOrder = instance.currentStageOrder + 1;
           nextInstanceStatus = 'In Review';
           nextDocStatus = 'In Review';
+          advancedToStage = true;
           auditStep = `Stage ${instance.currentStageOrder} (${activeStage?.name || 'Review'}) approved — advanced to Stage ${nextStageOrder}/${instance.totalStages}`;
         } else {
           nextInstanceStatus = 'Approved';
@@ -796,18 +1766,32 @@ export class ApprovalsService {
         auditStep = `Returned for Clarification at Stage ${instance.currentStageOrder}: ${dto.comment}`;
       } else {
         const rejectionsInStage =
-          instance.decisions.filter(
-            (d) => d.stageOrder === instance.currentStageOrder && d.decision === 'reject',
-          ).length + 1;
+          priorStageDecisions.filter((d) => d.decision === 'reject').length + 1;
+        const approvalsInStage =
+          priorStageDecisions.filter((d) => d.decision === 'approve').length;
         const requiredRejects = activeStage?.noOfReject || 1;
-        if (rejectionsInStage < requiredRejects) {
+        const requiredApprovals = activeStage?.noOfApproval || 1;
+
+        // Quorum deadlock check: can remaining undecided approvers still satisfy requiredApprovals?
+        const eligibleApprovers = (activeStage?.approvers || []).filter(
+          (a) => a.userId !== instance.submittedById,
+        );
+        const decidedUserIds = new Set([...priorStageDecisions.map((d) => d.decidedById), actor.id]);
+        const remainingUndecided = eligibleApprovers.filter((a) => !decidedUserIds.has(a.userId)).length;
+        const quorumUnreachable =
+          eligibleApprovers.length > 0 && approvalsInStage + remainingUndecided < requiredApprovals;
+
+        if (rejectionsInStage >= requiredRejects || quorumUnreachable) {
+          nextInstanceStatus = 'Rejected';
+          nextDocStatus = 'Rejected';
+          auditStep =
+            rejectionsInStage >= requiredRejects
+              ? `Rejected at Stage ${instance.currentStageOrder}: ${dto.comment}`
+              : `Rejected at Stage ${instance.currentStageOrder} (approval quorum ${requiredApprovals} no longer reachable): ${dto.comment}`;
+        } else {
           nextInstanceStatus = 'In Review';
           nextDocStatus = 'In Review';
           auditStep = `Stage ${instance.currentStageOrder} partial rejection (${rejectionsInStage}/${requiredRejects}): ${dto.comment}`;
-        } else {
-          nextInstanceStatus = 'Rejected';
-          nextDocStatus = 'Rejected';
-          auditStep = `Rejected at Stage ${instance.currentStageOrder}: ${dto.comment}`;
         }
       }
 
@@ -823,101 +1807,21 @@ export class ApprovalsService {
         },
       });
 
-      // Synchronize parent financial document status + capture full before/after for ChangeLogs
       const remarkNote = dto.comment?.trim()
         ? `${dto.decision === 'approve' ? 'Approver' : 'Returned'}: ${dto.comment.trim()}`
         : undefined;
       const changeAction = dto.decision === 'approve' ? 'APPROVE' : 'REJECT';
 
-      if (instance.entityType === 'cash_deposit') {
-        const oldDep = await tx.cashDeposit.findUnique({ where: { id: instance.entityId } });
-        const nextDep = await tx.cashDeposit.update({
-          where: { id: instance.entityId },
-          data: {
-            status: nextDocStatus,
-            ...(nextDocStatus === 'Approved'
-              ? { approvedById: actor.id, approvedAt: new Date() }
-              : {}),
-            ...(remarkNote ? { remark: remarkNote } : {}),
-            updateUserId: actor.id,
-          },
-        });
-        if (this.changeLogService) {
-          await this.changeLogService.logAction({
-            action: changeAction,
-            tableName: 'CashDeposit',
-            recordId: instance.entityId,
-            recordCode: instance.docNo,
-            oldValues: oldDep,
-            newValues: nextDep,
-            description: auditStep,
-            actor,
-            tx,
-          });
-        }
-      } else if (instance.entityType === 'petty_cash_request') {
-        const reqRecord = await tx.pettyCashRequest.findUnique({ where: { id: instance.entityId } });
-        const nextReq = await tx.pettyCashRequest.update({
-          where: { id: instance.entityId },
-          data: {
-            status: nextDocStatus,
-            ...(nextDocStatus === 'Approved'
-              ? {
-                  approvedById: actor.id,
-                  approvedByName: actor.fullName,
-                  approvedDate: new Date(),
-                  approvedAmount: reqRecord?.approvedAmount ?? reqRecord?.requestAmount,
-                }
-              : {}),
-            ...(remarkNote ? { remark: remarkNote } : {}),
-            updateUserId: actor.id,
-          },
-        });
-        if (this.changeLogService) {
-          await this.changeLogService.logAction({
-            action: changeAction,
-            tableName: 'PettyCashRequest',
-            recordId: instance.entityId,
-            recordCode: instance.docNo,
-            oldValues: reqRecord,
-            newValues: nextReq,
-            description: auditStep,
-            actor,
-            tx,
-          });
-        }
-      } else if (instance.entityType === 'sales_reconciliation') {
-        const oldRecon = await tx.salesReconciliation.findUnique({ where: { id: instance.entityId } });
-        const nextRecon = await tx.salesReconciliation.update({
-          where: { id: instance.entityId },
-          data: {
-            status: nextDocStatus,
-            ...(nextDocStatus === 'Approved'
-              ? {
-                  approvedById: actor.id,
-                  approverName: actor.fullName,
-                  approvedAt: new Date(),
-                  approverRemarks: dto.comment?.trim() || 'Certified & Approved',
-                }
-              : {}),
-            ...(remarkNote ? { remark: remarkNote } : {}),
-            updateUserId: actor.id,
-          },
-        });
-        if (this.changeLogService) {
-          await this.changeLogService.logAction({
-            action: changeAction,
-            tableName: 'SalesReconciliation',
-            recordId: instance.entityId,
-            recordCode: instance.docNo,
-            oldValues: oldRecon,
-            newValues: nextRecon,
-            description: auditStep,
-            actor,
-            tx,
-          });
-        }
-      }
+      await this.syncParentDocumentStatus(
+        tx,
+        instance,
+        nextDocStatus,
+        actor,
+        remarkNote,
+        auditStep,
+        changeAction,
+        dto.comment,
+      );
 
       await this.auditService.log({
         entityType: instance.entityType,
@@ -933,18 +1837,37 @@ export class ApprovalsService {
         tx,
       });
 
-      return { updatedInstance, nextDocStatus, auditStep };
+      return { updatedInstance, nextDocStatus, auditStep, advancedToStage, nextStageOrder };
     });
 
     // Notify submitter outside transaction
-    await this.notificationsService.createSystemAlert({
-      title: `${instance.docNo} — ${result.nextDocStatus}`,
-      message: result.auditStep,
-      severity: dto.decision === 'approve' ? 'info' : 'warning',
-      entityType: instance.entityType,
-      entityId: instance.entityId,
-      recipientUserId: instance.submittedById,
-    });
+    await this.notificationsService
+      .createSystemAlert({
+        title: `${instance.docNo} — ${result.nextDocStatus}`,
+        message: result.auditStep,
+        severity: dto.decision === 'approve' ? 'info' : 'warning',
+        entityType: instance.entityType,
+        entityId: instance.entityId,
+        recipientUserId: instance.submittedById,
+      })
+      .catch(() => undefined);
+
+    // Notify next stage's authorizers if stage advanced
+    if (result.advancedToStage) {
+      const nextStageRow = instance.template?.stages.find((s) => s.stageOrder === result.nextStageOrder);
+      const nextApproverIds = (nextStageRow?.stage?.approvers || [])
+        .map((a) => a.userId)
+        .filter((uid) => uid !== instance.submittedById);
+      await this.notifyStageApprovers(
+        nextApproverIds,
+        instance.docNo,
+        instance.entityType,
+        instance.entityId,
+        nextStageRow?.stage?.name || `Stage ${result.nextStageOrder}`,
+        toNumber(instance.amountBase),
+        instance.baseCurrencyCode,
+      );
+    }
 
     return {
       id: result.updatedInstance.id,
@@ -957,13 +1880,157 @@ export class ApprovalsService {
     };
   }
 
+  async batchDecide(actor: AuthenticatedUser, dto: BatchApprovalDecisionDto) {
+    if (!dto.decisions || dto.decisions.length === 0) {
+      throw new BadRequestException('Select at least one approval decision to process.');
+    }
+    const results: Array<{
+      instanceId: number;
+      success: boolean;
+      docNo?: string;
+      status?: string;
+      documentStatus?: string;
+      message?: string;
+      error?: string;
+    }> = [];
+
+    for (const item of dto.decisions) {
+      try {
+        const res = await this.decide(actor, item.instanceId, {
+          decision: item.decision,
+          comment: item.comment,
+        });
+        results.push({
+          instanceId: item.instanceId,
+          success: true,
+          docNo: res.docNo,
+          status: res.status,
+          documentStatus: res.documentStatus,
+          message: res.message,
+        });
+      } catch (err) {
+        results.push({
+          instanceId: item.instanceId,
+          success: false,
+          error: err instanceof Error ? err.message : 'Decision failed',
+        });
+      }
+    }
+
+    const succeeded = results.filter((r) => r.success).length;
+    const failed = results.length - succeeded;
+    return { total: results.length, succeeded, failed, results };
+  }
+
+  async cancelApprovalRequest(actor: AuthenticatedUser, instanceId: number, reason?: string) {
+    const instance = await this.prisma.approvalInstance.findUnique({ where: { id: instanceId } });
+    if (!instance) throw new NotFoundException(`Approval request #${instanceId} not found.`);
+    if (!['Pending', 'In Review'].includes(instance.status)) {
+      throw new BadRequestException(`Only Pending or In Review approval requests can be cancelled (current: "${instance.status}").`);
+    }
+    if (instance.submittedById !== actor.id && actor.roleCode !== 'ADM') {
+      throw new ForbiddenException('Only the Originator or a System Administrator can cancel this approval request.');
+    }
+
+    const note = reason?.trim() || 'Withdrawn / Cancelled by Originator';
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.approvalInstance.update({
+        where: { id: instanceId },
+        data: {
+          status: 'Cancelled',
+          completedAt: new Date(),
+          updateUserId: actor.id,
+        },
+      });
+
+      const auditStep = `Approval request cancelled (${note}) — source document reverted to Draft`;
+      await this.syncParentDocumentStatus(
+        tx,
+        instance,
+        'Draft',
+        actor,
+        `Approval Cancelled: ${note}`,
+        auditStep,
+        'CANCEL',
+        note,
+      );
+
+      await this.auditService.log({
+        entityType: instance.entityType,
+        entityId: instance.entityId,
+        docNo: instance.docNo,
+        action: 'APPROVAL_CANCEL',
+        step: auditStep,
+        fromStatus: instance.status,
+        toStatus: 'Draft',
+        performedById: actor.id,
+        performedByName: actor.fullName,
+        remarks: note,
+        tx,
+      });
+    });
+
+    return {
+      id: instanceId,
+      docNo: instance.docNo,
+      status: 'Cancelled',
+      documentStatus: 'Draft',
+      message: `Approval request for ${instance.docNo} cancelled; document reverted to Draft.`,
+    };
+  }
+
+  async restoreApprovalRequest(actor: AuthenticatedUser, instanceId: number) {
+    const instance = await this.prisma.approvalInstance.findUnique({ where: { id: instanceId } });
+    if (!instance) throw new NotFoundException(`Approval request #${instanceId} not found.`);
+    if (!['Rejected', 'Clarification', 'Cancelled'].includes(instance.status)) {
+      throw new BadRequestException(`Only Rejected, Clarification, or Cancelled approval requests can be restored to Draft.`);
+    }
+    if (instance.submittedById !== actor.id && actor.roleCode !== 'ADM') {
+      throw new ForbiddenException('Only the Originator or a System Administrator can restore this document to Draft.');
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const auditStep = `Restored ${instance.docNo} to Draft for revision and resubmission`;
+      await this.syncParentDocumentStatus(
+        tx,
+        instance,
+        'Draft',
+        actor,
+        'Restored to Draft for resubmission',
+        auditStep,
+        'STATUS_CHANGE',
+      );
+
+      await this.auditService.log({
+        entityType: instance.entityType,
+        entityId: instance.entityId,
+        docNo: instance.docNo,
+        action: 'APPROVAL_RESTORE',
+        step: auditStep,
+        fromStatus: instance.status,
+        toStatus: 'Draft',
+        performedById: actor.id,
+        performedByName: actor.fullName,
+        tx,
+      });
+    });
+
+    return {
+      id: instanceId,
+      docNo: instance.docNo,
+      documentStatus: 'Draft',
+      message: `Document ${instance.docNo} restored to Draft and ready for revision & resubmission.`,
+    };
+  }
+
   /**
    * Direct helper when approve/reject is triggered from a module screen or RightDrawer
    * using (entityType, entityId) instead of approvalInstanceId.
    */
   async decideByEntity(
     actor: AuthenticatedUser,
-    entityType: 'cash_deposit' | 'petty_cash_request' | 'sales_reconciliation',
+    entityType: ApprovalEntityType,
     entityId: number,
     dto: ApprovalDecisionDto,
   ) {

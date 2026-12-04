@@ -562,8 +562,10 @@ export class SalesReconService {
         }
       }
 
+      let effectiveReconStatus = nextStatus;
+      let reconApprovalNote = '';
       if (['Submitted', 'In Review'].includes(nextStatus)) {
-        await this.approvalsService.initiateApproval({
+        const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'sales_reconciliation',
           documentKey: 'salesReconciliation',
           entityId: reconId!,
@@ -576,17 +578,34 @@ export class SalesReconService {
           amountBase: toNumber(netSales),
           baseCurrencyCode: baseInfo.code,
           varianceBase: toNumber(variance),
+          isUpdate: Boolean(editId),
+          originatorRemarks: dto.remark || undefined,
           tx,
         });
+        if (approvalRes?.autoApproved) {
+          effectiveReconStatus = 'Approved';
+          reconApprovalNote = ` — ${approvalRes.triggerSummary}`;
+          await tx.salesReconciliation.update({
+            where: { id: reconId! },
+            data: {
+              status: 'Approved',
+              approvedById: user.id,
+              approverName: 'Auto-Approved (SAP B1 Policy)',
+              approvedAt: new Date(),
+              approverRemarks: approvalRes.triggerSummary,
+              updateUserId: user.id,
+            },
+          });
+        }
       }
 
       await this.auditService.log({
         entityType: 'sales_reconciliation',
         entityId: reconId!,
         docNo,
-        action: editId ? 'UPDATE' : 'CREATE',
-        step: `${editId ? 'Updated' : 'Created'} Sales Reconciliation (${varianceStatus})`,
-        toStatus: nextStatus,
+        action: effectiveReconStatus === 'Approved' ? 'AUTO_APPROVE' : editId ? 'UPDATE' : 'CREATE',
+        step: `${editId ? 'Updated' : 'Created'} Sales Reconciliation (${varianceStatus})${reconApprovalNote}`,
+        toStatus: effectiveReconStatus,
         performedById: user.id,
         performedByName: user.fullName,
         remarks: dto.remark || null,
@@ -953,6 +972,9 @@ export class SalesReconService {
         amountBase: toNumber(recon.netSales),
         baseCurrencyCode: recon.baseCurrencyCode,
         varianceBase: toNumber(recon.varianceAmount),
+        isUpdate: true,
+        forceApproval: true,
+        originatorRemarks: dto.reason.trim(),
         tx,
       });
       if (this.changeLogService) {

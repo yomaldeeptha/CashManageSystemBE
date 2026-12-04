@@ -421,8 +421,10 @@ export class PettyCashService {
         });
       }
 
+      let effectiveStatus = status;
+      let approvalNote = '';
       if (status === 'Submitted') {
-        await this.approvalsService.initiateApproval({
+        const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'petty_cash_request',
           documentKey: 'pettyCashAdvance',
           entityId: created.id,
@@ -434,17 +436,35 @@ export class PettyCashService {
           submittedById: user.id,
           amountBase: toNumber(baseAmount),
           baseCurrencyCode: baseCurrency,
+          department: dept.name,
+          currency: cur.code,
+          originatorRemarks: dto.remark || undefined,
           tx,
         });
+        if (approvalRes?.autoApproved) {
+          effectiveStatus = 'Approved';
+          approvalNote = ` — ${approvalRes.triggerSummary}`;
+          await tx.pettyCashRequest.update({
+            where: { id: created.id },
+            data: {
+              status: 'Approved',
+              approvedById: user.id,
+              approvedByName: 'Auto-Approved (SAP B1 Policy)',
+              approvedDate: new Date(),
+              approvedAmount: toPrismaDecimal(dto.requestAmount),
+              updateUserId: user.id,
+            },
+          });
+        }
       }
 
       await this.auditService.log({
         entityType: 'petty_cash_request',
         entityId: created.id,
         docNo: created.requestId,
-        action: status === 'Draft' ? 'SAVE_DRAFT' : 'SUBMIT',
-        step: status === 'Draft' ? 'Saved Petty Cash Request Draft' : 'Submitted Petty Cash Request for Approval',
-        toStatus: status,
+        action: effectiveStatus === 'Draft' ? 'SAVE_DRAFT' : effectiveStatus === 'Approved' ? 'AUTO_APPROVE' : 'SUBMIT',
+        step: effectiveStatus === 'Draft' ? 'Saved Petty Cash Request Draft' : `Submitted Petty Cash Request for Approval${approvalNote}`,
+        toStatus: effectiveStatus,
         performedById: user.id,
         performedByName: user.fullName,
         remarks: dto.remark || null,
@@ -531,8 +551,10 @@ export class PettyCashService {
         });
       }
 
+      let effectiveStatus = nextStatus;
+      let approvalNote = '';
       if (nextStatus === 'Submitted') {
-        await this.approvalsService.initiateApproval({
+        const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'petty_cash_request',
           documentKey: 'pettyCashAdvance',
           entityId: id,
@@ -544,21 +566,41 @@ export class PettyCashService {
           submittedById: user.id,
           amountBase: toNumber(baseAmount),
           baseCurrencyCode: baseCurrency,
+          department: dept.name,
+          currency: cur.code,
+          isUpdate: existing.status !== 'Draft',
+          isResubmission: existing.status === 'Rejected',
+          originatorRemarks: dto.remark || undefined,
           tx,
         });
+        if (approvalRes?.autoApproved) {
+          effectiveStatus = 'Approved';
+          approvalNote = ` — ${approvalRes.triggerSummary}`;
+          await tx.pettyCashRequest.update({
+            where: { id },
+            data: {
+              status: 'Approved',
+              approvedById: user.id,
+              approvedByName: 'Auto-Approved (SAP B1 Policy)',
+              approvedDate: new Date(),
+              approvedAmount: toPrismaDecimal(dto.requestAmount),
+              updateUserId: user.id,
+            },
+          });
+        }
       }
 
       await this.auditService.log({
         entityType: 'petty_cash_request',
         entityId: id,
         docNo: updated.requestId,
-        action: nextStatus === 'Submitted' ? 'UPDATE_AND_SUBMIT' : 'UPDATE_DRAFT',
+        action: effectiveStatus === 'Approved' ? 'AUTO_APPROVE' : nextStatus === 'Submitted' ? 'UPDATE_AND_SUBMIT' : 'UPDATE_DRAFT',
         step:
           nextStatus === 'Submitted'
-            ? 'Updated & Submitted Petty Cash Request for Approval'
+            ? `Updated & Submitted Petty Cash Request for Approval${approvalNote}`
             : 'Updated Petty Cash Request Draft',
         fromStatus: existing.status,
-        toStatus: nextStatus,
+        toStatus: effectiveStatus,
         performedById: user.id,
         performedByName: user.fullName,
         remarks: dto.remark || null,
@@ -585,7 +627,11 @@ export class PettyCashService {
         where: { id },
         data: { status: 'Submitted', updateUserId: user.id },
       });
-      await this.approvalsService.initiateApproval({
+      const reqFull = await tx.pettyCashRequest.findUnique({
+        where: { id },
+        include: { department: true, currency: true },
+      });
+      const approvalRes = await this.approvalsService.initiateApproval({
         entityType: 'petty_cash_request',
         documentKey: 'pettyCashAdvance',
         entityId: req.id,
@@ -597,8 +643,28 @@ export class PettyCashService {
         submittedById: user.id,
         amountBase: toNumber(req.baseAmount),
         baseCurrencyCode: req.baseCurrencyCode,
+        department: reqFull?.department?.name,
+        currency: reqFull?.currency?.code,
+        isResubmission: req.status === 'Rejected',
         tx,
       });
+      let effectiveStatus = 'Submitted';
+      let stepNote = `Submitted Petty Cash Request ${req.requestId} for Approval`;
+      if (approvalRes?.autoApproved) {
+        effectiveStatus = 'Approved';
+        stepNote = `Submitted Petty Cash Request ${req.requestId} — ${approvalRes.triggerSummary}`;
+        await tx.pettyCashRequest.update({
+          where: { id },
+          data: {
+            status: 'Approved',
+            approvedById: user.id,
+            approvedByName: 'Auto-Approved (SAP B1 Policy)',
+            approvedDate: new Date(),
+            approvedAmount: req.requestAmount,
+            updateUserId: user.id,
+          },
+        });
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: 'STATUS_CHANGE',
@@ -606,8 +672,8 @@ export class PettyCashService {
           recordId: id,
           recordCode: req.requestId,
           oldValues: req,
-          newValues: updated,
-          description: `Submitted Petty Cash Request ${req.requestId} for approval`,
+          newValues: { ...updated, status: effectiveStatus },
+          description: stepNote,
           actor: user,
           tx,
         });
@@ -616,10 +682,10 @@ export class PettyCashService {
         entityType: 'petty_cash_request',
         entityId: id,
         docNo: req.requestId,
-        action: 'SUBMIT',
-        step: `Submitted Petty Cash Request ${req.requestId} for Approval`,
+        action: effectiveStatus === 'Approved' ? 'AUTO_APPROVE' : 'SUBMIT',
+        step: stepNote,
         fromStatus: req.status,
-        toStatus: 'Submitted',
+        toStatus: effectiveStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -1689,13 +1755,46 @@ export class PettyCashService {
         });
       }
 
+      let effectiveBillStatus = sub.status;
+      if (typeof this.approvalsService?.initiateApproval === 'function') {
+        const { baseCurrency: billBaseCur, baseAmount: billBaseAmt } = await this.fxResolver.convertToBase(
+          toNumber(totalBillBase),
+          'MVR',
+        );
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'petty_cash_bill',
+          documentKey: 'pettyCashBillSettlement',
+          entityId: sub.id,
+          docNo: sub.docNo,
+          title: `Petty Cash Bill Settlement: ${sub.employeeName} (${preparedLines.length} bills)`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(billBaseAmt),
+          baseCurrencyCode: billBaseCur,
+          department: sub.departmentName,
+          currency: 'MVR',
+          iouAgeDays: sub.dueDays || 0,
+          originatorRemarks: dto.approverRemark || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          effectiveBillStatus = 'Verified & Settled';
+          await tx.pettyCashBillSubmission.update({
+            where: { id: sub.id },
+            data: { status: 'Verified & Settled', verifiedById: user.id, verifiedAt: new Date(), updateUserId: user.id },
+          });
+        }
+      }
+
       await this.auditService.log({
         entityType: 'petty_cash_bill_submission',
         entityId: sub.id,
         docNo: sub.docNo,
-        action: 'CREATE',
+        action: effectiveBillStatus === 'Verified & Settled' ? 'AUTO_APPROVE' : 'CREATE',
         step: `Submitted ${preparedLines.length} expense bill(s) totaling MVR ${toNumber(totalBillBase).toFixed(2)} (GST: ${toNumber(totalTaxBase).toFixed(2)}, Return: ${toNumber(enteredReturnAmount).toFixed(2)}, Remaining: ${toNumber(finalRemaining).toFixed(2)})`,
-        toStatus: sub.status,
+        toStatus: effectiveBillStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -2479,6 +2578,33 @@ export class PettyCashService {
         where: { id },
         data: { status: 'Submitted for Treasury Clearing', updateUserId: user.id },
       });
+      let effectiveReimbStatus = 'Submitted for Treasury Clearing';
+      let reimbStep = `Submitted Float Reimbursement ${existing.docNo} for Treasury Clearing`;
+      if (typeof this.approvalsService?.initiateApproval === 'function') {
+        const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'float_reimbursement',
+          documentKey: 'bankDepositJournal',
+          entityId: id,
+          docNo: existing.docNo,
+          title: `Float Reimbursement: ${existing.floatAccountName}`,
+          companyId: existing.companyId,
+          branchId: existing.branchId,
+          outletId: existing.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(existing.reimburseAmount),
+          baseCurrencyCode: existing.baseCurrencyCode || baseInfo.code,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          effectiveReimbStatus = 'Approved';
+          reimbStep = `Float Reimbursement ${existing.docNo} — ${approvalRes.triggerSummary}`;
+          await tx.floatReimbursement.update({
+            where: { id },
+            data: { status: 'Approved', updateUserId: user.id },
+          });
+        }
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: 'STATUS_CHANGE',
@@ -2486,8 +2612,8 @@ export class PettyCashService {
           recordId: id,
           recordCode: existing.docNo,
           oldValues: existing,
-          newValues: next,
-          description: `Submitted Float Reimbursement ${existing.docNo} for Treasury Clearing`,
+          newValues: { ...next, status: effectiveReimbStatus },
+          description: reimbStep,
           actor: user,
           tx,
         });
@@ -2496,10 +2622,10 @@ export class PettyCashService {
         entityType: 'float_reimbursement',
         entityId: id,
         docNo: existing.docNo,
-        action: 'SUBMIT',
-        step: `Submitted Float Reimbursement ${existing.docNo} for Treasury Clearing`,
+        action: effectiveReimbStatus === 'Approved' ? 'AUTO_APPROVE' : 'SUBMIT',
+        step: reimbStep,
         fromStatus: existing.status,
-        toStatus: 'Submitted for Treasury Clearing',
+        toStatus: effectiveReimbStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,

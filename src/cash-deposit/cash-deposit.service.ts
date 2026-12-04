@@ -804,8 +804,10 @@ export class CashDepositService {
         });
       }
 
+      let effectiveStatus = status;
+      let approvalNote = '';
       if (status === 'Submitted') {
-        await this.approvalsService.initiateApproval({
+        const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'cash_deposit',
           documentKey: 'cashCollectionDeposit',
           entityId: dep.id,
@@ -817,20 +819,37 @@ export class CashDepositService {
           submittedById: user.id,
           amountBase: toNumber(totalBase),
           baseCurrencyCode: baseInfo.code,
+          varianceBase: toNumber(totalDifferenceBase),
+          currency: resolvedLines[0]?.currencyCode,
+          forceApproval: hasDifference,
+          originatorRemarks: dto.remark || undefined,
           tx,
         });
+        if (approvalRes?.autoApproved) {
+          effectiveStatus = 'Approved';
+          approvalNote = ` — ${approvalRes.triggerSummary}`;
+          await tx.cashDeposit.update({
+            where: { id: dep.id },
+            data: {
+              status: 'Approved',
+              approvedById: user.id,
+              approvedAt: new Date(),
+              updateUserId: user.id,
+            },
+          });
+        }
       }
 
       await this.auditService.log({
         entityType: 'cash_deposit',
         entityId: dep.id,
         docNo: dep.docNo,
-        action: status === 'Draft' ? 'SAVE_DRAFT' : 'SUBMIT',
+        action: effectiveStatus === 'Draft' ? 'SAVE_DRAFT' : effectiveStatus === 'Approved' ? 'AUTO_APPROVE' : 'SUBMIT',
         step:
-          status === 'Draft'
+          effectiveStatus === 'Draft'
             ? 'Created & Saved Draft'
-            : `Submitted Cash Collection Slip (${dep.envelopeNo})`,
-        toStatus: status,
+            : `Submitted Cash Collection Slip (${dep.envelopeNo})${approvalNote}`,
+        toStatus: effectiveStatus,
         performedById: user.id,
         performedByName: `${user.fullName}${user.empNo ? ` (${user.empNo})` : ''}`,
         remarks: dto.remark || null,
@@ -1073,8 +1092,10 @@ export class CashDepositService {
         });
       }
 
+      let effectiveStatus = nextStatus;
+      let approvalNote = '';
       if (nextStatus === 'Submitted') {
-        await this.approvalsService.initiateApproval({
+        const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'cash_deposit',
           documentKey: 'cashCollectionDeposit',
           entityId: id,
@@ -1086,21 +1107,40 @@ export class CashDepositService {
           submittedById: user.id,
           amountBase: toNumber(totalBase),
           baseCurrencyCode: baseInfo.code,
+          varianceBase: toNumber(totalDifferenceBase),
+          currency: resolvedLines[0]?.currencyCode,
+          isUpdate: existing.status !== 'Draft',
+          isResubmission: existing.status === 'Rejected',
+          forceApproval: hasDifference,
+          originatorRemarks: dto.remark || undefined,
           tx,
         });
+        if (approvalRes?.autoApproved) {
+          effectiveStatus = 'Approved';
+          approvalNote = ` — ${approvalRes.triggerSummary}`;
+          await tx.cashDeposit.update({
+            where: { id },
+            data: {
+              status: 'Approved',
+              approvedById: user.id,
+              approvedAt: new Date(),
+              updateUserId: user.id,
+            },
+          });
+        }
       }
 
       await this.auditService.log({
         entityType: 'cash_deposit',
         entityId: id,
         docNo: updated.docNo,
-        action: nextStatus === 'Submitted' ? 'UPDATE_AND_SUBMIT' : 'UPDATE_DRAFT',
+        action: effectiveStatus === 'Approved' ? 'AUTO_APPROVE' : nextStatus === 'Submitted' ? 'UPDATE_AND_SUBMIT' : 'UPDATE_DRAFT',
         step:
           nextStatus === 'Submitted'
-            ? `Updated & Submitted Cash Collection Slip (${updated.envelopeNo})`
+            ? `Updated & Submitted Cash Collection Slip (${updated.envelopeNo})${approvalNote}`
             : 'Updated Cash Collection Draft',
         fromStatus: existing.status,
-        toStatus: nextStatus,
+        toStatus: effectiveStatus,
         performedById: user.id,
         performedByName: `${user.fullName}${user.empNo ? ` (${user.empNo})` : ''}`,
         remarks: dto.remark || null,
@@ -1137,7 +1177,8 @@ export class CashDepositService {
           tx,
         });
       }
-      await this.approvalsService.initiateApproval({
+      const hasVariance = toDecimal(dep.totalDifferenceBase || 0).abs().gt(0.009);
+      const approvalRes = await this.approvalsService.initiateApproval({
         entityType: 'cash_deposit',
         documentKey: 'cashCollectionDeposit',
         entityId: dep.id,
@@ -1149,16 +1190,29 @@ export class CashDepositService {
         submittedById: user.id,
         amountBase: toNumber(dep.totalBaseAmount),
         baseCurrencyCode: dep.baseCurrencyCode,
+        varianceBase: toNumber(dep.totalDifferenceBase || 0),
+        isResubmission: dep.status === 'Rejected',
+        forceApproval: hasVariance,
         tx,
       });
+      let effectiveStatus = 'Submitted';
+      let stepNote = 'Submitted Cash Collection Slip for Maker-Checker Review';
+      if (approvalRes?.autoApproved) {
+        effectiveStatus = 'Approved';
+        stepNote = `Submitted Cash Collection Slip — ${approvalRes.triggerSummary}`;
+        await tx.cashDeposit.update({
+          where: { id },
+          data: { status: 'Approved', approvedById: user.id, approvedAt: new Date(), updateUserId: user.id },
+        });
+      }
       await this.auditService.log({
         entityType: 'cash_deposit',
         entityId: id,
         docNo: dep.docNo,
-        action: 'SUBMIT',
-        step: 'Submitted Cash Collection Slip for Maker-Checker Review',
+        action: effectiveStatus === 'Approved' ? 'AUTO_APPROVE' : 'SUBMIT',
+        step: stepNote,
         fromStatus: dep.status,
-        toStatus: 'Submitted',
+        toStatus: effectiveStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -1604,11 +1658,39 @@ export class CashDepositService {
         });
       }
 
+      if (payment.approvalStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'cashier_payment',
+          documentKey: 'cashierTransfer',
+          entityId: payment.id,
+          docNo: payment.docNo,
+          title: `Cashier Payment: ${payment.vendorName}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(baseAmount),
+          baseCurrencyCode: baseCurrency,
+          department: payment.departmentName,
+          currency: cur.code,
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          payment.approvalStatus = 'Approved';
+          payment.approvedByName = 'Auto-Approved (SAP B1 Policy)';
+          await tx.cashierPayment.update({
+            where: { id: payment.id },
+            data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+          });
+        }
+      }
+
       await this.auditService.log({
         entityType: 'cashier_payment',
         entityId: payment.id,
         docNo: payment.docNo,
-        action: 'CREATE',
+        action: payment.approvalStatus === 'Approved' ? 'AUTO_APPROVE' : 'CREATE',
         step: `Created Cashier Payment Voucher ${payment.paymentVoucherNo} (${cur.code} ${dto.amount})`,
         toStatus: payment.approvalStatus,
         performedById: user.id,
@@ -1797,11 +1879,41 @@ export class CashDepositService {
         });
       }
 
+      if (saved.approvalStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'cashier_payment',
+          documentKey: 'cashierTransfer',
+          entityId: saved.id,
+          docNo: saved.docNo,
+          title: `Cashier Payment: ${saved.vendorName}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(baseAmount),
+          baseCurrencyCode: baseCurrency,
+          department: saved.departmentName,
+          currency: cur.code,
+          isUpdate: existing.approvalStatus !== 'Draft',
+          isResubmission: existing.approvalStatus === 'Rejected',
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          saved.approvalStatus = 'Approved';
+          saved.approvedByName = 'Auto-Approved (SAP B1 Policy)';
+          await tx.cashierPayment.update({
+            where: { id: saved.id },
+            data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+          });
+        }
+      }
+
       await this.auditService.log({
         entityType: 'cashier_payment',
         entityId: saved.id,
         docNo: saved.docNo,
-        action: 'UPDATE',
+        action: saved.approvalStatus === 'Approved' ? 'AUTO_APPROVE' : 'UPDATE',
         step: `Updated Cashier Payment ${saved.docNo} (${cur.code} ${dto.amount})`,
         toStatus: saved.approvalStatus,
         performedById: user.id,
@@ -2638,13 +2750,42 @@ export class CashDepositService {
             tx,
           });
         }
+        let effectiveMainStatus = updated.approvalStatus;
+        if (effectiveMainStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
+          const approvalRes = await this.approvalsService.initiateApproval({
+            entityType: 'main_cashier_payment',
+            documentKey: 'cashierTransfer',
+            entityId: updated.id,
+            docNo: updated.docNo,
+            title: `Main Cashier Payment: ${updated.vendorName}`,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            submittedById: user.id,
+            amountBase: toNumber(baseAmount),
+            baseCurrencyCode: baseCurrency,
+            department: updated.departmentName,
+            currency: cur.code,
+            isUpdate: oldMainPay?.approvalStatus !== 'Draft',
+            isResubmission: oldMainPay?.approvalStatus === 'Rejected',
+            originatorRemarks: dto.narration || undefined,
+            tx,
+          });
+          if (approvalRes?.autoApproved) {
+            effectiveMainStatus = 'Approved';
+            await tx.mainCashierPayment.update({
+              where: { id: updated.id },
+              data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+            });
+          }
+        }
         await this.auditService.log({
           entityType: 'main_cashier_payment',
           entityId: updated.id,
           docNo: updated.docNo,
-          action: 'UPDATE',
+          action: effectiveMainStatus === 'Approved' ? 'AUTO_APPROVE' : 'UPDATE',
           step: `Updated Main Cashier Payment ${updated.docNo}`,
-          toStatus: updated.approvalStatus,
+          toStatus: effectiveMainStatus,
           performedById: user.id,
           performedByName: user.fullName,
           tx,
@@ -2715,13 +2856,41 @@ export class CashDepositService {
         });
       }
 
+      let effectiveCreateStatus = created.approvalStatus;
+      if (effectiveCreateStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'main_cashier_payment',
+          documentKey: 'cashierTransfer',
+          entityId: created.id,
+          docNo: created.docNo,
+          title: `Main Cashier Payment: ${created.vendorName}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(baseAmount),
+          baseCurrencyCode: baseCurrency,
+          department: created.departmentName,
+          currency: cur.code,
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          effectiveCreateStatus = 'Approved';
+          await tx.mainCashierPayment.update({
+            where: { id: created.id },
+            data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+          });
+        }
+      }
+
       await this.auditService.log({
         entityType: 'main_cashier_payment',
         entityId: created.id,
         docNo: created.docNo,
-        action: 'CREATE',
+        action: effectiveCreateStatus === 'Approved' ? 'AUTO_APPROVE' : 'CREATE',
         step: `Created Main Cashier Payment ${created.docNo} (${cur.code} ${dto.amount})`,
-        toStatus: created.approvalStatus,
+        toStatus: effectiveCreateStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -2957,13 +3126,41 @@ export class CashDepositService {
         })),
       });
 
+      let effectiveSettlementStatus = finalStatus;
+      if (finalStatus !== 'Draft' && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'main_cashier_settlement',
+          documentKey: 'cashierTransfer',
+          entityId: settlementId!,
+          docNo,
+          title: `Main Cashier Settlement: ${dto.fromCashier} -> ${dto.toBank}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(totalTransferBase),
+          baseCurrencyCode: baseInfo.code,
+          currency: dto.currency || dto.rows[0].currency,
+          isUpdate: Boolean(editId),
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          effectiveSettlementStatus = 'Approved';
+          await tx.mainCashierSettlement.update({
+            where: { id: settlementId! },
+            data: { status: 'Approved', updateUserId: user.id },
+          });
+        }
+      }
+
       await this.auditService.log({
         entityType: 'main_cashier_settlement',
         entityId: settlementId!,
         docNo,
-        action: editId ? 'UPDATE' : 'CREATE',
+        action: effectiveSettlementStatus === 'Approved' ? 'AUTO_APPROVE' : editId ? 'UPDATE' : 'CREATE',
         step: `${editId ? 'Updated' : finalStatus === 'Draft' ? 'Saved Draft' : 'Submitted'} Main Cashier Settlement ${docNo} (${baseInfo.code} ${toNumber(totalTransferBase)})`,
-        toStatus: finalStatus,
+        toStatus: effectiveSettlementStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -3310,6 +3507,37 @@ export class CashDepositService {
         });
       }
 
+      let bankDepTriggeredApproval = false;
+      if (typeof this.approvalsService?.initiateApproval === 'function') {
+        const { baseCurrency: bdBaseCur, baseAmount: bdBaseAmt } = await this.fxResolver.convertToBase(
+          toNumber(totalSettledAmt),
+          cur.code,
+        );
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'outlet_bank_deposit',
+          documentKey: 'bankDepositJournal',
+          entityId: bankDep.id,
+          docNo: bankDep.docNo,
+          title: `Bank Settlement: ${depositAccountName} (${bankRefNo})`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(bdBaseAmt),
+          baseCurrencyCode: bdBaseCur,
+          currency: cur.code,
+          originatorRemarks: dto.remark || undefined,
+          tx,
+        });
+        if (approvalRes?.triggered) {
+          bankDepTriggeredApproval = true;
+          await tx.outletBankDeposit.update({
+            where: { id: bankDep.id },
+            data: { status: 'Pending Approval', updateUserId: user.id },
+          });
+        }
+      }
+
       if (linkedDeposits.length > 0) {
         const fullySettledIds: number[] = [];
         await tx.outletBankDepositItem.createMany({
@@ -3331,7 +3559,7 @@ export class CashDepositService {
             };
           }),
         });
-        if (isBank && fullySettledIds.length > 0) {
+        if (isBank && !bankDepTriggeredApproval && fullySettledIds.length > 0) {
           const postedResult = await tx.cashDeposit.updateMany({
             where: {
               id: { in: fullySettledIds },

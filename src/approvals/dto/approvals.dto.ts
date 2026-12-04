@@ -109,6 +109,21 @@ export class SaveApprovalTemplateDto {
   @IsInt()
   status?: number;
 
+  /** SAP B1 Terms Mode: "always" (Unconditional) or "conditional" (When the Following Applies) */
+  @IsOptional()
+  @IsIn(['always', 'conditional'])
+  termMode?: 'always' | 'conditional';
+
+  /** SAP B1 Multi-Term Combination Logic: "AND" (All conditions) or "OR" (Any condition) */
+  @IsOptional()
+  @IsIn(['AND', 'OR'])
+  termLogic?: 'AND' | 'OR';
+
+  /** SAP B1 "Active When Updating Documents" flag */
+  @IsOptional()
+  @IsBoolean()
+  triggerOnUpdate?: boolean;
+
   @IsObject()
   documents!: Record<string, boolean>;
 
@@ -137,4 +152,67 @@ export class ApprovalDecisionDto {
   @IsOptional()
   @IsString()
   comment?: string;
+}
+
+export class BatchDecisionItemDto {
+  @Type(() => Number)
+  @IsInt()
+  instanceId!: number;
+
+  @IsIn(['approve', 'clarify', 'reject'])
+  decision!: 'approve' | 'clarify' | 'reject';
+
+  @IsOptional()
+  @IsString()
+  comment?: string;
+}
+
+export class BatchApprovalDecisionDto {
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => BatchDecisionItemDto)
+  decisions!: BatchDecisionItemDto[];
+}
+
+export class ApprovalCancelDto {
+  @IsOptional()
+  @IsString()
+  reason?: string;
+}
+
+export class SimulateApprovalDto {
+  @IsString()
+  @IsNotEmpty()
+  documentKey!: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  originatorUserId?: number;
+
+  @Type(() => Number)
+  @IsNumber()
+  amountBase!: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  varianceBase?: number;
+
+  @IsOptional()
+  @IsString()
+  department?: string;
+
+  @IsOptional()
+  @IsString()
+  currency?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  iouAgeDays?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  isUpdate?: boolean;
 }
