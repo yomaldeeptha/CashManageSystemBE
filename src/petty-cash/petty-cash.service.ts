@@ -130,15 +130,15 @@ export class PettyCashService {
     const [attachments, logs] = preloaded
       ? [preloaded.attachments || [], preloaded.logs || []]
       : await Promise.all([
-          this.prisma.documentAttachment.findMany({
-            where: { entityType: 'petty_cash_request', entityId: r.id },
-            orderBy: { createdAt: 'desc' },
-          }),
-          this.prisma.auditLog.findMany({
-            where: { entityType: 'petty_cash_request', entityId: r.id },
-            orderBy: { createdAt: 'asc' },
-          }),
-        ]);
+        this.prisma.documentAttachment.findMany({
+          where: { entityType: 'petty_cash_request', entityId: r.id },
+          orderBy: { createdAt: 'desc' },
+        }),
+        this.prisma.auditLog.findMany({
+          where: { entityType: 'petty_cash_request', entityId: r.id },
+          orderBy: { createdAt: 'asc' },
+        }),
+      ]);
 
     const existingBudget = budgetMap.get(r.departmentId);
     const deptBudget = existingBudget || {
@@ -305,15 +305,15 @@ export class PettyCashService {
     const [allAttachments, allLogs] =
       ids.length > 0
         ? await Promise.all([
-            this.prisma.documentAttachment.findMany({
-              where: { entityType: 'petty_cash_request', entityId: { in: ids } },
-              orderBy: { createdAt: 'desc' },
-            }),
-            this.prisma.auditLog.findMany({
-              where: { entityType: 'petty_cash_request', entityId: { in: ids } },
-              orderBy: { createdAt: 'asc' },
-            }),
-          ])
+          this.prisma.documentAttachment.findMany({
+            where: { entityType: 'petty_cash_request', entityId: { in: ids } },
+            orderBy: { createdAt: 'desc' },
+          }),
+          this.prisma.auditLog.findMany({
+            where: { entityType: 'petty_cash_request', entityId: { in: ids } },
+            orderBy: { createdAt: 'asc' },
+          }),
+        ])
         : [[], []];
 
     const attById = new Map<number, typeof allAttachments>();
@@ -1192,12 +1192,12 @@ export class PettyCashService {
         status: b.status,
         linkedReturn: linkedRet
           ? {
-              id: linkedRet.id,
-              docNo: linkedRet.docNo,
-              docDate: formatIsoDate(linkedRet.docDate),
-              returnAmount: toNumber(linkedRet.returnAmount),
-              status: linkedRet.status,
-            }
+            id: linkedRet.id,
+            docNo: linkedRet.docNo,
+            docDate: formatIsoDate(linkedRet.docDate),
+            returnAmount: toNumber(linkedRet.returnAmount),
+            status: linkedRet.status,
+          }
           : null,
         expenseItems: b.lines.map((l) => ({
           id: l.id,
@@ -1374,22 +1374,22 @@ export class PettyCashService {
       if (isAdvanceMode && enteredReturnAmount.eq(0) && initialRemaining.gt(0)) {
         const candidateBills = dto.adjustAgainstBillId
           ? await tx.pettyCashBillSubmission.findMany({
-              where: {
-                id: dto.adjustAgainstBillId,
-                companyId: scope.companyId,
-                status: { notIn: ['Rejected', 'Cancelled'] },
-              },
-            })
+            where: {
+              id: dto.adjustAgainstBillId,
+              companyId: scope.companyId,
+              status: { notIn: ['Rejected', 'Cancelled'] },
+            },
+          })
           : await tx.pettyCashBillSubmission.findMany({
-              where: {
-                companyId: scope.companyId,
-                status: { notIn: ['Rejected', 'Cancelled'] },
-                ...(dto.employeeId
-                  ? { employeeId: dto.employeeId }
-                  : { employeeName: { equals: dto.employeeName.trim(), mode: 'insensitive' } }),
-              },
-              orderBy: { docDate: 'asc' },
-            });
+            where: {
+              companyId: scope.companyId,
+              status: { notIn: ['Rejected', 'Cancelled'] },
+              ...(dto.employeeId
+                ? { employeeId: dto.employeeId }
+                : { employeeName: { equals: dto.employeeName.trim(), mode: 'insensitive' } }),
+            },
+            orderBy: { docDate: 'asc' },
+          });
 
         const targetBill = candidateBills.find((cand) => {
           const candOutstanding = toDecimal(cand.totalBillAmount).minus(toDecimal(cand.totalAdvanceSettlement));
@@ -1494,46 +1494,46 @@ export class PettyCashService {
       const adjustments =
         dto.adjustments && dto.adjustments.length > 0
           ? dto.adjustments.map((a, idx) => ({
-              paymentNo: a.paymentNo,
-              paymentDate: a.paymentDate,
-              balanceAmount: a.balanceAmount,
-              adjustedAmount:
-                idx === 0 && autoAdjustedApplied.gt(0)
-                  ? toNumber(toDecimal(a.adjustedAmount || 0).plus(autoAdjustedApplied))
-                  : a.adjustedAmount,
-              returnAmount: a.returnAmount ?? (idx === 0 ? toNumber(enteredReturnAmount) : 0),
-              remainingAmount:
-                idx === 0
-                  ? toNumber(finalRemaining)
-                  : (a.remainingAmount ?? 0),
-              autoAdjustedToBillNo:
-                idx === 0 && autoAdjustedBillNo
-                  ? autoAdjustedBillNo
-                  : (a.autoAdjustedToBillNo || null),
-              remark:
-                idx === 0 && autoAdjustedBillNo
-                  ? `${a.remark ? `${a.remark} | ` : ''}Auto-adjusted MVR ${toNumber(autoAdjustedApplied).toFixed(2)} against ${autoAdjustedBillNo}`
-                  : a.remark || '',
-            }))
+            paymentNo: a.paymentNo,
+            paymentDate: a.paymentDate,
+            balanceAmount: a.balanceAmount,
+            adjustedAmount:
+              idx === 0 && autoAdjustedApplied.gt(0)
+                ? toNumber(toDecimal(a.adjustedAmount || 0).plus(autoAdjustedApplied))
+                : a.adjustedAmount,
+            returnAmount: a.returnAmount ?? (idx === 0 ? toNumber(enteredReturnAmount) : 0),
+            remainingAmount:
+              idx === 0
+                ? toNumber(finalRemaining)
+                : (a.remainingAmount ?? 0),
+            autoAdjustedToBillNo:
+              idx === 0 && autoAdjustedBillNo
+                ? autoAdjustedBillNo
+                : (a.autoAdjustedToBillNo || null),
+            remark:
+              idx === 0 && autoAdjustedBillNo
+                ? `${a.remark ? `${a.remark} | ` : ''}Auto-adjusted MVR ${toNumber(autoAdjustedApplied).toFixed(2)} against ${autoAdjustedBillNo}`
+                : a.remark || '',
+          }))
           : advance
             ? [
-                {
-                  paymentNo: advance.docNo,
-                  paymentDate: formatIsoDate(advance.docDate) || undefined,
-                  balanceAmount: toNumber(advanceBalanceBase),
-                  adjustedAmount: toNumber(finalTotalAdvanceSettlement),
-                  returnAmount: toNumber(enteredReturnAmount),
-                  remainingAmount: toNumber(finalRemaining),
-                  autoAdjustedToBillNo: autoAdjustedBillNo,
-                  remark: autoAdjustedBillNo
-                    ? `Auto-adjusted MVR ${toNumber(autoAdjustedApplied).toFixed(2)} against outstanding bill ${autoAdjustedBillNo}`
-                    : enteredReturnAmount.gt(0)
-                      ? `Return MVR ${toNumber(enteredReturnAmount).toFixed(2)} auto-posted to Return Transaction`
-                      : finalRemaining.gt(0)
-                        ? 'Remaining balance carried forward for adjustment against next outstanding bill'
-                        : 'Auto-linked settlement adjustment',
-                },
-              ]
+              {
+                paymentNo: advance.docNo,
+                paymentDate: formatIsoDate(advance.docDate) || undefined,
+                balanceAmount: toNumber(advanceBalanceBase),
+                adjustedAmount: toNumber(finalTotalAdvanceSettlement),
+                returnAmount: toNumber(enteredReturnAmount),
+                remainingAmount: toNumber(finalRemaining),
+                autoAdjustedToBillNo: autoAdjustedBillNo,
+                remark: autoAdjustedBillNo
+                  ? `Auto-adjusted MVR ${toNumber(autoAdjustedApplied).toFixed(2)} against outstanding bill ${autoAdjustedBillNo}`
+                  : enteredReturnAmount.gt(0)
+                    ? `Return MVR ${toNumber(enteredReturnAmount).toFixed(2)} auto-posted to Return Transaction`
+                    : finalRemaining.gt(0)
+                      ? 'Remaining balance carried forward for adjustment against next outstanding bill'
+                      : 'Auto-linked settlement adjustment',
+              },
+            ]
             : [];
 
       if (adjustments.length > 0) {
@@ -1647,11 +1647,11 @@ export class PettyCashService {
             const nextIouPendingBase = closed
               ? new Decimal(0)
               : Decimal.max(
-                  0,
-                  toDecimal(existingIou.advAmount)
-                    .minus(toDecimal(existingIou.settledAmount))
-                    .minus(nextIouRetBase),
-                );
+                0,
+                toDecimal(existingIou.advAmount)
+                  .minus(toDecimal(existingIou.settledAmount))
+                  .minus(nextIouRetBase),
+              );
             await tx.pettyCashIOU.update({
               where: { id: existingIou.id },
               data: {
@@ -2170,11 +2170,11 @@ export class PettyCashService {
           const nextIouPendingBase = closed
             ? new Decimal(0)
             : Decimal.max(
-                0,
-                toDecimal(existingIou.advAmount)
-                  .minus(toDecimal(existingIou.settledAmount))
-                  .minus(nextIouRetBase),
-              );
+              0,
+              toDecimal(existingIou.advAmount)
+                .minus(toDecimal(existingIou.settledAmount))
+                .minus(nextIouRetBase),
+            );
           await tx.pettyCashIOU.update({
             where: { id: existingIou.id },
             data: {
