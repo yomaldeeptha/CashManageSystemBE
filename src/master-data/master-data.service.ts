@@ -191,6 +191,7 @@ export class MasterDataService {
         rows = list.map((o) => ({
           id: o.id,
           branchId: o.branchId,
+          companyId: o.branch.companyId,
           code: o.code,
           name: o.name,
           branch: o.branch.name,
