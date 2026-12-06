@@ -6,7 +6,7 @@ import { ChangeLogService } from '../common/audit/audit.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { getEffectiveScope } from '../common/utils/scope.util';
 import { ExchangeRateResolverService } from '../common/services/exchange-rate-resolver.service';
-import { toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
+import { formatMoney, toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
 import { CreateAuditCommentDto, GenerateAuditExportDto } from './dto/audit.dto';
 
 export interface LogAuditInput {
@@ -435,7 +435,7 @@ export class AuditService {
             r.location,
             r.approver,
             r.glAccount,
-            r.amountBase.toFixed(2),
+            formatMoney(r.amountBase),
             r.status,
           ]
             .map(escapeCsv)

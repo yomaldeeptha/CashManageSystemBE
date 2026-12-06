@@ -248,8 +248,8 @@ export class CashDepositService {
           submittedCashierId: r.cashierId || null,
           submittedCashier: r.cashier?.name || r.lines[0]?.cashierName || 'Outlet Cashier',
           submittedCashierEmpNo: r.cashier?.empNo || '',
-          totalSubmittedBase: Number(totalSubmittedBase.toFixed(2)),
-          totalSubmittedLocal: Number(new Decimal(totalSubmittedBase).times(baseToLocalRate).toFixed(2)),
+          totalSubmittedBase: toNumber(totalSubmittedBase),
+          totalSubmittedLocal: toNumber(new Decimal(totalSubmittedBase).times(baseToLocalRate)),
           localCurrencyCode,
           baseCurrency: baseInfo.code,
           currencies,
@@ -3215,7 +3215,7 @@ export class CashDepositService {
           (sum, i) => sum + toNumber(i.settledAmount),
           0,
         );
-        const remainingBalance = Number(Math.max(0, collectionAmount - previouslySettled).toFixed(2));
+        const remainingBalance = Math.max(0, toNumber(collectionAmount - previouslySettled));
         return {
           id: d.id,
           cashDepositId: d.id,
@@ -3227,13 +3227,13 @@ export class CashDepositService {
           envelopeNo: d.envelopeNo,
           currency: d.baseCurrencyCode || baseInfo.code,
           collectionAmount,
-          previouslySettled: Number(previouslySettled.toFixed(2)),
+          previouslySettled: toNumber(previouslySettled),
           remainingBalance,
           settledAmount: remainingBalance,
           status: d.status,
         };
       })
-      .filter((d) => d.remainingBalance > 0.009);
+      .filter((d) => d.remainingBalance > 0.00005);
   }
 
   async listBankDeposits(
@@ -4302,8 +4302,8 @@ export class CashDepositService {
       baseCurrency: baseInfo.code,
       receive,
       pay,
-      totalReceiveAmount: Number(receive.reduce((s, x) => s + x.amount, 0).toFixed(2)),
-      totalPayAmount: Number(pay.reduce((s, x) => s + x.amount, 0).toFixed(2)),
+      totalReceiveAmount: toNumber(receive.reduce((s, x) => s + x.amount, 0)),
+      totalPayAmount: toNumber(pay.reduce((s, x) => s + x.amount, 0)),
     };
   }
 

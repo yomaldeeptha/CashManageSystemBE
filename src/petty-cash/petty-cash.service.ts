@@ -152,15 +152,15 @@ export class PettyCashService {
     const apprAmt = r.approvedAmount !== null ? toNumber(r.approvedAmount) : null;
     const paidAmt = toNumber(r.paidAmount);
     const effectiveCap = apprAmt !== null ? apprAmt : reqAmt;
-    const balanceAmount = Math.max(0, Number((effectiveCap - paidAmt).toFixed(2)));
+    const balanceAmount = Math.max(0, toNumber(effectiveCap - paidAmt));
     let paymentStatus = 'Awaiting Approval';
     if (r.status === 'Rejected' || r.status === 'Cancelled') {
       paymentStatus = r.status;
     } else if (r.status === 'Settled') {
       paymentStatus = 'Settled';
-    } else if (r.status === 'Paid' || (r.status === 'Approved' && balanceAmount <= 0.009 && paidAmt > 0)) {
+    } else if (r.status === 'Paid' || (r.status === 'Approved' && balanceAmount <= 0.00005 && paidAmt > 0)) {
       paymentStatus = 'Paid';
-    } else if (r.status === 'Approved' && paidAmt > 0 && balanceAmount > 0.009) {
+    } else if (r.status === 'Approved' && paidAmt > 0 && balanceAmount > 0.00005) {
       paymentStatus = 'Partially Paid';
     } else if (r.status === 'Approved') {
       paymentStatus = 'Pending Payment';
@@ -1218,7 +1218,7 @@ export class PettyCashService {
       const returnAmount = toNumber(b.returnAmount) || (linkedRet ? toNumber(linkedRet.returnAmount) : 0);
       const remainingAmount =
         toNumber(b.remainingAmount) ||
-        Math.max(0, Number((totalAdvanceBalance - totalAdvanceSettlement - returnAmount).toFixed(2)));
+        Math.max(0, toNumber(totalAdvanceBalance - totalAdvanceSettlement - returnAmount));
 
       return {
         id: b.id,
@@ -2703,10 +2703,10 @@ export class PettyCashService {
     return {
       currency: activeFloats[0]?.currency?.code || 'MVR',
       floatAccountName: activeFloats[0]?.name || 'Petty Cash Float (MVR)',
-      floatAmount: Number(floatAmount.toFixed(2)),
-      reimbursementClaim: Number(reimbursementClaim.toFixed(2)),
-      settledAdvances: Number(settledAdvances.toFixed(2)),
-      cashInHand: Number(cashInHand.toFixed(2)),
+      floatAmount: toNumber(floatAmount),
+      reimbursementClaim: toNumber(reimbursementClaim),
+      settledAdvances: toNumber(settledAdvances),
+      cashInHand: toNumber(cashInHand),
     };
   }
 
