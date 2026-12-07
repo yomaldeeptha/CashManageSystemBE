@@ -247,6 +247,31 @@ export class CashDepositController {
   }
 
   // ---- Screen 03 & 04: Cashier Settlement & Pending Queue ----
+  @Get('cash-deposit/settlements/auto-load')
+  @RequirePermission('cashDeposit', 'read')
+  @ApiOperation({
+    summary:
+      'Auto-load currency-wise Opening Balance, Collection, and Cash Out for a Cashier Settlement by From Cashier and Date Range',
+  })
+  getSettlementAutoLoad(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId?: string,
+    @Query('fromCashierId') fromCashierId?: string,
+    @Query('fromCashier') fromCashier?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+    @Query('cashierLevel') cashierLevel?: string,
+  ) {
+    return this.service.getSettlementAutoLoad(user, {
+      companyId: companyId ? Number(companyId) : undefined,
+      fromCashierId: fromCashierId ? Number(fromCashierId) : undefined,
+      fromCashier,
+      fromDate,
+      toDate,
+      cashierLevel,
+    });
+  }
+
   @Get('cash-deposit/settlements')
   @RequirePermission('cashDeposit', 'read')
   @ApiOperation({ summary: 'List Cashier Settlements (pass pendingOnly=true for Screen 04 Queue)' })
@@ -265,6 +290,16 @@ export class CashDepositController {
       pendingOnly: pendingOnly === 'true',
       search,
     });
+  }
+
+  @Get('cash-deposit/settlements/:id')
+  @RequirePermission('cashDeposit', 'read')
+  @ApiOperation({ summary: 'Get a single Cashier Settlement with currency lines and denominations' })
+  getSettlementById(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.getSettlementById(user, id);
   }
 
   @Post('cash-deposit/settlements')

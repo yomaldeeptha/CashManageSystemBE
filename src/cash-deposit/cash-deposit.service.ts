@@ -1958,6 +1958,683 @@ export class CashDepositService {
   // TAB 3 & 4: CASHIER SETTLEMENT & PENDING QUEUE (SCREENS 03 & 04)
   // ============================================================================
 
+  private normalizeDenominationCounts(raw: unknown): Record<string, number> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return {};
+    }
+    const normalized: Record<string, number> = {};
+    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+      const denomNum = Number(key);
+      const qty = Math.floor(Number(val) || 0);
+      if (Number.isFinite(denomNum) && denomNum > 0 && qty > 0) {
+        const canonicalKey = String(denomNum);
+        normalized[canonicalKey] = (normalized[canonicalKey] || 0) + qty;
+      }
+    }
+    return normalized;
+  }
+
+  private serializeSettlement(
+    s: Prisma.CashierSettlementGetPayload<{
+      include: {
+        company: true;
+        branch: true;
+        outlet: true;
+        lines: { include: { currency: true } };
+        receipts: { select: { id: true; docNo: true } };
+      };
+    }>,
+    todayMs: number,
+  ) {
+    const primary = s.lines[0];
+    const daysPending = Math.max(
+      0,
+      Math.floor((todayMs - s.docDate.getTime()) / (1000 * 60 * 60 * 24)),
+    );
+    const normalizedLines = s.lines.map((l) => {
+      const denominations = this.normalizeDenominationCounts(l.denominations);
+      return {
+        id: l.id,
+        currency: l.currency.code,
+        currencyName: l.currency.name,
+        symbol: l.currency.symbol,
+        openingBalance: toNumber(l.openingBalance),
+        collection: toNumber(l.collection),
+        cashOut: toNumber(l.cashOut),
+        closingBalance: toNumber(l.closingBalance),
+        transferAmount: toNumber(l.transferAmount),
+        exRate: toNumber(l.exRate, 6),
+        baseTransferAmt: toNumber(l.baseTransferAmt),
+        denominations,
+      };
+    });
+    const denomSummary = normalizedLines
+      .map((l) => {
+        const entries = Object.entries(l.denominations)
+          .sort((a, b) => Number(b[0]) - Number(a[0]))
+          .map(([d, q]) => `${d}x${q}`)
+          .join(', ');
+        return entries ? `${l.currency} ${entries}` : '';
+      })
+      .filter(Boolean)
+      .join(' | ');
+
+    return {
+      id: s.id,
+      docNo: s.docNo,
+      settlementDocNo: s.docNo,
+      docDate: formatIsoDate(s.docDate),
+      settlementDate: formatIsoDate(s.docDate),
+      fromDate: formatIsoDate(s.fromDate),
+      toDate: formatIsoDate(s.toDate),
+      companyId: s.companyId,
+      company: s.company.name,
+      branchId: s.branchId,
+      branch: s.branch.name,
+      outletId: s.outletId,
+      outlet: s.outlet.name,
+      fromCashierId: s.fromCashierId,
+      fromCashier: s.fromCashierName,
+      cashierName: s.fromCashierName,
+      cashierId: s.fromCashierId ? `EMP-${s.fromCashierId}` : 'CSH',
+      toCashierId: s.toCashierId,
+      toCashier: s.toCashierName,
+      floatAccountId: s.floatAccountId,
+      floatAccountName: s.floatAccountName,
+      currency: primary?.currency.code || s.baseCurrencyCode,
+      openingBalance: primary ? toNumber(primary.openingBalance) : 0,
+      collection: primary ? toNumber(primary.collection) : 0,
+      cashOut: primary ? toNumber(primary.cashOut) : 0,
+      closingBalance: primary ? toNumber(primary.closingBalance) : 0,
+      transferAmount: toNumber(s.totalTransferBase),
+      settlementAmount: toNumber(s.totalTransferBase),
+      baseCurrency: s.baseCurrencyCode,
+      localCurrencyCode: s.localCurrencyCode || 'MVR',
+      currentBalanceLocal: toNumber(s.currentBalanceLocal),
+      transferToValueLocal: toNumber(s.transferToValueLocal),
+      hasReceipt: Array.isArray(s.receipts) && s.receipts.length > 0,
+      denominationSummary: denomSummary || 'Verified Denominations',
+      daysPending,
+      narration: s.narration || '',
+      remark: s.narration || '',
+      status: s.status,
+      createdById: s.createdById ?? s.createUserId ?? null,
+      lines: normalizedLines,
+    };
+  }
+
+  async getSettlementById(user: AuthenticatedUser, id: number) {
+    const row = await this.prisma.cashierSettlement.findUnique({
+      where: { id },
+      include: {
+        company: true,
+        branch: true,
+        outlet: true,
+        lines: { include: { currency: true } },
+        receipts: { select: { id: true, docNo: true } },
+      },
+    });
+    if (!row) {
+      throw new NotFoundException(`Cashier Settlement #${id} not found.`);
+    }
+    await assertEntityScope(this.prisma, user, row);
+    return this.serializeSettlement(row, Date.now());
+  }
+
+  /**
+   * Auto-load currency-wise Opening Balance, Collection, Cash Out, and Closing Balance
+   * for a Cashier Settlement (Assistant Cashier or Main Cashier) based on:
+   * - Relevant From Cashier (assigned float balances & prior settlement carry-forwards)
+   * - From Date .. To Date transaction range (Cash Collections & Cashier Payments for that cashier)
+   */
+  async getSettlementAutoLoad(
+    user: AuthenticatedUser,
+    query?: {
+      companyId?: number;
+      fromCashierId?: number;
+      fromCashier?: string;
+      fromDate?: string;
+      toDate?: string;
+      cashierLevel?: string;
+    },
+  ) {
+    const scope = await getEffectiveScope(this.prisma, user);
+    const fromDate = parseDateOnly(query?.fromDate);
+    const toDate = parseDateOnly(query?.toDate || query?.fromDate);
+    if (toDate.getTime() < fromDate.getTime()) {
+      throw new BadRequestException('To Date cannot be earlier than From Date.');
+    }
+
+    const isMainCashier = String(query?.cashierLevel || '').toLowerCase().includes('main');
+    const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+
+    // 1. Resolve relevant From Cashier (Employee record + linked SystemUser IDs)
+    let resolvedEmployee: { id: number; name: string; empNo: string } | null = null;
+    if (query?.fromCashierId && Number.isInteger(Number(query.fromCashierId)) && Number(query.fromCashierId) > 0) {
+      resolvedEmployee = await this.prisma.employee.findUnique({
+        where: { id: Number(query.fromCashierId) },
+        select: { id: true, name: true, empNo: true },
+      });
+    }
+    if (!resolvedEmployee && query?.fromCashier?.trim()) {
+      resolvedEmployee = await this.prisma.employee.findFirst({
+        where: { name: { equals: query.fromCashier.trim(), mode: 'insensitive' } },
+        select: { id: true, name: true, empNo: true },
+      });
+    }
+    if (!resolvedEmployee && !query?.fromCashier?.trim() && user.employeeId) {
+      resolvedEmployee = await this.prisma.employee.findUnique({
+        where: { id: user.employeeId },
+        select: { id: true, name: true, empNo: true },
+      });
+    }
+    if (!resolvedEmployee && !query?.fromCashier?.trim() && user.fullName) {
+      resolvedEmployee = await this.prisma.employee.findFirst({
+        where: { name: { equals: user.fullName.trim(), mode: 'insensitive' } },
+        select: { id: true, name: true, empNo: true },
+      });
+    }
+
+    const resolvedCashierName = resolvedEmployee?.name || query?.fromCashier?.trim() || user.fullName || '';
+    const userOrConditions: Prisma.UserWhereInput[] = [];
+    if (resolvedEmployee) userOrConditions.push({ employeeId: resolvedEmployee.id });
+    if (resolvedCashierName) {
+      userOrConditions.push({ fullName: { equals: resolvedCashierName, mode: 'insensitive' } });
+    }
+    const linkedUsers =
+      userOrConditions.length > 0
+        ? await this.prisma.user.findMany({
+            where: { OR: userOrConditions },
+            select: { id: true },
+          })
+        : [];
+    const matchedUserIds = linkedUsers.map((u) => u.id);
+
+    // 2. Load currency catalog & cashier's assigned Float Accounts
+    const allCurrencies = await this.prisma.currency.findMany({
+      where: { isActive: true },
+      orderBy: [{ isBase: 'desc' }, { code: 'asc' }],
+    });
+    const currencyById = new Map(allCurrencies.map((c) => [c.id, c]));
+    const currencyByCode = new Map(allCurrencies.map((c) => [c.code.toUpperCase(), c]));
+
+    type CurrencyBucket = {
+      currencyId: number;
+      code: string;
+      name: string;
+      symbol: string;
+      assignedFloatIds: number[];
+      floatCurrentBalance: Decimal;
+      priorSettlementDate: Date | null;
+      priorSettlementCarryForward: Decimal;
+      hasPriorSettlement: boolean;
+      preCollections: Decimal;
+      preCashOut: Decimal;
+      preFloatCashOut: Decimal;
+      postOrInRangeUnreimbursedFloatCashOut: Decimal;
+      inRangeCollection: Decimal;
+      inRangeCashOut: Decimal;
+      suggestedDenominations: Record<string, number>;
+    };
+
+    const buckets = new Map<string, CurrencyBucket>();
+    const ensureBucket = (cur: { id: number; code: string; name: string; symbol: string }): CurrencyBucket => {
+      const code = cur.code.toUpperCase();
+      let b = buckets.get(code);
+      if (!b) {
+        b = {
+          currencyId: cur.id,
+          code,
+          name: cur.name,
+          symbol: cur.symbol,
+          assignedFloatIds: [],
+          floatCurrentBalance: new Decimal(0),
+          priorSettlementDate: null,
+          priorSettlementCarryForward: new Decimal(0),
+          hasPriorSettlement: false,
+          preCollections: new Decimal(0),
+          preCashOut: new Decimal(0),
+          preFloatCashOut: new Decimal(0),
+          postOrInRangeUnreimbursedFloatCashOut: new Decimal(0),
+          inRangeCollection: new Decimal(0),
+          inRangeCashOut: new Decimal(0),
+          suggestedDenominations: {},
+        };
+        buckets.set(code, b);
+      }
+      return b;
+    };
+
+    // Load active Float Accounts assigned specifically to this From Cashier
+    const assignedFloats = resolvedEmployee
+      ? await this.prisma.floatAccount.findMany({
+          where: {
+            isActive: true,
+            assignedEmployeeId: resolvedEmployee.id,
+          },
+          include: {
+            currency: true,
+            outlet: { include: { branch: true } },
+          },
+        })
+      : [];
+
+    const filteredAssignedFloats = assignedFloats.filter((f) => {
+      if (query?.companyId && f.outlet?.branch?.companyId) {
+        return f.outlet.branch.companyId === Number(query.companyId);
+      }
+      return true;
+    });
+
+    const assignedFloatIdSet = new Set<number>();
+    for (const f of filteredAssignedFloats) {
+      const b = ensureBucket(f.currency);
+      b.assignedFloatIds.push(f.id);
+      assignedFloatIdSet.add(f.id);
+      b.floatCurrentBalance = b.floatCurrentBalance.plus(toDecimal(f.currentBalance));
+    }
+
+    let collectionCount = 0;
+    let paymentCount = 0;
+
+    if (!isMainCashier) {
+      // ---- ASSISTANT CASHIER SETTLEMENT (STEP 3) ----
+      const settlementCashierOr: Prisma.CashierSettlementWhereInput[] = [];
+      if (resolvedEmployee) settlementCashierOr.push({ fromCashierId: resolvedEmployee.id });
+      if (resolvedCashierName) {
+        settlementCashierOr.push({ fromCashierName: { equals: resolvedCashierName, mode: 'insensitive' } });
+      }
+
+      if (settlementCashierOr.length > 0) {
+        const priorSettlementWhere: Prisma.CashierSettlementWhereInput = {
+          toDate: { lt: fromDate },
+          status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
+          OR: settlementCashierOr,
+        };
+        applyEntityScopeToWhere(
+          priorSettlementWhere as Record<string, unknown>,
+          scope,
+          { companyId: query?.companyId },
+          { includeOutlet: true },
+        );
+        const priorSettlements = await this.prisma.cashierSettlement.findMany({
+          where: priorSettlementWhere,
+          include: { lines: { include: { currency: true } } },
+          orderBy: [{ toDate: 'desc' }, { id: 'desc' }],
+        });
+        for (const s of priorSettlements) {
+          for (const line of s.lines) {
+            const b = ensureBucket(line.currency);
+            if (!b.hasPriorSettlement) {
+              b.hasPriorSettlement = true;
+              b.priorSettlementDate = s.toDate;
+              const remaining = toDecimal(line.closingBalance).minus(toDecimal(line.transferAmount));
+              b.priorSettlementCarryForward = remaining.gt(0) ? roundMoney(remaining) : new Decimal(0);
+            }
+          }
+        }
+      }
+
+      // Cash Collections (Step 1 CashDeposit) for this relevant From Cashier
+      const depositWhere: Prisma.CashDepositWhereInput = {
+        collectionDate: { lte: toDate },
+        status: { notIn: ['Rejected', 'Cancelled', 'Reversed'] },
+      };
+      applyEntityScopeToWhere(
+        depositWhere as Record<string, unknown>,
+        scope,
+        { companyId: query?.companyId },
+        { includeOutlet: true },
+      );
+      if (resolvedEmployee) {
+        depositWhere.cashierId = resolvedEmployee.id;
+      } else if (matchedUserIds.length > 0) {
+        depositWhere.createdById = { in: matchedUserIds };
+      } else {
+        depositWhere.id = -1;
+      }
+
+      const deposits = await this.prisma.cashDeposit.findMany({
+        where: depositWhere,
+        include: {
+          currencies: { include: { currency: true } },
+          denominations: { include: { currency: true } },
+        },
+      });
+
+      const fromMs = fromDate.getTime();
+      const toMs = toDate.getTime();
+
+      for (const dep of deposits) {
+        const depMs = dep.collectionDate.getTime();
+        const isInRange = depMs >= fromMs && depMs <= toMs;
+        if (isInRange) collectionCount += 1;
+
+        for (const cLine of dep.currencies) {
+          const b = ensureBucket(cLine.currency);
+          const amt = toDecimal(cLine.amount);
+          if (isInRange) {
+            b.inRangeCollection = b.inRangeCollection.plus(amt);
+          } else if (depMs < fromMs) {
+            if (!b.hasPriorSettlement || (b.priorSettlementDate && depMs > b.priorSettlementDate.getTime())) {
+              b.preCollections = b.preCollections.plus(amt);
+            }
+          }
+        }
+
+        if (isInRange) {
+          for (const dn of dep.denominations) {
+            if (!dn.currency || dn.noteCount <= 0) continue;
+            const b = ensureBucket(dn.currency);
+            const valKey = String(toNumber(dn.denominationValue, 2));
+            b.suggestedDenominations[valKey] = (b.suggestedDenominations[valKey] || 0) + dn.noteCount;
+          }
+        }
+      }
+
+      // Cashier Payments (Step 2 CashierPayment — Cash Out) for this relevant From Cashier
+      const paymentCashierOr: Prisma.CashierPaymentWhereInput[] = [];
+      if (resolvedEmployee) {
+        paymentCashierOr.push({ cashierId: resolvedEmployee.id });
+        paymentCashierOr.push({ cashierName: { equals: resolvedEmployee.name, mode: 'insensitive' } });
+        paymentCashierOr.push({
+          AND: [{ cashierId: null }, { floatAccount: { assignedEmployeeId: resolvedEmployee.id } }],
+        });
+      } else if (resolvedCashierName) {
+        paymentCashierOr.push({ cashierName: { equals: resolvedCashierName, mode: 'insensitive' } });
+      }
+
+      if (paymentCashierOr.length > 0) {
+        const payWhere: Prisma.CashierPaymentWhereInput = {
+          approvalStatus: { notIn: ['Rejected', 'Cancelled'] },
+          OR: paymentCashierOr,
+        };
+        applyEntityScopeToWhere(
+          payWhere as Record<string, unknown>,
+          scope,
+          { companyId: query?.companyId },
+          { includeOutlet: true },
+        );
+
+        const payments = await this.prisma.cashierPayment.findMany({
+          where: payWhere,
+          include: { currency: true },
+        });
+
+        for (const pay of payments) {
+          const payMs = pay.paymentDate.getTime();
+          const b = ensureBucket(pay.currency);
+          const amt = toDecimal(pay.amount);
+          const deductedFromAssignedFloat =
+            pay.floatAccountId !== null && assignedFloatIdSet.has(pay.floatAccountId);
+
+          if (payMs >= fromMs && payMs <= toMs) {
+            paymentCount += 1;
+            b.inRangeCashOut = b.inRangeCashOut.plus(amt);
+          } else if (payMs < fromMs) {
+            if (!b.hasPriorSettlement || (b.priorSettlementDate && payMs > b.priorSettlementDate.getTime())) {
+              b.preCashOut = b.preCashOut.plus(amt);
+              if (deductedFromAssignedFloat) {
+                b.preFloatCashOut = b.preFloatCashOut.plus(amt);
+              }
+            }
+          }
+
+          // Any unreimbursed payment on/after fromDate already decremented floatAccount.currentBalance;
+          // add it back when deriving Opening Float Balance as of start-of-fromDate so Cash Out is never double-subtracted.
+          if (payMs >= fromMs && deductedFromAssignedFloat && !pay.isReimbursed) {
+            b.postOrInRangeUnreimbursedFloatCashOut = b.postOrInRangeUnreimbursedFloatCashOut.plus(amt);
+          }
+        }
+      }
+    } else {
+      // ---- MAIN CASHIER SETTLEMENT (STEP 8) ----
+      const mainSetOr: Prisma.MainCashierSettlementWhereInput[] = [];
+      if (resolvedEmployee) mainSetOr.push({ fromCashierId: resolvedEmployee.id });
+      if (resolvedCashierName) {
+        mainSetOr.push({ fromCashierName: { equals: resolvedCashierName, mode: 'insensitive' } });
+      }
+
+      if (mainSetOr.length > 0) {
+        const priorMainWhere: Prisma.MainCashierSettlementWhereInput = {
+          toDate: { lt: fromDate },
+          status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
+          OR: mainSetOr,
+        };
+        applyEntityScopeToWhere(
+          priorMainWhere as Record<string, unknown>,
+          scope,
+          { companyId: query?.companyId },
+          { includeOutlet: true },
+        );
+        const priorMain = await this.prisma.mainCashierSettlement.findMany({
+          where: priorMainWhere,
+          include: { lines: { include: { currency: true } } },
+          orderBy: [{ toDate: 'desc' }, { id: 'desc' }],
+        });
+        for (const s of priorMain) {
+          for (const line of s.lines) {
+            const b = ensureBucket(line.currency);
+            if (!b.hasPriorSettlement) {
+              b.hasPriorSettlement = true;
+              b.priorSettlementDate = s.toDate;
+              const remaining = toDecimal(line.closingBalance).minus(toDecimal(line.transferAmount));
+              b.priorSettlementCarryForward = remaining.gt(0) ? roundMoney(remaining) : new Decimal(0);
+            }
+          }
+        }
+      }
+
+      const fromMs = fromDate.getTime();
+      const toMs = toDate.getTime();
+
+      // Main Cash Collection Receipts received by this Main Cashier
+      const receiptWhere: Prisma.CashCollectionReceiptWhereInput = {
+        receiptDate: { lte: toDate },
+      };
+      applyEntityScopeToWhere(
+        receiptWhere as Record<string, unknown>,
+        scope,
+        { companyId: query?.companyId },
+        { includeOutlet: true },
+      );
+      const receiptCashierOr: Prisma.CashCollectionReceiptWhereInput[] = [];
+      if (matchedUserIds.length > 0) {
+        receiptCashierOr.push({ postedById: { in: matchedUserIds } });
+        receiptCashierOr.push({ createdById: { in: matchedUserIds } });
+      }
+      if (resolvedCashierName) {
+        receiptCashierOr.push({ postedByName: { equals: resolvedCashierName, mode: 'insensitive' } });
+      }
+      if (receiptCashierOr.length > 0) {
+        receiptWhere.OR = receiptCashierOr;
+      }
+
+      const receipts = await this.prisma.cashCollectionReceipt.findMany({
+        where: receiptWhere,
+        include: { lines: { include: { currency: true } } },
+      });
+
+      for (const rec of receipts) {
+        const recMs = rec.receiptDate.getTime();
+        const isInRange = recMs >= fromMs && recMs <= toMs;
+        if (isInRange) collectionCount += 1;
+        for (const line of rec.lines) {
+          const b = ensureBucket(line.currency);
+          const amt = toDecimal(line.receiptAmount);
+          if (isInRange) {
+            b.inRangeCollection = b.inRangeCollection.plus(amt);
+            const lineDenoms = this.normalizeDenominationCounts(line.denominations);
+            for (const [k, q] of Object.entries(lineDenoms)) {
+              b.suggestedDenominations[k] = (b.suggestedDenominations[k] || 0) + q;
+            }
+          } else if (recMs < fromMs) {
+            if (!b.hasPriorSettlement || (b.priorSettlementDate && recMs > b.priorSettlementDate.getTime())) {
+              b.preCollections = b.preCollections.plus(amt);
+            }
+          }
+        }
+      }
+
+      // Main Cashier Payments (Cash Out)
+      const mainPayWhere: Prisma.MainCashierPaymentWhereInput = {
+        approvalStatus: { notIn: ['Rejected', 'Cancelled'] },
+      };
+      applyEntityScopeToWhere(
+        mainPayWhere as Record<string, unknown>,
+        scope,
+        { companyId: query?.companyId },
+        { includeOutlet: true },
+      );
+      const mainPayOr: Prisma.MainCashierPaymentWhereInput[] = [];
+      if (matchedUserIds.length > 0) {
+        mainPayOr.push({ createdById: { in: matchedUserIds } });
+      }
+      if (resolvedEmployee) {
+        mainPayOr.push({ floatAccount: { assignedEmployeeId: resolvedEmployee.id } });
+      }
+      if (mainPayOr.length > 0) {
+        mainPayWhere.OR = mainPayOr;
+      }
+
+      const mainPayments = await this.prisma.mainCashierPayment.findMany({
+        where: mainPayWhere,
+        include: { currency: true },
+      });
+
+      for (const pay of mainPayments) {
+        const payMs = pay.paymentDate.getTime();
+        const b = ensureBucket(pay.currency);
+        const amt = toDecimal(pay.amount);
+        const deductedFromAssignedFloat =
+          pay.floatAccountId !== null && assignedFloatIdSet.has(pay.floatAccountId);
+
+        if (payMs >= fromMs && payMs <= toMs) {
+          paymentCount += 1;
+          b.inRangeCashOut = b.inRangeCashOut.plus(amt);
+        } else if (payMs < fromMs) {
+          if (!b.hasPriorSettlement || (b.priorSettlementDate && payMs > b.priorSettlementDate.getTime())) {
+            b.preCashOut = b.preCashOut.plus(amt);
+            if (deductedFromAssignedFloat) {
+              b.preFloatCashOut = b.preFloatCashOut.plus(amt);
+            }
+          }
+        }
+        if (payMs >= fromMs && deductedFromAssignedFloat && !pay.isReimbursed) {
+          b.postOrInRangeUnreimbursedFloatCashOut = b.postOrInRangeUnreimbursedFloatCashOut.plus(amt);
+        }
+      }
+    }
+
+    // 3. Assemble final currency-wise rows
+    let totalClosingBase = new Decimal(0);
+    const computedRows: Array<{
+      currency: string;
+      currencyName: string;
+      symbol: string;
+      exRate: number;
+      openingBalance: number;
+      collection: number;
+      cashOut: number;
+      closingBalance: number;
+      transferAmount: number;
+      denominations: Record<string, number>;
+      suggestedDenominations: Record<string, number>;
+    }> = [];
+
+    const orderedBuckets = Array.from(buckets.values()).sort((a, b) => {
+      if (a.code === baseInfo.code) return -1;
+      if (b.code === baseInfo.code) return 1;
+      return a.code.localeCompare(b.code);
+    });
+
+    for (const b of orderedBuckets) {
+      let openingDec: Decimal;
+      if (b.hasPriorSettlement) {
+        openingDec = b.priorSettlementCarryForward
+          .plus(b.preCollections)
+          .minus(b.preCashOut);
+      } else if (b.assignedFloatIds.length > 0) {
+        const floatAtFromDate = b.floatCurrentBalance.plus(b.postOrInRangeUnreimbursedFloatCashOut);
+        const preNonFloatOut = Decimal.max(0, b.preCashOut.minus(b.preFloatCashOut));
+        openingDec = floatAtFromDate.plus(b.preCollections).minus(preNonFloatOut);
+      } else {
+        openingDec = b.preCollections.minus(b.preCashOut);
+      }
+      if (openingDec.lt(0)) openingDec = new Decimal(0);
+      openingDec = roundMoney(openingDec);
+
+      const collectionDec = roundMoney(b.inRangeCollection);
+      const cashOutDec = roundMoney(b.inRangeCashOut);
+      const closingDec = roundMoney(openingDec.plus(collectionDec).minus(cashOutDec));
+
+      const hasActivityOrBalance =
+        b.assignedFloatIds.length > 0 ||
+        openingDec.gt(0) ||
+        collectionDec.gt(0) ||
+        cashOutDec.gt(0);
+
+      if (!hasActivityOrBalance) continue;
+
+      const { rate, baseAmount } = await this.fxResolver.convertToBase(closingDec, b.code);
+      totalClosingBase = totalClosingBase.plus(baseAmount);
+
+      computedRows.push({
+        currency: b.code,
+        currencyName: b.name,
+        symbol: b.symbol,
+        exRate: toNumber(rate, 6),
+        openingBalance: toNumber(openingDec),
+        collection: toNumber(collectionDec),
+        cashOut: toNumber(cashOutDec),
+        closingBalance: toNumber(closingDec),
+        transferAmount: 0,
+        denominations: {},
+        suggestedDenominations: b.suggestedDenominations,
+      });
+    }
+
+    // Ensure at least one default base-currency row is returned when cashier has zero balances/transactions
+    if (computedRows.length === 0) {
+      const baseCur = currencyByCode.get(baseInfo.code) || currencyById.values().next().value;
+      computedRows.push({
+        currency: baseCur?.code || baseInfo.code,
+        currencyName: baseCur?.name || baseInfo.code,
+        symbol: baseCur?.symbol || baseInfo.symbol || '$',
+        exRate: 1,
+        openingBalance: 0,
+        collection: 0,
+        cashOut: 0,
+        closingBalance: 0,
+        transferAmount: 0,
+        denominations: {},
+        suggestedDenominations: {},
+      });
+    }
+
+    const localCurrencyCode = baseInfo.operationalCurrency || 'MVR';
+    const localCurrencySymbol = baseInfo.operationalSymbol || 'Rf';
+    const baseToLocalRate = await this.fxResolver.resolveRate(baseInfo.code, localCurrencyCode);
+    const totalClosingLocal = roundMoney(totalClosingBase.times(baseToLocalRate));
+
+    return {
+      fromCashierId: resolvedEmployee?.id ?? null,
+      fromCashier: resolvedCashierName,
+      fromDate: formatIsoDate(fromDate),
+      toDate: formatIsoDate(toDate),
+      cashierLevel: isMainCashier ? 'Main Cashier' : 'Assistant Cashier',
+      baseCurrency: baseInfo.code,
+      localCurrencyCode,
+      localCurrencySymbol,
+      baseToLocalRate: toNumber(baseToLocalRate, 6),
+      totalClosingBase: toNumber(roundMoney(totalClosingBase)),
+      totalClosingLocal: toNumber(totalClosingLocal),
+      collectionCount,
+      paymentCount,
+      rows: computedRows,
+    };
+  }
+
   async listSettlements(
     user: AuthenticatedUser,
     query?: { companyId?: number; outletId?: string; status?: string; pendingOnly?: boolean; search?: string },
@@ -1996,76 +2673,7 @@ export class CashDepositService {
     });
 
     const todayMs = Date.now();
-    return rows.map((s) => {
-      const primary = s.lines[0];
-      const daysPending = Math.max(
-        0,
-        Math.floor((todayMs - s.docDate.getTime()) / (1000 * 60 * 60 * 24)),
-      );
-      const denomSummary = s.lines
-        .map((l) => {
-          const entries = Object.entries((l.denominations as Record<string, number>) || {})
-            .filter(([, q]) => Number(q) > 0)
-            .map(([d, q]) => `${d}x${q}`)
-            .join(', ');
-          return entries ? `${l.currency.code} ${entries}` : '';
-        })
-        .filter(Boolean)
-        .join(' | ');
-
-      return {
-        id: s.id,
-        docNo: s.docNo,
-        settlementDocNo: s.docNo,
-        docDate: formatIsoDate(s.docDate),
-        settlementDate: formatIsoDate(s.docDate),
-        fromDate: formatIsoDate(s.fromDate),
-        toDate: formatIsoDate(s.toDate),
-        companyId: s.companyId,
-        company: s.company.name,
-        branchId: s.branchId,
-        branch: s.branch.name,
-        outletId: s.outletId,
-        outlet: s.outlet.name,
-        fromCashier: s.fromCashierName,
-        cashierName: s.fromCashierName,
-        cashierId: s.fromCashierId ? `EMP-${s.fromCashierId}` : 'CSH',
-        toCashier: s.toCashierName,
-        floatAccountName: s.floatAccountName,
-        currency: primary?.currency.code || s.baseCurrencyCode,
-        openingBalance: primary ? toNumber(primary.openingBalance) : 0,
-        collection: primary ? toNumber(primary.collection) : 0,
-        cashOut: primary ? toNumber(primary.cashOut) : 0,
-        closingBalance: primary ? toNumber(primary.closingBalance) : 0,
-        transferAmount: toNumber(s.totalTransferBase),
-        settlementAmount: toNumber(s.totalTransferBase),
-        baseCurrency: s.baseCurrencyCode,
-        localCurrencyCode: s.localCurrencyCode || 'MVR',
-        currentBalanceLocal: toNumber(s.currentBalanceLocal),
-        transferToValueLocal: toNumber(s.transferToValueLocal),
-        hasReceipt: Array.isArray(s.receipts) && s.receipts.length > 0,
-        denominationSummary: denomSummary || 'Verified Denominations',
-        daysPending,
-        narration: s.narration || '',
-        remark: s.narration || '',
-        status: s.status,
-        createdById: s.createdById ?? s.createUserId ?? null,
-        lines: s.lines.map((l) => ({
-          id: l.id,
-          currency: l.currency.code,
-          currencyName: l.currency.name,
-          symbol: l.currency.symbol,
-          openingBalance: toNumber(l.openingBalance),
-          collection: toNumber(l.collection),
-          cashOut: toNumber(l.cashOut),
-          closingBalance: toNumber(l.closingBalance),
-          transferAmount: toNumber(l.transferAmount),
-          exRate: toNumber(l.exRate, 6),
-          baseTransferAmt: toNumber(l.baseTransferAmt),
-          denominations: l.denominations || {},
-        })),
-      };
-    });
+    return rows.map((s) => this.serializeSettlement(s, todayMs));
   }
 
   async createSettlement(user: AuthenticatedUser, dto: CreateCashierSettlementDto) {
@@ -2119,7 +2727,7 @@ export class CashDepositService {
         transfer,
         rate,
         baseTransfer: baseAmount,
-        denominations: (row.denominations || {}) as Prisma.InputJsonValue,
+        denominations: this.normalizeDenominationCounts(row.denominations) as Prisma.InputJsonValue,
       });
     }
 
@@ -2331,7 +2939,7 @@ export class CashDepositService {
         difference: toNumber(l.difference),
         exRate: toNumber(l.exRate, 6),
         remark: l.remark || '',
-        denominations: l.denominations || {},
+        denominations: this.normalizeDenominationCounts(l.denominations),
       })),
     }));
   }
@@ -2371,7 +2979,7 @@ export class CashDepositService {
         difference: diff,
         rate,
         remark: row.remark || '',
-        denominations: (row.denominations || {}) as Prisma.InputJsonValue,
+        denominations: this.normalizeDenominationCounts(row.denominations) as Prisma.InputJsonValue,
       });
     }
 
@@ -3022,7 +3630,7 @@ export class CashDepositService {
         transfer,
         rate,
         baseTransfer: baseAmount,
-        denominations: (row.denominations || {}) as Prisma.InputJsonValue,
+        denominations: this.normalizeDenominationCounts(row.denominations) as Prisma.InputJsonValue,
       });
     }
 
