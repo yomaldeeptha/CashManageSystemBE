@@ -606,8 +606,17 @@ export class CreateOutletBankDepositDto {
 }
 
 export class CreatePayoutReimbursementItemDto {
-  @IsIn(['cashier_payment', 'main_cashier_payment'])
-  sourceTable!: 'cashier_payment' | 'main_cashier_payment';
+  @IsIn([
+    'cashier_settlement',
+    'main_cashier_settlement',
+    'cashier_payment',
+    'main_cashier_payment',
+  ])
+  sourceTable!:
+    | 'cashier_settlement'
+    | 'main_cashier_settlement'
+    | 'cashier_payment'
+    | 'main_cashier_payment';
 
   @Type(() => Number)
   @IsInt()

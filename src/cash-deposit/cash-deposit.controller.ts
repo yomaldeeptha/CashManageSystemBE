@@ -182,7 +182,6 @@ export class CashDepositController {
   ) {
     return this.service.reverseDeposit(user, id, body?.reason);
   }
-  //tfyguhjik
   // ---- Screen 02 & 07: Consolidated Cashier Payment & Main Cashier Payment ----
   @Get('cash-deposit/payments/consolidated')
   @RequirePermission('cashDeposit', 'read')
@@ -274,13 +273,17 @@ export class CashDepositController {
 
   @Get('cash-deposit/settlements')
   @RequirePermission('cashDeposit', 'read')
-  @ApiOperation({ summary: 'List Cashier Settlements (pass pendingOnly=true for Screen 04 Queue)' })
+  @ApiOperation({
+    summary:
+      'List Cashier Settlements (pass pendingOnly=true for Screen 04 Queue or pendingCollectionOnly=true for Main Cash Collection)',
+  })
   listSettlements(
     @CurrentUser() user: AuthenticatedUser,
     @Query('companyId') companyId?: string,
     @Query('outletId') outletId?: string,
     @Query('status') status?: string,
     @Query('pendingOnly') pendingOnly?: string,
+    @Query('pendingCollectionOnly') pendingCollectionOnly?: string,
     @Query('search') search?: string,
   ) {
     return this.service.listSettlements(user, {
@@ -288,6 +291,7 @@ export class CashDepositController {
       outletId,
       status,
       pendingOnly: pendingOnly === 'true',
+      pendingCollectionOnly: pendingCollectionOnly === 'true',
       search,
     });
   }

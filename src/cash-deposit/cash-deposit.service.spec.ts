@@ -1013,4 +1013,383 @@ describe('CashDepositService', () => {
     expect(single.lines[0].currency).toBe('MVR');
     expect(single.lines[0].denominations).toEqual({ '500': 1, '100': 2 });
   });
+
+  it('lists unreimbursed Cashier Payments and Main Cashier Payments for the selected date range and excludes already reimbursed ones', async () => {
+    const mvr = { id: 2, code: 'MVR', symbol: 'Rf' };
+    const usd = { id: 1, code: 'USD', symbol: '$' };
+
+    const cpFindMany = jest.fn().mockResolvedValue([
+      {
+        id: 31,
+        docNo: 'CPAY-2026-0031',
+        paymentVoucherNo: 'PV-2026-0031',
+        docDate: new Date('2026-12-04T00:00:00Z'),
+        paymentDate: new Date('2026-12-04T00:00:00Z'),
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        cashierName: 'Ahmed Shujau',
+        requesterName: 'Ahmed Shujau',
+        cashierLevel: 'Assistant Cashier',
+        floatAccountName: 'Outlet Float',
+        cashAdvanceType: 'Gen Purchase',
+        approvalStatus: 'Approved',
+        vendorName: 'Maldives Fresh Supply',
+        departmentName: 'Kitchen',
+        amount: new Prisma.Decimal(700),
+        baseAmount: new Prisma.Decimal('45.40'),
+        narration: 'Kitchen consumables',
+        currency: mvr,
+      },
+    ]);
+
+    const mpFindMany = jest.fn().mockResolvedValue([
+      {
+        id: 12,
+        docNo: 'MPAY-2026-0012',
+        paymentVoucherNo: 'MPV-2026-0012',
+        docDate: new Date('2026-12-05T00:00:00Z'),
+        paymentDate: new Date('2026-12-05T00:00:00Z'),
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        requesterName: 'Main Cashier',
+        cashierLevel: 'Main Cashier',
+        floatAccountName: 'Main Cash Control Account',
+        cashAdvanceType: 'Employee Cash Pay',
+        approvalStatus: 'Submitted',
+        vendorName: 'Ali Hassan',
+        departmentName: 'Finance',
+        amount: new Prisma.Decimal(250),
+        baseAmount: new Prisma.Decimal('250.00'),
+        narration: 'Staff cash advance',
+        currency: usd,
+      },
+    ]);
+
+    const prisma = {
+      ...makeScopeMocks(),
+      cashierPayoutReimbursementItem: {
+        findMany: jest.fn().mockResolvedValue([
+          { sourceTable: 'cashier_payment', sourcePaymentId: 30 },
+          { sourceTable: 'main_cashier_payment', sourcePaymentId: 11 },
+        ]),
+      },
+      cashierPayment: { findMany: cpFindMany },
+      mainCashierPayment: { findMany: mpFindMany },
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'USD', symbol: '$', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    const pending = await service.listPendingPayoutsForReimbursement(outletCashier, {
+      fromDate: '2026-12-01',
+      toDate: '2026-12-07',
+      companyId: 1,
+    });
+
+    expect(cpFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          isReimbursed: false,
+          id: { notIn: [30] },
+          paymentDate: expect.objectContaining({
+            gte: new Date('2026-12-01T00:00:00.000Z'),
+            lte: new Date('2026-12-07T00:00:00.000Z'),
+          }),
+        }),
+      }),
+    );
+    expect(mpFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          isReimbursed: false,
+          id: { notIn: [11] },
+        }),
+      }),
+    );
+
+    expect(pending).toHaveLength(2);
+    expect(pending[0]).toEqual(
+      expect.objectContaining({
+        key: 'main_cashier_payment:12',
+        sourceTable: 'main_cashier_payment',
+        documentType: 'Main Cashier Payment',
+        paymentDocNo: 'MPV-2026-0012',
+        currencyCode: 'USD',
+        amount: 250,
+      }),
+    );
+    expect(pending[1]).toEqual(
+      expect.objectContaining({
+        key: 'cashier_payment:31',
+        sourceTable: 'cashier_payment',
+        documentType: 'Cashier Payment',
+        paymentDocNo: 'PV-2026-0031',
+        currencyCode: 'MVR',
+        amount: 700,
+        baseAmount: 45.4,
+      }),
+    );
+  });
+
+  it('lists only uncollected non-draft Cashier Settlements when pendingCollectionOnly=true and blocks collecting Draft settlements', async () => {
+    const csFindMany = jest.fn().mockResolvedValue([]);
+    const txMock = {
+      cashierSettlement: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 91,
+          docNo: 'CST-2026-0091',
+          companyId: 1,
+          branchId: 1,
+          outletId: 1,
+          status: 'Draft',
+        }),
+      },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: {
+        ...makeScopeMocks().outlet,
+        findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }),
+      },
+      currency: {
+        findUnique: jest.fn().mockResolvedValue({ id: 1, code: 'USD', symbol: '$' }),
+      },
+      cashierSettlement: { findMany: csFindMany },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'USD', symbol: '$', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      resolveRate: jest.fn().mockResolvedValue(new Decimal(1)),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    await service.listSettlements(outletCashier, { companyId: 1, pendingCollectionOnly: true });
+    expect(csFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          receipts: { none: {} },
+          status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
+        }),
+      }),
+    );
+
+    await expect(
+      service.createReceipt(outletCashier, {
+        docDate: '2026-12-07',
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        settlementId: 91,
+        receivedFrom: 'Ahmed Shujau',
+        lines: [{ currency: 'USD', settlementAmount: 100, receiptAmount: 100 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('reimburses selected Cashier & Main Cashier Settlements and blocks duplicate settlement reimbursement', async () => {
+    const mvr = { id: 2, code: 'MVR', symbol: 'Rf' };
+    const usd = { id: 1, code: 'USD', symbol: '$' };
+    const createItemsMock = jest.fn().mockResolvedValue({ count: 2 });
+    const createHeaderMock = jest.fn().mockResolvedValue({ id: 77, docNo: 'PRD-2026-0077' });
+
+    const txMock = {
+      cashierSettlement: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 50,
+          companyId: 1,
+          branchId: 1,
+          outletId: 1,
+          docNo: 'CST-2026-0050',
+          docDate: new Date('2026-12-04T00:00:00Z'),
+          fromCashierName: 'Ahmed Shujau',
+          toCashierName: 'Main Cashier',
+          floatAccountName: 'Outlet Float',
+          baseCurrencyCode: 'USD',
+          totalTransferBase: new Prisma.Decimal('45.40'),
+          status: 'Pending Acceptance',
+          narration: 'Cashier handover',
+          lines: [
+            {
+              currency: mvr,
+              transferAmount: new Prisma.Decimal(700),
+              baseTransferAmt: new Prisma.Decimal('45.40'),
+              cashOut: new Prisma.Decimal(0),
+              closingBalance: new Prisma.Decimal(700),
+            },
+          ],
+        }),
+      },
+      mainCashierSettlement: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 10,
+          companyId: 1,
+          branchId: 1,
+          outletId: 1,
+          docNo: 'MSET-2026-0010',
+          docDate: new Date('2026-12-05T00:00:00Z'),
+          fromCashierName: 'Main Cashier',
+          toBankName: 'BML Main Bank',
+          baseCurrencyCode: 'USD',
+          totalTransferBase: new Prisma.Decimal('250.00'),
+          status: 'Completed',
+          narration: 'Main settlement',
+          lines: [
+            {
+              currency: usd,
+              transferAmount: new Prisma.Decimal(250),
+              baseTransferAmt: new Prisma.Decimal('250.00'),
+              cashOut: new Prisma.Decimal(0),
+              closingBalance: new Prisma.Decimal(250),
+            },
+          ],
+        }),
+      },
+      cashierPayoutReimbursementItem: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        createMany: createItemsMock,
+      },
+      cashierPayoutReimbursement: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: createHeaderMock,
+      },
+    };
+
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: {
+        ...makeScopeMocks().outlet,
+        findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }),
+      },
+      cashierPayoutReimbursement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 77,
+            docNo: 'PRD-2026-0077',
+            docDate: new Date('2026-12-07T00:00:00Z'),
+            fromDate: new Date('2026-12-01T00:00:00Z'),
+            toDate: new Date('2026-12-07T00:00:00Z'),
+            companyId: 1,
+            company: { name: 'Brew & Feast Pvt Ltd' },
+            branchId: 1,
+            branch: { name: 'Male HQ' },
+            bankAccountId: 1,
+            bankAccountName: 'BML Main Account',
+            baseCurrencyCode: 'USD',
+            totalAmount: new Prisma.Decimal('295.40'),
+            totalSettledAmount: new Prisma.Decimal('295.40'),
+            status: 'Completed',
+            isReconciled: false,
+            remark: 'Settlement batch',
+            items: [
+              {
+                id: 1,
+                sourceTable: 'cashier_settlement',
+                sourcePaymentId: 50,
+                cashierName: 'Ahmed Shujau',
+                cashierAccount: 'Outlet Float',
+                currencyCode: 'MVR',
+                paymentDocNo: 'CST-2026-0050',
+                paymentDate: new Date('2026-12-04T00:00:00Z'),
+                cashAdvanceType: 'Cashier Settlement',
+                amount: new Prisma.Decimal(700),
+                settleAmount: new Prisma.Decimal(700),
+                remark: '',
+              },
+              {
+                id: 2,
+                sourceTable: 'main_cashier_settlement',
+                sourcePaymentId: 10,
+                cashierName: 'Main Cashier',
+                cashierAccount: 'BML Main Bank',
+                currencyCode: 'USD',
+                paymentDocNo: 'MSET-2026-0010',
+                paymentDate: new Date('2026-12-05T00:00:00Z'),
+                cashAdvanceType: 'Main Cashier Settlement',
+                amount: new Prisma.Decimal(250),
+                settleAmount: new Prisma.Decimal(250),
+                remark: '',
+              },
+            ],
+          },
+        ]),
+      },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'USD', symbol: '$', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal, code: string) =>
+        code === 'MVR'
+          ? { rate: new Decimal('0.064857'), baseAmount: new Decimal('45.40') }
+          : { rate: new Decimal(1), baseAmount: amt },
+      ),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('PRD-2026-0077') } as unknown as NumberSeriesGeneratorService,
+    );
+
+    const created = await service.createPayoutReimbursement(outletCashier, {
+      docDate: '2026-12-07',
+      fromDate: '2026-12-01',
+      toDate: '2026-12-07',
+      companyId: 1,
+      branchId: 1,
+      bankAccountName: 'BML Main Account',
+      remark: 'Settlement batch',
+      items: [
+        { sourceTable: 'cashier_settlement', sourcePaymentId: 50, settleAmount: 700 },
+        { sourceTable: 'main_cashier_settlement', sourcePaymentId: 10, settleAmount: 250 },
+      ],
+    });
+
+    expect(created?.docNo).toBe('PRD-2026-0077');
+    expect(created?.items).toHaveLength(2);
+    expect(createItemsMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([
+          expect.objectContaining({ sourceTable: 'cashier_settlement', sourcePaymentId: 50 }),
+          expect.objectContaining({ sourceTable: 'main_cashier_settlement', sourcePaymentId: 10 }),
+        ]),
+      }),
+    );
+
+    // Duplicate reimbursement attempt must be blocked
+    txMock.cashierPayoutReimbursementItem.findUnique = jest.fn().mockResolvedValue({ id: 1 });
+    await expect(
+      service.createPayoutReimbursement(outletCashier, {
+        docDate: '2026-12-07',
+        fromDate: '2026-12-01',
+        toDate: '2026-12-07',
+        companyId: 1,
+        branchId: 1,
+        bankAccountName: 'BML Main Account',
+        items: [{ sourceTable: 'cashier_settlement', sourcePaymentId: 50, settleAmount: 700 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
 });
