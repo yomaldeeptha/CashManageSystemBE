@@ -32,6 +32,8 @@ function createMocks() {
     currency: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     floatAccount: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     vendor: { findUnique: jest.fn(), delete: jest.fn() },
+    jobRole: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
+    employee: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn(), delete: jest.fn(), count: jest.fn().mockResolvedValue(0) },
     cashierPayment: { count: jest.fn().mockResolvedValue(0) },
     cashierSettlement: { count: jest.fn().mockResolvedValue(0) },
     mainCashierPayment: { count: jest.fn().mockResolvedValue(0) },
@@ -44,6 +46,8 @@ function createMocks() {
     branch: { findMany: jest.fn().mockResolvedValue([]) },
     outlet: { findMany: jest.fn().mockResolvedValue([]) },
     currency: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+    jobRole: { findMany: jest.fn().mockResolvedValue([]) },
+    employee: { findMany: jest.fn().mockResolvedValue([]) },
     $transaction: jest.fn((fn: (client: typeof tx) => unknown) => fn(tx)),
   } as unknown as PrismaService;
   const auditService = { log: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
@@ -168,5 +172,115 @@ describe('MasterDataService', () => {
     const filtered = await service.listCatalog('company', adminUser, { search: 'brew' });
     expect(filtered).toHaveLength(1);
     expect(filtered[0].code).toBe('BFM');
+  });
+
+  it('lists Job Roles with department and employeeCount and protects assigned Job Roles from deletion', async () => {
+    const { prisma, tx, auditService, fxResolver, changeLogService } = createMocks();
+    (prisma.jobRole.findMany as jest.Mock).mockResolvedValue([
+      {
+        id: 1,
+        code: 'JR-OUT-CSH',
+        name: 'Outlet Cashier',
+        departmentId: 4,
+        department: { name: 'Outlet' },
+        description: 'Handles till operations',
+        _count: { employees: 2 },
+        isActive: true,
+      },
+    ]);
+    const service = new MasterDataService(prisma, auditService, fxResolver, changeLogService);
+
+    const rows = await service.listCatalog('jobRole', adminUser);
+    expect(rows).toEqual([
+      expect.objectContaining({
+        id: 1,
+        code: 'JR-OUT-CSH',
+        name: 'Outlet Cashier',
+        departmentId: 4,
+        department: 'Outlet',
+        employeeCount: 2,
+        status: 'Active',
+      }),
+    ]);
+
+    tx.jobRole.findUnique.mockResolvedValueOnce({ id: 1, code: 'JR-OUT-CSH', name: 'Outlet Cashier' });
+    tx.employee.count.mockResolvedValueOnce(2);
+    await expect(service.deleteRecord('jobRole', 1, adminUser)).rejects.toThrow(
+      /assigned to 2 Employee\(s\)/,
+    );
+
+    tx.jobRole.findUnique.mockResolvedValueOnce({ id: 2, code: 'JR-TEMP', name: 'Temporary Role' });
+    tx.employee.count.mockResolvedValueOnce(0);
+    const deleted = await service.deleteRecord('jobRole', 2, adminUser);
+    expect(deleted).toEqual({ deleted: true, id: 2 });
+  });
+
+  it('links Employee creation to JobRole, auto-fills designation from JobRole name, and rejects invalid jobRoleId', async () => {
+    const { prisma, tx, auditService, fxResolver, changeLogService } = createMocks();
+    const service = new MasterDataService(prisma, auditService, fxResolver, changeLogService);
+
+    // Invalid jobRoleId rejected
+    tx.jobRole.findUnique.mockResolvedValueOnce(null);
+    await expect(
+      service.createRecord('employee', adminUser, {
+        empNo: 'EMP-999',
+        name: 'Bad Role Emp',
+        jobRoleId: 999,
+        departmentId: 1,
+      }),
+    ).rejects.toThrow(/Job Role #999 does not exist/);
+
+    // Valid jobRoleId links and auto-fills designation when omitted
+    tx.jobRole.findUnique.mockResolvedValueOnce({ id: 3, name: 'Main Cashier' });
+    tx.employee.create.mockResolvedValueOnce({
+      id: 42,
+      empNo: 'EMP-042',
+      name: 'Mariyam Ali',
+      jobRoleId: 3,
+      departmentId: 2,
+      outletId: null,
+      designation: 'Main Cashier',
+      isActive: true,
+    });
+    (prisma.employee.findMany as jest.Mock).mockResolvedValueOnce([
+      {
+        id: 42,
+        empNo: 'EMP-042',
+        name: 'Mariyam Ali',
+        jobRoleId: 3,
+        jobRole: { id: 3, name: 'Main Cashier' },
+        departmentId: 2,
+        department: { name: 'Head Office' },
+        outletId: null,
+        outlet: null,
+        designation: 'Main Cashier',
+        email: null,
+        phone: null,
+        isActive: true,
+      },
+    ]);
+
+    const created = await service.createRecord('employee', adminUser, {
+      empNo: 'EMP-042',
+      name: 'Mariyam Ali',
+      jobRoleId: 3,
+      departmentId: 2,
+    });
+    expect(tx.employee.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          jobRoleId: 3,
+          designation: 'Main Cashier',
+        }),
+      }),
+    );
+    expect(created).toEqual(
+      expect.objectContaining({
+        id: 42,
+        jobRoleId: 3,
+        jobRole: 'Main Cashier',
+        designation: 'Main Cashier',
+      }),
+    );
   });
 });

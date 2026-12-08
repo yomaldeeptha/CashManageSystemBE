@@ -15,14 +15,14 @@ import { RequirePermission } from '../common/decorators/auth.decorators';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { MasterDataService } from './master-data.service';
 
-@ApiTags('Master Data (25 Catalogs)')
+@ApiTags('Master Data (26 Catalogs)')
 @ApiBearerAuth('JWT-auth')
 @Controller('master-data')
 export class MasterDataController {
   constructor(private readonly service: MasterDataService) {}
 
   @Get('bundle')
-  @ApiOperation({ summary: 'Fetch complete scoped master-data bundle across all 25 catalogs' })
+  @ApiOperation({ summary: 'Fetch complete scoped master-data bundle across all 26 catalogs' })
   getBundle(@CurrentUser() user: AuthenticatedUser) {
     return this.service.getMasterBundle(user);
   }

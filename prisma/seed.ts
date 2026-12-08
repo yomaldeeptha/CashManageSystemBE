@@ -170,19 +170,35 @@ async function main() {
     await prisma.location.upsert({ where: { code: loc.code }, update: {}, create: loc });
   }
 
+  // 5B. Job Roles (Master Data)
+  const jobRolesData = [
+    { code: 'JR-OUT-CSH', name: 'Outlet Cashier', departmentId: depts[0].id, description: 'Handles outlet POS cash sales, till counts, and daily envelope handovers' },
+    { code: 'JR-AST-CSH', name: 'Assistant Cashier', departmentId: depts[4].id, description: 'Handles cashier payments, outlet envelope collections, and handover settlements' },
+    { code: 'JR-MAIN-CSH', name: 'Main Cashier', departmentId: depts[4].id, description: 'Manages central treasury vault receipts, main payouts, and bank deposits' },
+    { code: 'JR-COL', name: 'Cash Collector', departmentId: depts[3].id, description: 'Collects sealed cash envelopes from outlets and delivers to main vault' },
+    { code: 'JR-FIN-CHK', name: 'Finance Checker', departmentId: depts[4].id, description: 'Verifies reconciliations, expense bills, and multi-stage approval checks' },
+    { code: 'JR-FIN-MGR', name: 'Finance Manager', departmentId: depts[4].id, description: 'Approves high-value disbursements, variances, and period locks' },
+    { code: 'JR-STF', name: 'General Staff', departmentId: depts[0].id, description: 'General operational and administrative staff member' },
+  ];
+  const jobRoleMap = new Map<string, number>();
+  for (const jr of jobRolesData) {
+    const saved = await prisma.jobRole.upsert({ where: { code: jr.code }, update: {}, create: jr });
+    jobRoleMap.set(jr.code, saved.id);
+  }
+
   // 6. Employees
   const empData = [
-    { empNo: 'CSH-104', name: 'Ahmed Shujau', departmentId: depts[0].id, outletId: out1.id, designation: 'Head Cashier', email: 'ahmed.s@bnf.mv', phone: '+960 771-1001' },
-    { empNo: 'COL-882', name: 'Mohamed Latheef', departmentId: depts[3].id, outletId: null, designation: 'Cash Collector', email: 'latheef.m@bnf.mv', phone: '+960 771-1002' },
-    { empNo: 'AST-201', name: 'Fathimath Reema', departmentId: depts[4].id, outletId: null, designation: 'Assistant Cashier', email: 'reema.f@bnf.mv', phone: '+960 771-1003' },
-    { empNo: 'FIN-091', name: 'Hassan Shareef', departmentId: depts[4].id, outletId: null, designation: 'Finance Checker', email: 'hassan.s@bnf.mv', phone: '+960 771-1004' },
-    { empNo: 'MGR-004', name: 'Aishath Nawaal', departmentId: depts[4].id, outletId: null, designation: 'Finance Manager', email: 'nawaal.a@bnf.mv', phone: '+960 771-1005' },
-    { empNo: 'EMP-402', name: 'Ali Moosa', departmentId: depts[1].id, outletId: out1.id, designation: 'Senior Sous Chef', email: 'ali.m@bnf.mv', phone: '+960 771-1006' },
-    { empNo: 'CSH-109', name: 'Ibrahim Naseem', departmentId: depts[0].id, outletId: out2.id, designation: 'Cashier', email: 'ibrahim.n@bnf.mv', phone: '+960 771-1007' },
-    { empNo: 'EMP-215', name: 'Ibrahim Rasheed', departmentId: depts[2].id, outletId: out2.id, designation: 'Maintenance Lead', email: 'rasheed.i@bnf.mv', phone: '+960 771-1008' },
-    { empNo: 'CSH-112', name: 'Mariyam Ziyana', departmentId: depts[0].id, outletId: out3.id, designation: 'Cashier', email: 'ziyana.m@bnf.mv', phone: '+960 771-1009' },
-    { empNo: 'CSH-115', name: 'Yoosuf Fazil', departmentId: depts[0].id, outletId: out4.id, designation: 'Cashier', email: 'yoosuf.f@bnf.mv', phone: '+960 771-1010' },
-    { empNo: 'ADM-001', name: 'Pramuditha Bandara', departmentId: depts[5].id, outletId: null, designation: 'System Administrator', email: 'admin@brewfeast.mv', phone: '+960 771-1000' },
+    { empNo: 'CSH-104', name: 'Ahmed Shujau', jobRoleId: jobRoleMap.get('JR-OUT-CSH'), departmentId: depts[0].id, outletId: out1.id, designation: 'Head Cashier', email: 'ahmed.s@bnf.mv', phone: '+960 771-1001' },
+    { empNo: 'COL-882', name: 'Mohamed Latheef', jobRoleId: jobRoleMap.get('JR-COL'), departmentId: depts[3].id, outletId: null, designation: 'Cash Collector', email: 'latheef.m@bnf.mv', phone: '+960 771-1002' },
+    { empNo: 'AST-201', name: 'Fathimath Reema', jobRoleId: jobRoleMap.get('JR-AST-CSH'), departmentId: depts[4].id, outletId: null, designation: 'Assistant Cashier', email: 'reema.f@bnf.mv', phone: '+960 771-1003' },
+    { empNo: 'FIN-091', name: 'Hassan Shareef', jobRoleId: jobRoleMap.get('JR-FIN-CHK'), departmentId: depts[4].id, outletId: null, designation: 'Finance Checker', email: 'hassan.s@bnf.mv', phone: '+960 771-1004' },
+    { empNo: 'MGR-004', name: 'Aishath Nawaal', jobRoleId: jobRoleMap.get('JR-FIN-MGR'), departmentId: depts[4].id, outletId: null, designation: 'Finance Manager', email: 'nawaal.a@bnf.mv', phone: '+960 771-1005' },
+    { empNo: 'EMP-402', name: 'Ali Moosa', jobRoleId: jobRoleMap.get('JR-STF'), departmentId: depts[1].id, outletId: out1.id, designation: 'Senior Sous Chef', email: 'ali.m@bnf.mv', phone: '+960 771-1006' },
+    { empNo: 'CSH-109', name: 'Ibrahim Naseem', jobRoleId: jobRoleMap.get('JR-OUT-CSH'), departmentId: depts[0].id, outletId: out2.id, designation: 'Cashier', email: 'ibrahim.n@bnf.mv', phone: '+960 771-1007' },
+    { empNo: 'EMP-215', name: 'Ibrahim Rasheed', jobRoleId: jobRoleMap.get('JR-STF'), departmentId: depts[2].id, outletId: out2.id, designation: 'Maintenance Lead', email: 'rasheed.i@bnf.mv', phone: '+960 771-1008' },
+    { empNo: 'CSH-112', name: 'Mariyam Ziyana', jobRoleId: jobRoleMap.get('JR-OUT-CSH'), departmentId: depts[0].id, outletId: out3.id, designation: 'Cashier', email: 'ziyana.m@bnf.mv', phone: '+960 771-1009' },
+    { empNo: 'CSH-115', name: 'Yoosuf Fazil', jobRoleId: jobRoleMap.get('JR-OUT-CSH'), departmentId: depts[0].id, outletId: out4.id, designation: 'Cashier', email: 'yoosuf.f@bnf.mv', phone: '+960 771-1010' },
+    { empNo: 'ADM-001', name: 'Pramuditha Bandara', jobRoleId: jobRoleMap.get('JR-FIN-MGR'), departmentId: depts[5].id, outletId: null, designation: 'System Administrator', email: 'admin@brewfeast.mv', phone: '+960 771-1000' },
   ];
   const emps = [];
   for (const e of empData) {

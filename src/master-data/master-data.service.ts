@@ -29,6 +29,7 @@ const CATALOG_TABLE_NAMES: Record<string, string> = {
   department: 'Department',
   segment: 'Segment',
   location: 'Location',
+  jobRole: 'JobRole',
   employee: 'Employee',
   shift: 'Shift',
   currency: 'Currency',
@@ -68,6 +69,7 @@ export class MasterDataService {
       department: tx.department,
       segment: tx.segment,
       location: tx.location,
+      jobRole: tx.jobRole,
       employee: tx.employee,
       shift: tx.shift,
       currency: tx.currency,
@@ -248,19 +250,41 @@ export class MasterDataService {
         break;
       }
 
+      case 'jobRole':
+      case 'jobRoles': {
+        const list = await this.prisma.jobRole.findMany({
+          where: query?.departmentId ? { departmentId: Number(query.departmentId) } : undefined,
+          include: { department: true, _count: { select: { employees: true } } },
+          orderBy: { id: 'asc' },
+        });
+        rows = list.map((jr) => ({
+          id: jr.id,
+          code: jr.code,
+          name: jr.name,
+          departmentId: jr.departmentId,
+          department: jr.department?.name || '',
+          description: jr.description || '',
+          employeeCount: jr._count?.employees ?? 0,
+          status: jr.isActive ? 'Active' : 'Inactive',
+        }));
+        break;
+      }
+
       case 'employee':
       case 'employees': {
         const list = await this.prisma.employee.findMany({
           where: query?.departmentId ? { departmentId: Number(query.departmentId) } : undefined,
-          include: { department: true, outlet: true },
+          include: { department: true, outlet: true, jobRole: true },
           orderBy: { id: 'asc' },
         });
         rows = list.map((e) => ({
           id: e.id,
+          jobRoleId: e.jobRoleId,
           departmentId: e.departmentId,
           outletId: e.outletId,
           empNo: e.empNo,
           name: e.name,
+          jobRole: e.jobRole?.name || '',
           department: e.department.name,
           designation: e.designation,
           email: e.email || '',
@@ -664,6 +688,7 @@ export class MasterDataService {
       'department',
       'segment',
       'location',
+      'jobRole',
       'employee',
       'shift',
       'currency',
@@ -791,14 +816,45 @@ export class MasterDataService {
             },
           });
           break;
-        case 'employee':
+        case 'jobRole': {
+          const code = this.str(payload.code).toUpperCase();
+          const name = this.str(payload.name);
+          if (!code || !name) {
+            throw new BadRequestException('Job Role code and name are required.');
+          }
+          created = await tx.jobRole.create({
+            data: {
+              code,
+              name,
+              departmentId: payload.departmentId ? this.num(payload.departmentId) : null,
+              description: this.str(payload.description) || null,
+              isActive,
+              ...auditStamp,
+            },
+          });
+          break;
+        }
+        case 'employee': {
+          const parsedJobRoleId =
+            payload.jobRoleId !== undefined && payload.jobRoleId !== '' && payload.jobRoleId !== null
+              ? this.num(payload.jobRoleId)
+              : null;
+          let linkedJobRole: { id: number; name: string } | null = null;
+          if (parsedJobRoleId) {
+            linkedJobRole = await tx.jobRole.findUnique({ where: { id: parsedJobRoleId } });
+            if (!linkedJobRole) {
+              throw new BadRequestException(`Job Role #${parsedJobRoleId} does not exist.`);
+            }
+          }
+          const rawDesignation = this.str(payload.designation);
           created = await tx.employee.create({
             data: {
               empNo: this.str(payload.empNo).toUpperCase(),
               name: this.str(payload.name),
+              jobRoleId: parsedJobRoleId,
               departmentId: this.num(payload.departmentId, 1),
               outletId: payload.outletId ? this.num(payload.outletId) : null,
-              designation: this.str(payload.designation, 'Staff'),
+              designation: rawDesignation || linkedJobRole?.name || 'Staff',
               email: this.str(payload.email ?? payload.contact) || null,
               phone: this.str(payload.phone) || null,
               isActive,
@@ -806,6 +862,7 @@ export class MasterDataService {
             },
           });
           break;
+        }
         case 'shift':
           created = await tx.shift.create({
             data: {
@@ -1321,21 +1378,61 @@ export class MasterDataService {
             },
           });
           break;
-        case 'employee':
+        case 'jobRole':
+          updatedRecord = await tx.jobRole.update({
+            where: { id },
+            data: {
+              ...(payload.code !== undefined ? { code: this.str(payload.code).toUpperCase() } : {}),
+              ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
+              ...(payload.departmentId !== undefined
+                ? { departmentId: payload.departmentId ? this.num(payload.departmentId) : null }
+                : {}),
+              ...(payload.description !== undefined
+                ? { description: this.str(payload.description) || null }
+                : {}),
+              isActive,
+              ...updateStamp,
+            },
+          });
+          break;
+        case 'employee': {
+          let nextJobRoleId: number | null | undefined;
+          let linkedJobRole: { id: number; name: string } | null = null;
+          if (payload.jobRoleId !== undefined) {
+            nextJobRoleId =
+              payload.jobRoleId !== '' && payload.jobRoleId !== null ? this.num(payload.jobRoleId) : null;
+            if (nextJobRoleId) {
+              linkedJobRole = await tx.jobRole.findUnique({ where: { id: nextJobRoleId } });
+              if (!linkedJobRole) {
+                throw new BadRequestException(`Job Role #${nextJobRoleId} does not exist.`);
+              }
+            }
+          }
+          const oldEmp = oldRecord as { jobRoleId?: number | null; designation?: string };
+          const explicitDesignation = payload.designation !== undefined ? this.str(payload.designation) : undefined;
+          const jobRoleChanged = nextJobRoleId !== undefined && nextJobRoleId !== (oldEmp.jobRoleId ?? null);
+          const resolvedDesignation =
+            explicitDesignation !== undefined && explicitDesignation !== ''
+              ? jobRoleChanged && linkedJobRole && explicitDesignation === (oldEmp.designation || '')
+                ? linkedJobRole.name
+                : explicitDesignation
+              : linkedJobRole
+                ? linkedJobRole.name
+                : undefined;
+
           updatedRecord = await tx.employee.update({
             where: { id },
             data: {
               ...(payload.empNo !== undefined ? { empNo: this.str(payload.empNo).toUpperCase() } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
+              ...(nextJobRoleId !== undefined ? { jobRoleId: nextJobRoleId } : {}),
               ...(payload.departmentId !== undefined
                 ? { departmentId: this.num(payload.departmentId) }
                 : {}),
               ...(payload.outletId !== undefined
                 ? { outletId: payload.outletId ? this.num(payload.outletId) : null }
                 : {}),
-              ...(payload.designation !== undefined
-                ? { designation: this.str(payload.designation) }
-                : {}),
+              ...(resolvedDesignation !== undefined ? { designation: resolvedDesignation } : {}),
               ...(payload.email !== undefined
                 ? { email: this.str(payload.email) || null }
                 : payload.contact !== undefined
@@ -1347,6 +1444,7 @@ export class MasterDataService {
             },
           });
           break;
+        }
         case 'shift': {
           const oldHours = Number((oldRecord as { durationHours?: number }).durationHours ?? 8);
           let nextHours: number | undefined;
@@ -1945,6 +2043,14 @@ export class MasterDataService {
         if (payRefs + mainPayRefs + billRefs > 0) {
           throw new BadRequestException(
             'Cannot delete this Vendor because it is referenced by payment vouchers or bill submissions. Deactivate it instead.',
+          );
+        }
+      }
+      if (catalog === 'jobRole') {
+        const empRefs = await tx.employee.count({ where: { jobRoleId: id } });
+        if (empRefs > 0) {
+          throw new BadRequestException(
+            `Cannot delete this Job Role because it is assigned to ${empRefs} Employee(s). Reassign or deactivate it instead.`,
           );
         }
       }

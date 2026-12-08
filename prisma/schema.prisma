@@ -152,6 +152,7 @@ model Department {
   updateUserId     Int?
 
   employees           Employee[]
+  jobRoles            JobRole[]
   expenseCategories   ExpenseCategory[]
   budgets             Budget[]
   userAccess          UserDepartmentAccess[]
@@ -208,10 +209,33 @@ model Location {
   @@map("locations")
 }
 
+model JobRole {
+  id           Int      @id @default(autoincrement())
+  code         String   @unique @db.VarChar(50)
+  name         String   @db.VarChar(150)
+  departmentId Int?
+  description  String?  @db.VarChar(255)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  createUserId Int?
+  updateUserId Int?
+
+  department Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  employees  Employee[]
+
+  @@index([departmentId])
+  @@index([isActive])
+  @@index([createUserId])
+  @@index([updateUserId])
+  @@map("job_roles")
+}
+
 model Employee {
   id           Int      @id @default(autoincrement())
   empNo        String   @unique @db.VarChar(50)
   name         String   @db.VarChar(150)
+  jobRoleId    Int?
   departmentId Int
   outletId     Int?
   designation  String   @db.VarChar(100)
@@ -223,6 +247,7 @@ model Employee {
   createUserId Int?
   updateUserId Int?
 
+  jobRole                    JobRole?                  @relation(fields: [jobRoleId], references: [id], onDelete: SetNull)
   department                 Department                @relation(fields: [departmentId], references: [id], onDelete: Restrict)
   outlet                     Outlet?                   @relation(fields: [outletId], references: [id], onDelete: SetNull)
   users                      User[]
@@ -242,6 +267,7 @@ model Employee {
   salesReconciliations       SalesReconciliation[]
   varianceIncidents          VarianceIncident[]
 
+  @@index([jobRoleId])
   @@index([departmentId])
   @@index([outletId])
   @@index([isActive])
