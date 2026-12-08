@@ -278,25 +278,90 @@ export class CashDepositService {
     const localCurrencyCode = baseInfo.operationalCurrency || 'MVR';
     const localSymbol = baseInfo.operationalSymbol || 'Rf';
     const baseToLocalRate = await this.fxResolver.resolveRate(baseInfo.code, localCurrencyCode);
+    const isMain = String(query?.cashierLevel || '').toLowerCase().includes('main');
 
-    // When a specific cashier is identified, compute their exact live balance across
-    // prior settlements, assigned floats, collections, and payments via getSettlementAutoLoad.
+    // When a specific cashier is identified OR when computing Main Cashier level balance,
+    // compute exact live balance across prior settlements, assigned floats, collections/receipts,
+    // and payments via getSettlementAutoLoad.
     const hasCashierTarget = Boolean(
       (query?.cashierId && Number.isFinite(query.cashierId)) ||
         (query?.cashierName && query.cashierName.trim()),
     );
-    if (hasCashierTarget) {
+    if (hasCashierTarget || isMain) {
       const todayIso = formatIsoDate(new Date()) || undefined;
-      const auto = await this.getSettlementAutoLoad(user, {
+      let auto = await this.getSettlementAutoLoad(user, {
         companyId: query?.companyId,
-        fromCashierId: query?.cashierId,
-        fromCashier: query?.cashierName?.trim(),
+        fromCashierId: hasCashierTarget ? query?.cashierId : undefined,
+        fromCashier: hasCashierTarget ? query?.cashierName?.trim() : undefined,
         fromDate: todayIso,
         toDate: todayIso,
         cashierLevel: query?.cashierLevel,
+        ...(!hasCashierTarget && isMain ? { companyWideMainVault: true } : {}),
       });
 
-      const matchedRow = (auto.rows || []).find(
+      // For Main Cashier Payments: if the targeted user (e.g. an Admin or unlinked employee)
+      // has zero personal rows/balance, fall back to the company-scoped Main Cashier vault balance
+      // (Main Cash Collection Receipts + Main Floats - Main Cashier Payments - Main Settlements).
+      if (isMain && hasCashierTarget) {
+        const hasAnyPositiveRow = (auto.rows || []).some((r) => toDecimal(r.closingBalance).gt(0));
+        if (!hasAnyPositiveRow) {
+          const vaultAuto = await this.getSettlementAutoLoad(user, {
+            companyId: query?.companyId,
+            fromDate: todayIso,
+            toDate: todayIso,
+            cashierLevel: 'Main Cashier',
+            companyWideMainVault: true,
+          });
+          if ((vaultAuto.rows || []).some((r) => toDecimal(r.closingBalance).gt(0))) {
+            auto = vaultAuto;
+          }
+        }
+      }
+
+      // Deduct any same-day submitted/completed Main Cashier Settlements already transferred to bank today
+      let adjustedRows = (auto.rows || []).map((r) => ({ ...r }));
+      let hadSameDayDeduction = false;
+      if (isMain && todayIso && this.prisma.mainCashierSettlement?.findMany) {
+        const todayDate = parseDateOnly(todayIso);
+        const scope = await getEffectiveScope(this.prisma, user);
+        const sameDayWhere: Prisma.MainCashierSettlementWhereInput = {
+          toDate: todayDate,
+          status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
+        };
+        applyEntityScopeToWhere(
+          sameDayWhere as Record<string, unknown>,
+          scope,
+          { companyId: query?.companyId },
+          { includeOutlet: true },
+        );
+        const sameDaySettled = await this.prisma.mainCashierSettlement.findMany({
+          where: sameDayWhere,
+          include: { lines: { include: { currency: true } } },
+        });
+        if (sameDaySettled.length > 0) {
+          const settledByCur = new Map<string, Decimal>();
+          for (const s of sameDaySettled) {
+            for (const line of s.lines || []) {
+              const code = String(line.currency?.code || '').toUpperCase();
+              if (!code) continue;
+              settledByCur.set(code, (settledByCur.get(code) || new Decimal(0)).plus(toDecimal(line.transferAmount)));
+            }
+          }
+          adjustedRows = adjustedRows.map((row) => {
+            const code = String(row.currency || '').toUpperCase();
+            const deducted = settledByCur.get(code);
+            if (!deducted || deducted.lte(0)) return row;
+            hadSameDayDeduction = true;
+            const nextClosing = Decimal.max(0, toDecimal(row.closingBalance).minus(deducted));
+            return {
+              ...row,
+              closingBalance: toNumber(roundMoney(nextClosing)),
+            };
+          });
+        }
+      }
+
+      const matchedRow = adjustedRows.find(
         (r) => String(r.currency || '').toUpperCase() === requestedCurrency,
       );
       let balanceInCurrency = matchedRow ? toDecimal(matchedRow.closingBalance) : new Decimal(0);
@@ -319,8 +384,17 @@ export class CashDepositService {
         }
       }
 
-      const totalBase = toDecimal(auto.totalClosingBase ?? 0);
-      const totalLocal = toDecimal(auto.totalClosingLocal ?? roundMoney(totalBase.times(baseToLocalRate)));
+      let totalBase = toDecimal(auto.totalClosingBase ?? 0);
+      if (hadSameDayDeduction && adjustedRows.length > 0) {
+        totalBase = new Decimal(0);
+        for (const r of adjustedRows) {
+          const { baseAmount } = await this.fxResolver.convertToBase(toDecimal(r.closingBalance), r.currency);
+          totalBase = totalBase.plus(baseAmount);
+        }
+      }
+      const totalLocal = hadSameDayDeduction
+        ? roundMoney(totalBase.times(baseToLocalRate))
+        : toDecimal(auto.totalClosingLocal ?? roundMoney(totalBase.times(baseToLocalRate)));
 
       return {
         currency: requestedCurrency,
@@ -336,7 +410,7 @@ export class CashDepositService {
         totalBalanceLocalMVR: toNumber(roundMoney(totalLocal)),
         baseToLocalRate: toNumber(baseToLocalRate, 6),
         usdToLocalRate: toNumber(baseToLocalRate, 6),
-        rows: auto.rows || [],
+        rows: adjustedRows,
       };
     }
 
@@ -345,8 +419,6 @@ export class CashDepositService {
       where: { isActive: true },
       include: { currency: true },
     });
-
-    const isMain = String(query?.cashierLevel || '').toLowerCase().includes('main');
 
     // Currency-wise available balance in hand
     let matchingFloats = floats.filter((f) => f.currency.code.toUpperCase() === requestedCurrency);
@@ -1585,10 +1657,12 @@ export class CashDepositService {
       payeeEmployeeId: p.payeeEmployeeId || null,
       isReimbursed: p.isReimbursed || false,
       reimbursedAmount: toNumber(p.reimbursedAmount),
+      cashierId: p.cashierId || null,
       cashier: p.cashierName,
       requester: p.requesterName,
       vendor: p.vendorName,
       department: p.departmentName,
+      floatAccountId: p.floatAccountId || null,
       floatAccount: p.floatAccountName,
       transactionCurrency: p.currency.code,
       cashAdvanceType: p.cashAdvanceType,
@@ -2166,6 +2240,7 @@ export class CashDepositService {
       fromDate?: string;
       toDate?: string;
       cashierLevel?: string;
+      companyWideMainVault?: boolean;
     },
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
@@ -2276,18 +2351,38 @@ export class CashDepositService {
     };
 
     // Load active Float Accounts assigned specifically to this From Cashier
-    const assignedFloats = resolvedEmployee
-      ? await this.prisma.floatAccount.findMany({
-        where: {
-          isActive: true,
-          assignedEmployeeId: resolvedEmployee.id,
-        },
-        include: {
-          currency: true,
-          outlet: { include: { branch: true } },
-        },
-      })
-      : [];
+    // (or central Main Cashier float accounts when computing companyWideMainVault)
+    const companyWideMain = Boolean(isMainCashier && query?.companyWideMainVault);
+    const assignedFloats = companyWideMain
+      ? (
+          await this.prisma.floatAccount.findMany({
+            where: { isActive: true },
+            include: {
+              currency: true,
+              outlet: { include: { branch: true } },
+            },
+          })
+        ).filter((f) => {
+          const name = String(f.name || '').toLowerCase();
+          return (
+            name.includes('main') ||
+            name.includes('central') ||
+            name.includes('treasury') ||
+            f.assignedEmployeeId === null
+          );
+        })
+      : resolvedEmployee
+        ? await this.prisma.floatAccount.findMany({
+            where: {
+              isActive: true,
+              assignedEmployeeId: resolvedEmployee.id,
+            },
+            include: {
+              currency: true,
+              outlet: { include: { branch: true } },
+            },
+          })
+        : [];
 
     const filteredAssignedFloats = assignedFloats.filter((f) => {
       if (query?.companyId && f.outlet?.branch?.companyId) {
@@ -2458,18 +2553,20 @@ export class CashDepositService {
         }
       }
     } else {
-      // ---- MAIN CASHIER SETTLEMENT (STEP 8) ----
+      // ---- MAIN CASHIER SETTLEMENT (STEP 8) & MAIN CASHIER BALANCE IN HAND ----
       const mainSetOr: Prisma.MainCashierSettlementWhereInput[] = [];
-      if (resolvedEmployee) mainSetOr.push({ fromCashierId: resolvedEmployee.id });
-      if (resolvedCashierName) {
-        mainSetOr.push({ fromCashierName: { equals: resolvedCashierName, mode: 'insensitive' } });
+      if (!companyWideMain) {
+        if (resolvedEmployee) mainSetOr.push({ fromCashierId: resolvedEmployee.id });
+        if (resolvedCashierName) {
+          mainSetOr.push({ fromCashierName: { equals: resolvedCashierName, mode: 'insensitive' } });
+        }
       }
 
-      if (mainSetOr.length > 0) {
+      if (companyWideMain || mainSetOr.length > 0) {
         const priorMainWhere: Prisma.MainCashierSettlementWhereInput = {
           toDate: { lt: fromDate },
           status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
-          OR: mainSetOr,
+          ...(mainSetOr.length > 0 ? { OR: mainSetOr } : {}),
         };
         applyEntityScopeToWhere(
           priorMainWhere as Record<string, unknown>,
@@ -2499,6 +2596,7 @@ export class CashDepositService {
       const toMs = toDate.getTime();
 
       // Main Cash Collection Receipts received by this Main Cashier
+      // Match by postedBy/createdBy OR by the underlying settlement's toCashier (Main Cashier recipient)
       const receiptWhere: Prisma.CashCollectionReceiptWhereInput = {
         receiptDate: { lte: toDate },
       };
@@ -2508,16 +2606,27 @@ export class CashDepositService {
         { companyId: query?.companyId },
         { includeOutlet: true },
       );
-      const receiptCashierOr: Prisma.CashCollectionReceiptWhereInput[] = [];
-      if (matchedUserIds.length > 0) {
-        receiptCashierOr.push({ postedById: { in: matchedUserIds } });
-        receiptCashierOr.push({ createdById: { in: matchedUserIds } });
-      }
-      if (resolvedCashierName) {
-        receiptCashierOr.push({ postedByName: { equals: resolvedCashierName, mode: 'insensitive' } });
-      }
-      if (receiptCashierOr.length > 0) {
-        receiptWhere.OR = receiptCashierOr;
+      if (!companyWideMain) {
+        const receiptCashierOr: Prisma.CashCollectionReceiptWhereInput[] = [];
+        if (matchedUserIds.length > 0) {
+          receiptCashierOr.push({ postedById: { in: matchedUserIds } });
+          receiptCashierOr.push({ createdById: { in: matchedUserIds } });
+        }
+        if (resolvedEmployee) {
+          receiptCashierOr.push({ settlement: { toCashierId: resolvedEmployee.id } });
+          receiptCashierOr.push({
+            settlement: { toCashierName: { equals: resolvedEmployee.name, mode: 'insensitive' } },
+          });
+        }
+        if (resolvedCashierName) {
+          receiptCashierOr.push({ postedByName: { equals: resolvedCashierName, mode: 'insensitive' } });
+          receiptCashierOr.push({
+            settlement: { toCashierName: { equals: resolvedCashierName, mode: 'insensitive' } },
+          });
+        }
+        if (receiptCashierOr.length > 0) {
+          receiptWhere.OR = receiptCashierOr;
+        }
       }
 
       const receipts = await this.prisma.cashCollectionReceipt.findMany({
@@ -2556,15 +2665,20 @@ export class CashDepositService {
         { companyId: query?.companyId },
         { includeOutlet: true },
       );
-      const mainPayOr: Prisma.MainCashierPaymentWhereInput[] = [];
-      if (matchedUserIds.length > 0) {
-        mainPayOr.push({ createdById: { in: matchedUserIds } });
-      }
-      if (resolvedEmployee) {
-        mainPayOr.push({ floatAccount: { assignedEmployeeId: resolvedEmployee.id } });
-      }
-      if (mainPayOr.length > 0) {
-        mainPayWhere.OR = mainPayOr;
+      if (!companyWideMain) {
+        const mainPayOr: Prisma.MainCashierPaymentWhereInput[] = [];
+        if (matchedUserIds.length > 0) {
+          mainPayOr.push({ createdById: { in: matchedUserIds } });
+        }
+        if (resolvedEmployee) {
+          mainPayOr.push({ floatAccount: { assignedEmployeeId: resolvedEmployee.id } });
+          // Include central Main Cashier payments drawn on unassigned Main Cashier float accounts
+          mainPayOr.push({ floatAccountId: null });
+          mainPayOr.push({ floatAccount: { assignedEmployeeId: null } });
+        }
+        if (mainPayOr.length > 0) {
+          mainPayWhere.OR = mainPayOr;
+        }
       }
 
       const mainPayments = await this.prisma.mainCashierPayment.findMany({
@@ -3240,7 +3354,13 @@ export class CashDepositService {
 
     const rows = await this.prisma.mainCashierPayment.findMany({
       where,
-      include: { company: true, branch: true, outlet: true, currency: true },
+      include: {
+        company: true,
+        branch: true,
+        outlet: true,
+        currency: true,
+        floatAccount: { include: { assignedEmployee: true } },
+      },
       orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
     });
 
@@ -3258,6 +3378,8 @@ export class CashDepositService {
       outletId: p.outletId,
       outlet: p.outlet.name,
       cashierLevel: p.cashierLevel || 'Main Cashier',
+      cashierId: p.floatAccount?.assignedEmployeeId || null,
+      cashier: p.floatAccount?.assignedEmployee?.name || 'Main Cashier',
       payeeType: p.payeeType || 'Vendor',
       payeeEmployeeId: p.payeeEmployeeId || null,
       isReimbursed: p.isReimbursed || false,
@@ -3270,6 +3392,7 @@ export class CashDepositService {
       baseAmount: toNumber(p.baseAmount),
       department: p.departmentName,
       requester: p.requesterName,
+      floatAccountId: p.floatAccountId || null,
       floatAccount: p.floatAccountName,
       totalBalanceInHand: toNumber(p.totalBalanceInHand),
       balanceCurrency: p.balanceCurrency,

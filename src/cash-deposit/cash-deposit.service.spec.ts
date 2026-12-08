@@ -1470,4 +1470,116 @@ describe('CashDepositService', () => {
     expect(bal.totalBalanceLocal).toBe(2243.61);
     expect(bal.cashierName).toBe('Pramuditha');
   });
+
+  it('loads Main Cashier Balance in Hand from company-scoped Main Vault when no cashier target or personal balance exists', async () => {
+    const prisma = {
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]) },
+      mainCashierSettlement: { findMany: jest.fn().mockResolvedValue([]) },
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({
+        code: 'MVR',
+        symbol: 'Rf',
+        operationalCurrency: 'MVR',
+        operationalSymbol: 'Rf',
+      }),
+      resolveRate: jest.fn().mockResolvedValue(new Decimal('1')),
+      convertToBase: jest.fn().mockImplementation(async (amt: Decimal, cur: string) => ({
+        rate: cur === 'USD' ? new Decimal('15.41') : new Decimal('1'),
+        baseAmount: cur === 'USD' ? amt.times(15.41) : amt,
+      })),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    const autoSpy = jest
+      .spyOn(service, 'getSettlementAutoLoad')
+      .mockResolvedValueOnce({
+        fromCashierId: 3,
+        fromCashier: 'Main Cashier',
+        fromDate: '2026-12-08',
+        toDate: '2026-12-08',
+        cashierLevel: 'Main Cashier',
+        baseCurrency: 'MVR',
+        localCurrencyCode: 'MVR',
+        localCurrencySymbol: 'Rf',
+        baseToLocalRate: 1,
+        collectionCount: 0,
+        paymentCount: 0,
+        totalClosingBase: 0,
+        totalClosingLocal: 0,
+        rows: [],
+      })
+      .mockResolvedValueOnce({
+        fromCashierId: null,
+        fromCashier: 'Main Cashier',
+        fromDate: '2026-12-08',
+        toDate: '2026-12-08',
+        cashierLevel: 'Main Cashier',
+        baseCurrency: 'MVR',
+        localCurrencyCode: 'MVR',
+        localCurrencySymbol: 'Rf',
+        baseToLocalRate: 1,
+        collectionCount: 2,
+        paymentCount: 1,
+        totalClosingBase: 341380,
+        totalClosingLocal: 341380,
+        rows: [
+          {
+            currency: 'MVR',
+            currencyName: 'Maldivian Rufiyaa',
+            symbol: 'Rf',
+            exRate: 1,
+            openingBalance: 64000,
+            collection: 0,
+            cashOut: 0,
+            closingBalance: 64000,
+            transferAmount: 64000,
+            denominations: {},
+            suggestedDenominations: {},
+          },
+          {
+            currency: 'USD',
+            currencyName: 'US Dollar',
+            symbol: '$',
+            exRate: 15.41,
+            openingBalance: 18000,
+            collection: 0,
+            cashOut: 0,
+            closingBalance: 18000,
+            transferAmount: 18000,
+            denominations: {},
+            suggestedDenominations: {},
+          },
+        ],
+      });
+
+    const bal = await service.getBalanceInHand(outletCashier, {
+      currency: 'USD',
+      companyId: 1,
+      cashierId: 3,
+      cashierName: 'Main Cashier',
+      cashierLevel: 'Main Cashier',
+    });
+
+    expect(autoSpy).toHaveBeenCalledTimes(2);
+    expect(autoSpy).toHaveBeenLastCalledWith(
+      outletCashier,
+      expect.objectContaining({
+        companyId: 1,
+        cashierLevel: 'Main Cashier',
+        companyWideMainVault: true,
+      }),
+    );
+    expect(bal.currency).toBe('USD');
+    expect(bal.balanceInHand).toBe(18000);
+    expect(bal.rows).toHaveLength(2);
+  });
 });
