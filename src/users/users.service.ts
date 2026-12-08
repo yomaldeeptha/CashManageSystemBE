@@ -16,9 +16,45 @@ import {
   CreateUserDto,
   CreateUserGroupDto,
   ResetPasswordDto,
+  SaveGridPreferenceDto,
   UpdateProfileDto,
   UpdateUserDto,
 } from './dto/users.dto';
+
+export interface StoredGridColumnPreference {
+  order: string[];
+  hidden: string[];
+  updatedAt: string;
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? { ...(value as Record<string, unknown>) }
+    : {};
+}
+
+function normalizeGridKey(rawKey: string): string {
+  const cleaned = String(rawKey || '')
+    .trim()
+    .slice(0, 160);
+  if (!cleaned) {
+    throw new BadRequestException('Grid key is required.');
+  }
+  return cleaned;
+}
+
+function sanitizeColumnKeys(keys?: string[]): string[] {
+  if (!Array.isArray(keys)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of keys) {
+    const k = String(raw ?? '').trim().slice(0, 120);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(k);
+  }
+  return out;
+}
 
 function extractNumericIds(tokens?: Array<number | string>): number[] {
   if (!Array.isArray(tokens)) return [];
@@ -539,6 +575,13 @@ export class UsersService {
     await this.prisma.$transaction(async (tx) => {
       const existing = await tx.user.findUnique({ where: { id: user.id } });
       if (!existing) throw new NotFoundException(`User #${user.id} not found.`);
+      const mergedPreferences =
+        dto.preferences !== undefined
+          ? {
+              ...asPlainObject(existing.preferences),
+              ...asPlainObject(dto.preferences),
+            }
+          : undefined;
       const updated = await tx.user.update({
         where: { id: user.id },
         data: {
@@ -551,8 +594,8 @@ export class UsersService {
           ...(dto.navMenuMode !== undefined ? { navMenuMode: dto.navMenuMode } : {}),
           ...(dto.docSectionMode !== undefined ? { docSectionMode: dto.docSectionMode } : {}),
           ...(dto.twoFactorEnabled !== undefined ? { twoFactorEnabled: dto.twoFactorEnabled } : {}),
-          ...(dto.preferences !== undefined
-            ? { preferences: dto.preferences as Prisma.InputJsonValue }
+          ...(mergedPreferences !== undefined
+            ? { preferences: mergedPreferences as Prisma.InputJsonValue }
             : {}),
           updateUserId: user.id,
         },
@@ -570,6 +613,105 @@ export class UsersService {
       }
     });
     return this.findOne(user.id);
+  }
+
+  async getMyGridPreferences(userId: number): Promise<Record<string, StoredGridColumnPreference>> {
+    const existing = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, preferences: true },
+    });
+    if (!existing) throw new NotFoundException(`User #${userId} not found.`);
+    const prefs = asPlainObject(existing.preferences);
+    const rawGridCols = asPlainObject(prefs.gridColumns);
+    const result: Record<string, StoredGridColumnPreference> = {};
+    for (const [k, v] of Object.entries(rawGridCols)) {
+      const obj = asPlainObject(v);
+      const order = sanitizeColumnKeys(obj.order as string[] | undefined);
+      const hidden = sanitizeColumnKeys(obj.hidden as string[] | undefined);
+      if (order.length > 0 || hidden.length > 0) {
+        result[k] = {
+          order,
+          hidden,
+          updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
+        };
+      }
+    }
+    return result;
+  }
+
+  async saveMyGridPreference(
+    user: AuthenticatedUser,
+    gridKey: string,
+    dto: SaveGridPreferenceDto,
+  ) {
+    const key = normalizeGridKey(gridKey);
+    const order = sanitizeColumnKeys(dto.order);
+    const hidden = sanitizeColumnKeys(dto.hidden);
+    const entry: StoredGridColumnPreference = {
+      order,
+      hidden,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const gridColumns = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.user.findUnique({
+        where: { id: user.id },
+        select: { id: true, preferences: true },
+      });
+      if (!existing) throw new NotFoundException(`User #${user.id} not found.`);
+
+      const basePrefs = asPlainObject(existing.preferences);
+      const nextGridColumns = {
+        ...asPlainObject(basePrefs.gridColumns),
+        [key]: entry,
+      };
+      const nextPrefs = {
+        ...basePrefs,
+        gridColumns: nextGridColumns,
+      };
+
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          preferences: nextPrefs as Prisma.InputJsonValue,
+          updateUserId: user.id,
+        },
+      });
+      return nextGridColumns as Record<string, StoredGridColumnPreference>;
+    });
+
+    return { gridKey: key, preference: entry, gridColumns };
+  }
+
+  async resetMyGridPreference(user: AuthenticatedUser, gridKey: string) {
+    const key = normalizeGridKey(gridKey);
+
+    const gridColumns = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.user.findUnique({
+        where: { id: user.id },
+        select: { id: true, preferences: true },
+      });
+      if (!existing) throw new NotFoundException(`User #${user.id} not found.`);
+
+      const basePrefs = asPlainObject(existing.preferences);
+      const nextGridColumns = { ...asPlainObject(basePrefs.gridColumns) };
+      delete nextGridColumns[key];
+      const nextPrefs = {
+        ...basePrefs,
+        gridColumns: nextGridColumns,
+      };
+
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          preferences: nextPrefs as Prisma.InputJsonValue,
+          updateUserId: user.id,
+        },
+      });
+      return nextGridColumns as Record<string, StoredGridColumnPreference>;
+    });
+
+    return { gridKey: key, reset: true, gridColumns };
   }
 
   async toggleStatus(actor: AuthenticatedUser, id: number) {

@@ -1,4 +1,5 @@
 import {
+  ArrayMaxSize,
   IsArray,
   IsBoolean,
   IsEmail,
@@ -7,6 +8,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  MaxLength,
   MinLength,
   ValidateNested,
 } from 'class-validator';
@@ -258,6 +260,23 @@ export class UpdateProfileDto {
   @IsOptional()
   @IsObject()
   preferences?: Record<string, unknown>;
+}
+
+export class SaveGridPreferenceDto {
+  @ApiProperty({ type: [String], description: 'Ordered list of canonical column keys' })
+  @IsArray()
+  @ArrayMaxSize(120)
+  @IsString({ each: true })
+  @MaxLength(120, { each: true })
+  order!: string[];
+
+  @ApiPropertyOptional({ type: [String], description: 'Hidden canonical column keys' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(120)
+  @IsString({ each: true })
+  @MaxLength(120, { each: true })
+  hidden?: string[];
 }
 
 export class ResetPasswordDto {

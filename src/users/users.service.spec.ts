@@ -264,4 +264,107 @@ describe('UsersService', () => {
     expect(tx.userGroupScreenDefault.createMany).toHaveBeenCalledTimes(1);
     expect(saved?.code).toBe('FIN');
   });
+
+  it('persists, reads, and resets per-user grid column preferences without overwriting other preferences', async () => {
+    const { prisma, tx, auditService, changeLogService } = createMocks();
+    const service = new UsersService(prisma, auditService, changeLogService);
+
+    // Save grid preference while preserving unrelated preferences (e.g. theme)
+    tx.user.findUnique.mockResolvedValueOnce({
+      id: 1,
+      preferences: {
+        theme: 'navy',
+        gridColumns: {
+          'existing-grid': { order: ['code', 'name'], hidden: [], updatedAt: '2026-12-08T00:00:00.000Z' },
+        },
+      },
+    });
+    tx.user.update.mockResolvedValueOnce({ id: 1 });
+
+    const saved = await service.saveMyGridPreference(adminActor, 'cashier-payment-register', {
+      order: ['amount', 'doc-id', 'doc-id', 'vendor'],
+      hidden: ['department'],
+    });
+
+    expect(saved.gridKey).toBe('cashier-payment-register');
+    expect(saved.preference.order).toEqual(['amount', 'doc-id', 'vendor']);
+    expect(saved.preference.hidden).toEqual(['department']);
+    expect(tx.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 1 },
+        data: expect.objectContaining({
+          preferences: expect.objectContaining({
+            theme: 'navy',
+            gridColumns: expect.objectContaining({
+              'existing-grid': expect.any(Object),
+              'cashier-payment-register': expect.objectContaining({
+                order: ['amount', 'doc-id', 'vendor'],
+                hidden: ['department'],
+              }),
+            }),
+          }),
+        }),
+      }),
+    );
+
+    // Read back persisted preferences
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({
+      id: 1,
+      preferences: {
+        gridColumns: {
+          'cashier-payment-register': {
+            order: ['amount', 'doc-id', 'vendor'],
+            hidden: ['department'],
+            updatedAt: '2026-12-08T01:00:00.000Z',
+          },
+        },
+      },
+    });
+    const loaded = await service.getMyGridPreferences(1);
+    expect(loaded['cashier-payment-register']).toMatchObject({
+      order: ['amount', 'doc-id', 'vendor'],
+      hidden: ['department'],
+    });
+
+    // Reset single grid preference preserves other grids
+    tx.user.findUnique.mockResolvedValueOnce({
+      id: 1,
+      preferences: {
+        theme: 'navy',
+        gridColumns: {
+          'existing-grid': { order: ['code', 'name'], hidden: [], updatedAt: '2026-12-08T00:00:00.000Z' },
+          'cashier-payment-register': { order: ['amount', 'doc-id'], hidden: ['department'], updatedAt: '2026-12-08T01:00:00.000Z' },
+        },
+      },
+    });
+    tx.user.update.mockResolvedValueOnce({ id: 1 });
+
+    const resetRes = await service.resetMyGridPreference(adminActor, 'cashier-payment-register');
+    expect(resetRes.reset).toBe(true);
+    expect(resetRes.gridColumns['cashier-payment-register']).toBeUndefined();
+    expect(resetRes.gridColumns['existing-grid']).toBeDefined();
+
+    // updateMe merges preferences instead of clobbering gridColumns
+    tx.user.findUnique.mockResolvedValueOnce({
+      ...serializedDbUser,
+      id: 1,
+      preferences: {
+        gridColumns: { 'existing-grid': { order: ['name', 'code'], hidden: [] } },
+      },
+    });
+    tx.user.update.mockResolvedValueOnce({ ...serializedDbUser, id: 1 });
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({ ...serializedDbUser, id: 1 });
+
+    await service.updateMe(adminActor, { preferences: { compactMode: true } });
+    expect(tx.user.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          preferences: expect.objectContaining({
+            compactMode: true,
+            gridColumns: { 'existing-grid': { order: ['name', 'code'], hidden: [] } },
+          }),
+        }),
+      }),
+    );
+  });
 });

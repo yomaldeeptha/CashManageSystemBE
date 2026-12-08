@@ -1,11 +1,13 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseIntPipe,
   Patch,
   Post,
+  Put,
   Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -17,6 +19,7 @@ import {
   CreateUserDto,
   CreateUserGroupDto,
   ResetPasswordDto,
+  SaveGridPreferenceDto,
   UpdateProfileDto,
   UpdateUserDto,
 } from './dto/users.dto';
@@ -37,6 +40,31 @@ export class UsersController {
   @ApiOperation({ summary: 'Update authenticated user profile and UI preferences' })
   updateMe(@CurrentUser() user: AuthenticatedUser, @Body() dto: UpdateProfileDto) {
     return this.usersService.updateMe(user, dto);
+  }
+
+  @Get('users/me/grid-preferences')
+  @ApiOperation({ summary: 'Get authenticated user saved grid column order & visibility preferences' })
+  getMyGridPreferences(@CurrentUser() user: AuthenticatedUser) {
+    return this.usersService.getMyGridPreferences(user.id);
+  }
+
+  @Put('users/me/grid-preferences/:gridKey')
+  @ApiOperation({ summary: 'Save authenticated user column order & visibility for a specific grid' })
+  saveMyGridPreference(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('gridKey') gridKey: string,
+    @Body() dto: SaveGridPreferenceDto,
+  ) {
+    return this.usersService.saveMyGridPreference(user, gridKey, dto);
+  }
+
+  @Delete('users/me/grid-preferences/:gridKey')
+  @ApiOperation({ summary: 'Reset authenticated user column preferences for a specific grid to default' })
+  resetMyGridPreference(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('gridKey') gridKey: string,
+  ) {
+    return this.usersService.resetMyGridPreference(user, gridKey);
   }
 
   @Get('users')
