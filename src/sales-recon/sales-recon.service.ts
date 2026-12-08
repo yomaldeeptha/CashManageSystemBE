@@ -22,6 +22,7 @@ import {
 } from '../common/utils/scope.util';
 import {
   formatIsoDate,
+  formatMoney,
   parseDateOnly,
   roundMoney,
   toDecimal,
@@ -47,10 +48,10 @@ export class SalesReconService {
   ) { }
 
   private computeVarianceStatus(variance: Decimal, symbol: string): string {
-    if (variance.abs().lt(0.01)) {
+    if (variance.abs().lt(0.00005)) {
       return 'Matched (Zero Variance)';
     }
-    const formatted = Math.abs(toNumber(variance)).toFixed(2);
+    const formatted = formatMoney(variance.abs());
     return variance.lt(0)
       ? `Shortage Exception (-${symbol}${formatted})`
       : `Overage (+${symbol}${formatted})`;

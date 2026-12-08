@@ -174,6 +174,40 @@ describe('MasterDataService', () => {
     expect(filtered[0].code).toBe('BFM');
   });
 
+  it('includes companyId on listed outlet records and scopes outlet queries by companyId', async () => {
+    const { prisma, auditService, fxResolver, changeLogService } = createMocks();
+    (prisma.outlet.findMany as jest.Mock).mockResolvedValue([
+      {
+        id: 11,
+        branchId: 3,
+        code: 'OUT-A1',
+        name: 'Company A Outlet',
+        outletType: 'Cafe',
+        posTerminals: 2,
+        cashiersCount: 4,
+        isActive: true,
+        branch: { id: 3, companyId: 7, name: 'Company A Branch' },
+      },
+    ]);
+    const service = new MasterDataService(prisma, auditService, fxResolver, changeLogService);
+
+    const rows = await service.listCatalog('outlet', adminUser, { companyId: 7 });
+    expect(prisma.outlet.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ branch: { companyId: 7 } }),
+        include: { branch: true },
+      }),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: 11,
+      branchId: 3,
+      companyId: 7,
+      name: 'Company A Outlet',
+      branch: 'Company A Branch',
+    });
+  });
+
   it('lists Job Roles with department and employeeCount and protects assigned Job Roles from deletion', async () => {
     const { prisma, tx, auditService, fxResolver, changeLogService } = createMocks();
     (prisma.jobRole.findMany as jest.Mock).mockResolvedValue([

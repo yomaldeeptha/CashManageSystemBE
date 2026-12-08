@@ -2,6 +2,38 @@ import Decimal from 'decimal.js';
 import { Prisma } from '@prisma/client';
 
 export type DecimalInput = Decimal | Prisma.Decimal | number | string | null | undefined;
+export type MoneyRoundingMode = 'standard' | 'roundUp' | 'truncate';
+
+let configuredDecimalPrecision = 2;
+let configuredRoundingMode: MoneyRoundingMode = 'standard';
+
+export function normalizeDecimalPrecision(value: unknown, fallback = 2): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(4, Math.max(0, Math.trunc(num)));
+}
+
+export function getConfiguredDecimalPrecision(): number {
+  return configuredDecimalPrecision;
+}
+
+export function setConfiguredDecimalPrecision(precision: unknown): number {
+  configuredDecimalPrecision = normalizeDecimalPrecision(precision, 2);
+  return configuredDecimalPrecision;
+}
+
+export function getConfiguredRoundingMode(): MoneyRoundingMode {
+  return configuredRoundingMode;
+}
+
+export function setConfiguredRoundingMode(mode: unknown): MoneyRoundingMode {
+  if (mode === 'roundUp' || mode === 'truncate' || mode === 'standard') {
+    configuredRoundingMode = mode;
+  } else {
+    configuredRoundingMode = 'standard';
+  }
+  return configuredRoundingMode;
+}
 
 export function toDecimal(value: DecimalInput): Decimal {
   if (value === null || value === undefined || value === '') {
@@ -15,9 +47,10 @@ export function toDecimal(value: DecimalInput): Decimal {
 
 export function roundMoney(
   value: DecimalInput,
-  precision = 2,
-  mode: 'standard' | 'roundUp' | 'truncate' = 'standard',
+  precision = configuredDecimalPrecision,
+  mode: MoneyRoundingMode = configuredRoundingMode,
 ): Decimal {
+  const dp = normalizeDecimalPrecision(precision, configuredDecimalPrecision);
   const dec = toDecimal(value);
   const roundingMode =
     mode === 'roundUp'
@@ -25,19 +58,35 @@ export function roundMoney(
       : mode === 'truncate'
         ? Decimal.ROUND_DOWN
         : Decimal.ROUND_HALF_UP;
-  return dec.toDecimalPlaces(precision, roundingMode);
+  return dec.toDecimalPlaces(dp, roundingMode);
 }
 
-export function toPrismaDecimal(value: DecimalInput, precision = 2): Prisma.Decimal {
-  return new Prisma.Decimal(roundMoney(value, precision).toFixed(precision));
+export function toPrismaDecimal(
+  value: DecimalInput,
+  precision = configuredDecimalPrecision,
+): Prisma.Decimal {
+  const dp = normalizeDecimalPrecision(precision, configuredDecimalPrecision);
+  return new Prisma.Decimal(roundMoney(value, dp).toFixed(dp));
 }
 
 export function toPrismaRate(value: DecimalInput): Prisma.Decimal {
   return new Prisma.Decimal(toDecimal(value).toDecimalPlaces(6, Decimal.ROUND_HALF_UP).toFixed(6));
 }
 
-export function toNumber(value: DecimalInput, precision = 2): number {
-  return Number(roundMoney(value, precision).toFixed(precision));
+export function toNumber(
+  value: DecimalInput,
+  precision = configuredDecimalPrecision,
+): number {
+  const dp = normalizeDecimalPrecision(precision, configuredDecimalPrecision);
+  return Number(roundMoney(value, dp).toFixed(dp));
+}
+
+export function formatMoney(
+  value: DecimalInput,
+  precision = configuredDecimalPrecision,
+): string {
+  const dp = normalizeDecimalPrecision(precision, configuredDecimalPrecision);
+  return roundMoney(value, dp).toFixed(dp);
 }
 
 export function computeDenominationSum(counts: Record<string, number> | null | undefined): Decimal {
@@ -52,7 +101,7 @@ export function computeDenominationSum(counts: Record<string, number> | null | u
       total = total.plus(denom.times(qty));
     }
   }
-  return roundMoney(total, 2);
+  return roundMoney(total);
 }
 
 export function formatIsoDate(value: Date | string | null | undefined): string | null {

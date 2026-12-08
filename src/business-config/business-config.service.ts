@@ -1,18 +1,37 @@
-import { BadRequestException, Injectable, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, OnModuleInit, Optional } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
-import { toNumber, toPrismaDecimal, toPrismaRate } from '../common/utils/decimal.util';
+import {
+  setConfiguredDecimalPrecision,
+  setConfiguredRoundingMode,
+  toNumber,
+  toPrismaDecimal,
+  toPrismaRate,
+} from '../common/utils/decimal.util';
 import { UpdateBusinessConfigDto } from './dto/business-config.dto';
 
 @Injectable()
-export class BusinessConfigService {
+export class BusinessConfigService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
     @Optional() private readonly changeLogService?: ChangeLogService,
   ) { }
+
+  async onModuleInit() {
+    if (process.env.SKIP_PRISMA_CONNECT === 'true') return;
+    try {
+      const cfg = await this.prisma.businessConfig.findFirst({ orderBy: { id: 'asc' } });
+      if (cfg) {
+        setConfiguredDecimalPrecision(cfg.decimalPrecision);
+        setConfiguredRoundingMode(cfg.roundingMethod);
+      }
+    } catch {
+      // Fall back safely to default precision (2) if DB is not ready during bootstrap
+    }
+  }
 
   private serialize(cfg: {
     id: number;
@@ -83,11 +102,11 @@ export class BusinessConfigService {
         serviceChargeRate: toNumber(cfg.serviceChargeRate as string, 2),
       },
       cashLimits: {
-        maxCashAdvanceVoucherUSD: toNumber(cfg.maxCashAdvanceVoucherBase as string, 2),
-        dualSignatoryRequiredUSD: toNumber(cfg.dualSignatoryRequiredBase as string, 2),
-        mandatoryReceiptThresholdUSD: toNumber(cfg.mandatoryReceiptThresholdBase as string, 2),
-        defaultOutletTillFloatUSD: toNumber(cfg.defaultOutletTillFloatBase as string, 2),
-        highVarianceAlertUSD: toNumber(cfg.highVarianceAlertBase as string, 2),
+        maxCashAdvanceVoucherUSD: toNumber(cfg.maxCashAdvanceVoucherBase as string, cfg.decimalPrecision),
+        dualSignatoryRequiredUSD: toNumber(cfg.dualSignatoryRequiredBase as string, cfg.decimalPrecision),
+        mandatoryReceiptThresholdUSD: toNumber(cfg.mandatoryReceiptThresholdBase as string, cfg.decimalPrecision),
+        defaultOutletTillFloatUSD: toNumber(cfg.defaultOutletTillFloatBase as string, cfg.decimalPrecision),
+        highVarianceAlertUSD: toNumber(cfg.highVarianceAlertBase as string, cfg.decimalPrecision),
         iouOverdueEscalationDays: cfg.iouOverdueEscalationDays,
         maximumIOUValidityDays: cfg.maximumIOUValidityDays,
       },
@@ -108,6 +127,8 @@ export class BusinessConfigService {
     if (!config) {
       config = await this.prisma.businessConfig.create({ data: {} });
     }
+    setConfiguredDecimalPrecision(config.decimalPrecision);
+    setConfiguredRoundingMode(config.roundingMethod);
     return this.serialize(config);
   }
 
@@ -232,6 +253,11 @@ export class BusinessConfigService {
         resolvedPettyCashCurrencies = normalized;
       }
 
+      const targetPrecision =
+        dto.currency?.decimalPrecision !== undefined
+          ? Number(dto.currency.decimalPrecision)
+          : existing.decimalPrecision;
+
       const next = await tx.businessConfig.update({
         where: { id: existing.id },
         data: {
@@ -289,19 +315,19 @@ export class BusinessConfigService {
             ? { serviceChargeRate: toPrismaDecimal(dto.fiscal.serviceChargeRate, 2) }
             : {}),
           ...(dto.cashLimits?.maxCashAdvanceVoucherUSD !== undefined
-            ? { maxCashAdvanceVoucherBase: toPrismaDecimal(dto.cashLimits.maxCashAdvanceVoucherUSD) }
+            ? { maxCashAdvanceVoucherBase: toPrismaDecimal(dto.cashLimits.maxCashAdvanceVoucherUSD, targetPrecision) }
             : {}),
           ...(dto.cashLimits?.dualSignatoryRequiredUSD !== undefined
-            ? { dualSignatoryRequiredBase: toPrismaDecimal(dto.cashLimits.dualSignatoryRequiredUSD) }
+            ? { dualSignatoryRequiredBase: toPrismaDecimal(dto.cashLimits.dualSignatoryRequiredUSD, targetPrecision) }
             : {}),
           ...(dto.cashLimits?.mandatoryReceiptThresholdUSD !== undefined
-            ? { mandatoryReceiptThresholdBase: toPrismaDecimal(dto.cashLimits.mandatoryReceiptThresholdUSD) }
+            ? { mandatoryReceiptThresholdBase: toPrismaDecimal(dto.cashLimits.mandatoryReceiptThresholdUSD, targetPrecision) }
             : {}),
           ...(dto.cashLimits?.defaultOutletTillFloatUSD !== undefined
-            ? { defaultOutletTillFloatBase: toPrismaDecimal(dto.cashLimits.defaultOutletTillFloatUSD) }
+            ? { defaultOutletTillFloatBase: toPrismaDecimal(dto.cashLimits.defaultOutletTillFloatUSD, targetPrecision) }
             : {}),
           ...(dto.cashLimits?.highVarianceAlertUSD !== undefined
-            ? { highVarianceAlertBase: toPrismaDecimal(dto.cashLimits.highVarianceAlertUSD) }
+            ? { highVarianceAlertBase: toPrismaDecimal(dto.cashLimits.highVarianceAlertUSD, targetPrecision) }
             : {}),
           ...(dto.cashLimits?.iouOverdueEscalationDays !== undefined
             ? { iouOverdueEscalationDays: Number(dto.cashLimits.iouOverdueEscalationDays) }
@@ -348,6 +374,8 @@ export class BusinessConfigService {
       return next;
     });
 
+    setConfiguredDecimalPrecision(updated.decimalPrecision);
+    setConfiguredRoundingMode(updated.roundingMethod);
     return this.serialize(updated);
   }
 }

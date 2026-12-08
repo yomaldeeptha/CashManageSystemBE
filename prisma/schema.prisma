@@ -366,7 +366,7 @@ model ExchangeRate {
 model Denomination {
   id           Int     @id @default(autoincrement())
   currencyId   Int
-  value        Decimal @db.Decimal(18, 2)
+  value        Decimal @db.Decimal(18, 4)
   label        String  @db.VarChar(100)
   denomType    String  @default("Bill") @db.VarChar(20)
   displayOrder Int     @default(1)
@@ -441,8 +441,8 @@ model FloatAccount {
   currencyId         Int
   assignedEmployeeId Int?
   outletId           Int?
-  baseLimit          Decimal  @default(0) @db.Decimal(18, 2)
-  currentBalance     Decimal  @default(0) @db.Decimal(18, 2)
+  baseLimit          Decimal  @default(0) @db.Decimal(18, 4)
+  currentBalance     Decimal  @default(0) @db.Decimal(18, 4)
   isActive           Boolean  @default(true)
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
@@ -540,7 +540,7 @@ model ExpenseType {
   code              String   @unique @db.VarChar(50)
   name              String   @db.VarChar(150)
   taxApplicable     Boolean  @default(true)
-  requiresQuoteOver Decimal  @default(100) @db.Decimal(18, 2)
+  requiresQuoteOver Decimal  @default(100) @db.Decimal(18, 4)
   isActive          Boolean  @default(true)
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -559,10 +559,10 @@ model Budget {
   id              Int      @id @default(autoincrement())
   departmentId    Int
   fiscalYear      String   @db.VarChar(10)
-  allocatedAmount Decimal  @default(0) @db.Decimal(18, 2)
-  monthlyLimit    Decimal  @default(0) @db.Decimal(18, 2)
-  consumedAmount  Decimal  @default(0) @db.Decimal(18, 2)
-  availableAmount Decimal  @default(0) @db.Decimal(18, 2)
+  allocatedAmount Decimal  @default(0) @db.Decimal(18, 4)
+  monthlyLimit    Decimal  @default(0) @db.Decimal(18, 4)
+  consumedAmount  Decimal  @default(0) @db.Decimal(18, 4)
+  availableAmount Decimal  @default(0) @db.Decimal(18, 4)
   isActive        Boolean  @default(true)
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
@@ -583,7 +583,7 @@ model CashAdvanceType {
   code            String   @unique @db.VarChar(50)
   name            String   @db.VarChar(100)
   description     String?  @db.VarChar(255)
-  defaultMaxLimit Decimal  @default(500) @db.Decimal(18, 2)
+  defaultMaxLimit Decimal  @default(500) @db.Decimal(18, 4)
   isActive        Boolean  @default(true)
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
@@ -672,7 +672,7 @@ model ApprovalWorkflowMaster {
   stagesCount    Int      @default(3)
   appliesTo      String   @db.VarChar(150)
   thresholdLabel String   @db.VarChar(80)
-  thresholdValue Decimal  @default(0) @db.Decimal(18, 2)
+  thresholdValue Decimal  @default(0) @db.Decimal(18, 4)
   isActive       Boolean  @default(true)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -1096,11 +1096,11 @@ model BusinessConfig {
   defaultTGSTRate               Decimal  @default(16.0) @db.Decimal(6, 2)
   pettyCashGstRate              Decimal  @default(8.0) @db.Decimal(6, 2)
   serviceChargeRate             Decimal  @default(10.0) @db.Decimal(6, 2)
-  maxCashAdvanceVoucherBase     Decimal  @default(500.0) @db.Decimal(18, 2)
-  dualSignatoryRequiredBase     Decimal  @default(1000.0) @db.Decimal(18, 2)
-  mandatoryReceiptThresholdBase Decimal  @default(25.0) @db.Decimal(18, 2)
-  defaultOutletTillFloatBase    Decimal  @default(2000.0) @db.Decimal(18, 2)
-  highVarianceAlertBase         Decimal  @default(100.0) @db.Decimal(18, 2)
+  maxCashAdvanceVoucherBase     Decimal  @default(500.0) @db.Decimal(18, 4)
+  dualSignatoryRequiredBase     Decimal  @default(1000.0) @db.Decimal(18, 4)
+  mandatoryReceiptThresholdBase Decimal  @default(25.0) @db.Decimal(18, 4)
+  defaultOutletTillFloatBase    Decimal  @default(2000.0) @db.Decimal(18, 4)
+  highVarianceAlertBase         Decimal  @default(100.0) @db.Decimal(18, 4)
   iouOverdueEscalationDays      Int      @default(14)
   maximumIOUValidityDays        Int      @default(30)
   timezone                      String   @default("Indian/Maldives (UTC+5)") @db.VarChar(80)
@@ -1251,7 +1251,7 @@ model AuditExportBatch {
   batchCode       String   @unique @db.VarChar(80)
   format          String   @db.VarChar(20)
   recordCount     Int      @default(0)
-  totalBaseAmount Decimal  @default(0) @db.Decimal(18, 2)
+  totalBaseAmount Decimal  @default(0) @db.Decimal(18, 4)
   baseCurrency    String   @default("USD") @db.VarChar(10)
   exportedById    Int
   payloadSummary  Json?
@@ -1289,9 +1289,9 @@ model CashDeposit {
   sourceReconId       Int?
   receiveFrom         String?   @db.VarChar(200)
   baseCurrencyCode    String    @default("USD") @db.VarChar(10)
-  totalSubmittedBase  Decimal   @default(0) @db.Decimal(18, 2)
-  totalBaseAmount     Decimal   @default(0) @db.Decimal(18, 2)
-  totalDifferenceBase Decimal   @default(0) @db.Decimal(18, 2)
+  totalSubmittedBase  Decimal   @default(0) @db.Decimal(18, 4)
+  totalBaseAmount     Decimal   @default(0) @db.Decimal(18, 4)
+  totalDifferenceBase Decimal   @default(0) @db.Decimal(18, 4)
   differenceNarration String?   @db.Text
   isReconciled        Boolean   @default(false)
   status              String    @default("Draft") @db.VarChar(40)
@@ -1329,11 +1329,11 @@ model CashDepositCurrency {
   id              Int     @id @default(autoincrement())
   cashDepositId   Int
   currencyId      Int
-  submittedAmount Decimal @default(0) @db.Decimal(18, 2)
-  amount          Decimal @db.Decimal(18, 2)
-  difference      Decimal @default(0) @db.Decimal(18, 2)
+  submittedAmount Decimal @default(0) @db.Decimal(18, 4)
+  amount          Decimal @db.Decimal(18, 4)
+  difference      Decimal @default(0) @db.Decimal(18, 4)
   exRate          Decimal @db.Decimal(18, 6)
-  baseAmount      Decimal @db.Decimal(18, 2)
+  baseAmount      Decimal @db.Decimal(18, 4)
 
   cashDeposit  CashDeposit @relation(fields: [cashDepositId], references: [id], onDelete: Cascade)
   currency     Currency    @relation(fields: [currencyId], references: [id], onDelete: Restrict)
@@ -1353,7 +1353,7 @@ model CashDepositDenomination {
   id                Int     @id @default(autoincrement())
   cashDepositId     Int
   currencyId        Int
-  denominationValue Decimal @db.Decimal(18, 2)
+  denominationValue Decimal @db.Decimal(18, 4)
   noteCount         Int     @default(0)
 
   cashDeposit  CashDeposit @relation(fields: [cashDepositId], references: [id], onDelete: Cascade)
@@ -1391,10 +1391,10 @@ model CashierPayment {
   floatAccountName   String   @db.VarChar(180)
   currencyId         Int
   cashAdvanceType    String   @db.VarChar(80)
-  amount             Decimal  @db.Decimal(18, 2)
+  amount             Decimal  @db.Decimal(18, 4)
   baseCurrencyCode   String   @default("USD") @db.VarChar(10)
-  baseAmount         Decimal  @default(0) @db.Decimal(18, 2)
-  totalBalanceInHand Decimal  @default(0) @db.Decimal(18, 2)
+  baseAmount         Decimal  @default(0) @db.Decimal(18, 4)
+  totalBalanceInHand Decimal  @default(0) @db.Decimal(18, 4)
   receiptNumber      String?  @db.VarChar(80)
   narration          String?  @db.Text
   denominations      Json?
@@ -1402,7 +1402,7 @@ model CashierPayment {
   payeeType          String   @default("Vendor") @db.VarChar(30)
   payeeEmployeeId    Int?
   isReimbursed       Boolean  @default(false)
-  reimbursedAmount   Decimal  @default(0) @db.Decimal(18, 2)
+  reimbursedAmount   Decimal  @default(0) @db.Decimal(18, 4)
   reimbursementId    Int?
   approvalStatus     String   @default("Submitted") @db.VarChar(40)
   approvedByName     String?  @db.VarChar(150)
@@ -1448,9 +1448,9 @@ model CashierSettlement {
   floatAccountName     String    @db.VarChar(180)
   baseCurrencyCode     String    @default("USD") @db.VarChar(10)
   localCurrencyCode    String    @default("MVR") @db.VarChar(10)
-  currentBalanceLocal  Decimal   @default(0) @db.Decimal(18, 2)
-  transferToValueLocal Decimal   @default(0) @db.Decimal(18, 2)
-  totalTransferBase    Decimal   @default(0) @db.Decimal(18, 2)
+  currentBalanceLocal  Decimal   @default(0) @db.Decimal(18, 4)
+  transferToValueLocal Decimal   @default(0) @db.Decimal(18, 4)
+  totalTransferBase    Decimal   @default(0) @db.Decimal(18, 4)
   narration         String?   @db.Text
   status            String    @default("Pending Acceptance") @db.VarChar(40)
   acceptedById      Int?
@@ -1482,13 +1482,13 @@ model CashierSettlementLine {
   id              Int     @id @default(autoincrement())
   settlementId    Int
   currencyId      Int
-  openingBalance  Decimal @default(0) @db.Decimal(18, 2)
-  collection      Decimal @default(0) @db.Decimal(18, 2)
-  cashOut         Decimal @default(0) @db.Decimal(18, 2)
-  closingBalance  Decimal @default(0) @db.Decimal(18, 2)
-  transferAmount  Decimal @default(0) @db.Decimal(18, 2)
+  openingBalance  Decimal @default(0) @db.Decimal(18, 4)
+  collection      Decimal @default(0) @db.Decimal(18, 4)
+  cashOut         Decimal @default(0) @db.Decimal(18, 4)
+  closingBalance  Decimal @default(0) @db.Decimal(18, 4)
+  transferAmount  Decimal @default(0) @db.Decimal(18, 4)
   exRate          Decimal @default(1) @db.Decimal(18, 6)
-  baseTransferAmt Decimal @default(0) @db.Decimal(18, 2)
+  baseTransferAmt Decimal @default(0) @db.Decimal(18, 4)
   denominations   Json?
 
   settlement   CashierSettlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
@@ -1523,9 +1523,9 @@ model CashCollectionReceipt {
   bankAccountName   String    @db.VarChar(180)
   cashAccountName   String    @db.VarChar(180)
   baseCurrencyCode  String    @default("USD") @db.VarChar(10)
-  settlementBaseAmt Decimal   @default(0) @db.Decimal(18, 2)
-  receiptBaseAmt    Decimal   @default(0) @db.Decimal(18, 2)
-  differenceBaseAmt Decimal   @default(0) @db.Decimal(18, 2)
+  settlementBaseAmt Decimal   @default(0) @db.Decimal(18, 4)
+  receiptBaseAmt    Decimal   @default(0) @db.Decimal(18, 4)
+  differenceBaseAmt Decimal   @default(0) @db.Decimal(18, 4)
   postedStatus      String    @default("Posted to Ledger") @db.VarChar(60)
   postedById        Int?
   postedByName      String?   @db.VarChar(150)
@@ -1554,9 +1554,9 @@ model CashCollectionReceiptLine {
   id               Int     @id @default(autoincrement())
   receiptId        Int
   currencyId       Int
-  settlementAmount Decimal @default(0) @db.Decimal(18, 2)
-  receiptAmount    Decimal @default(0) @db.Decimal(18, 2)
-  difference       Decimal @default(0) @db.Decimal(18, 2)
+  settlementAmount Decimal @default(0) @db.Decimal(18, 4)
+  receiptAmount    Decimal @default(0) @db.Decimal(18, 4)
+  difference       Decimal @default(0) @db.Decimal(18, 4)
   exRate           Decimal @default(1) @db.Decimal(18, 6)
   remark           String? @db.VarChar(255)
   denominations    Json?
@@ -1587,22 +1587,22 @@ model MainCashierPayment {
   vendorId           Int?
   vendorName         String   @db.VarChar(150)
   cashAdvanceType    String   @db.VarChar(80)
-  amount             Decimal  @db.Decimal(18, 2)
+  amount             Decimal  @db.Decimal(18, 4)
   baseCurrencyCode   String   @default("USD") @db.VarChar(10)
-  baseAmount         Decimal  @default(0) @db.Decimal(18, 2)
+  baseAmount         Decimal  @default(0) @db.Decimal(18, 4)
   departmentId       Int?
   departmentName     String   @db.VarChar(150)
   requesterId        Int?
   requesterName      String   @db.VarChar(150)
   floatAccountId     Int?
   floatAccountName   String   @db.VarChar(180)
-  totalBalanceInHand Decimal  @default(0) @db.Decimal(18, 2)
+  totalBalanceInHand Decimal  @default(0) @db.Decimal(18, 4)
   balanceCurrency    String   @default("USD") @db.VarChar(10)
   cashierLevel       String   @default("Main Cashier") @db.VarChar(40)
   payeeType          String   @default("Vendor") @db.VarChar(30)
   payeeEmployeeId    Int?
   isReimbursed       Boolean  @default(false)
-  reimbursedAmount   Decimal  @default(0) @db.Decimal(18, 2)
+  reimbursedAmount   Decimal  @default(0) @db.Decimal(18, 4)
   reimbursementId    Int?
   approvalStatus     String   @default("Submitted") @db.VarChar(40)
   approvedByName     String?  @db.VarChar(150)
@@ -1647,7 +1647,7 @@ model MainCashierSettlement {
   toBankName          String   @db.VarChar(180)
   primaryCurrencyCode String   @default("USD") @db.VarChar(10)
   baseCurrencyCode    String   @default("USD") @db.VarChar(10)
-  totalTransferBase   Decimal  @default(0) @db.Decimal(18, 2)
+  totalTransferBase   Decimal  @default(0) @db.Decimal(18, 4)
   narration           String?  @db.Text
   status              String   @default("Submitted") @db.VarChar(40)
   isReconciled        Boolean  @default(false)
@@ -1675,13 +1675,13 @@ model MainCashierSettlementLine {
   id              Int     @id @default(autoincrement())
   settlementId    Int
   currencyId      Int
-  openingBalance  Decimal @default(0) @db.Decimal(18, 2)
-  collection      Decimal @default(0) @db.Decimal(18, 2)
-  cashOut         Decimal @default(0) @db.Decimal(18, 2)
-  closingBalance  Decimal @default(0) @db.Decimal(18, 2)
-  transferAmount  Decimal @default(0) @db.Decimal(18, 2)
+  openingBalance  Decimal @default(0) @db.Decimal(18, 4)
+  collection      Decimal @default(0) @db.Decimal(18, 4)
+  cashOut         Decimal @default(0) @db.Decimal(18, 4)
+  closingBalance  Decimal @default(0) @db.Decimal(18, 4)
+  transferAmount  Decimal @default(0) @db.Decimal(18, 4)
   exRate          Decimal @default(1) @db.Decimal(18, 6)
-  baseTransferAmt Decimal @default(0) @db.Decimal(18, 2)
+  baseTransferAmt Decimal @default(0) @db.Decimal(18, 4)
   denominations   Json?
 
   settlement   MainCashierSettlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
@@ -1712,9 +1712,9 @@ model OutletBankDeposit {
   bankAccountId         Int?
   depositAccountName    String   @db.VarChar(200)
   processFlowDecision   String   @db.VarChar(30)
-  totalCollectionAmount Decimal  @default(0) @db.Decimal(18, 2)
-  settledAmount         Decimal  @default(0) @db.Decimal(18, 2)
-  balance               Decimal  @default(0) @db.Decimal(18, 2)
+  totalCollectionAmount Decimal  @default(0) @db.Decimal(18, 4)
+  settledAmount         Decimal  @default(0) @db.Decimal(18, 4)
+  balance               Decimal  @default(0) @db.Decimal(18, 4)
   glAccounting          Json?
   status                String   @default("Completed Deposit") @db.VarChar(50)
   isReconciled          Boolean  @default(false)
@@ -1746,9 +1746,9 @@ model OutletBankDepositItem {
   cashDepositId    Int?
   collectionDocNo  String   @db.VarChar(60)
   collectionDate   DateTime @db.Date
-  collectionAmount Decimal  @db.Decimal(18, 2)
-  settledAmount    Decimal  @db.Decimal(18, 2)
-  balance          Decimal  @default(0) @db.Decimal(18, 2)
+  collectionAmount Decimal  @db.Decimal(18, 4)
+  settledAmount    Decimal  @db.Decimal(18, 4)
+  balance          Decimal  @default(0) @db.Decimal(18, 4)
 
   bankDeposit  OutletBankDeposit @relation(fields: [bankDepositId], references: [id], onDelete: Cascade)
   cashDeposit  CashDeposit?      @relation(fields: [cashDepositId], references: [id], onDelete: SetNull)
@@ -1772,13 +1772,13 @@ model BankReconciliation {
   bankDepositId    Int?
   depositBankRefNo String    @db.VarChar(100)
   depositDate      DateTime  @db.Date
-  settledAmount    Decimal   @db.Decimal(18, 2)
+  settledAmount    Decimal   @db.Decimal(18, 4)
   currencyId       Int
   depositBankName  String    @db.VarChar(150)
   statementDate    DateTime? @db.Date
   statementRef     String?   @db.VarChar(100)
-  statementAmount  Decimal   @default(0) @db.Decimal(18, 2)
-  variance         Decimal   @default(0) @db.Decimal(18, 2)
+  statementAmount  Decimal   @default(0) @db.Decimal(18, 4)
+  variance         Decimal   @default(0) @db.Decimal(18, 4)
   status           String    @default("Pending") @db.VarChar(50)
   matchingMethod   String    @default("Direct Statement Import") @db.VarChar(100)
   reconciledById   Int?
@@ -1811,8 +1811,8 @@ model CashierPayoutReimbursement {
   bankAccountId      Int?
   bankAccountName    String   @db.VarChar(200)
   baseCurrencyCode   String   @default("USD") @db.VarChar(10)
-  totalAmount        Decimal  @default(0) @db.Decimal(18, 2)
-  totalSettledAmount Decimal  @default(0) @db.Decimal(18, 2)
+  totalAmount        Decimal  @default(0) @db.Decimal(18, 4)
+  totalSettledAmount Decimal  @default(0) @db.Decimal(18, 4)
   status             String   @default("Completed") @db.VarChar(40)
   isReconciled       Boolean  @default(false)
   remark             String?  @db.Text
@@ -1844,8 +1844,8 @@ model CashierPayoutReimbursementItem {
   paymentDocNo    String   @db.VarChar(80)
   paymentDate     DateTime @db.Date
   cashAdvanceType String   @db.VarChar(80)
-  amount          Decimal  @default(0) @db.Decimal(18, 2)
-  settleAmount    Decimal  @default(0) @db.Decimal(18, 2)
+  amount          Decimal  @default(0) @db.Decimal(18, 4)
+  settleAmount    Decimal  @default(0) @db.Decimal(18, 4)
   remark          String?  @db.VarChar(255)
   createUserId    Int?
   updateUserId    Int?
@@ -1868,9 +1868,9 @@ model DepositControlReconciliation {
   companyId                 Int
   reconciliationAccountName String   @default("Deposit Control Account") @db.VarChar(200)
   currencyCode              String   @default("USD") @db.VarChar(10)
-  totalReceiveAmount        Decimal  @default(0) @db.Decimal(18, 2)
-  totalPayAmount            Decimal  @default(0) @db.Decimal(18, 2)
-  balanceAmount             Decimal  @default(0) @db.Decimal(18, 2)
+  totalReceiveAmount        Decimal  @default(0) @db.Decimal(18, 4)
+  totalPayAmount            Decimal  @default(0) @db.Decimal(18, 4)
+  balanceAmount             Decimal  @default(0) @db.Decimal(18, 4)
   remarks                   String?  @db.Text
   status                    String   @default("Reconciled") @db.VarChar(40)
   reconciledById            Int?
@@ -1898,7 +1898,7 @@ model DepositControlReconciliationItem {
   documentDate     DateTime @db.Date
   description      String?  @db.VarChar(255)
   currencyCode     String   @db.VarChar(10)
-  amount           Decimal  @default(0) @db.Decimal(18, 2)
+  amount           Decimal  @default(0) @db.Decimal(18, 4)
   createdAt        DateTime @default(now())
 
   reconciliation DepositControlReconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Cascade)
@@ -1926,13 +1926,13 @@ model PettyCashRequest {
   requesterTitle    String?   @db.VarChar(200)
   expenseCategoryId Int
   currencyId        Int
-  requestAmount     Decimal   @db.Decimal(18, 2)
+  requestAmount     Decimal   @db.Decimal(18, 4)
   baseCurrencyCode  String    @default("USD") @db.VarChar(10)
-  baseAmount        Decimal   @default(0) @db.Decimal(18, 2)
-  approvedAmount    Decimal?  @db.Decimal(18, 2)
-  paidAmount        Decimal   @default(0) @db.Decimal(18, 2)
-  settledAmount     Decimal   @default(0) @db.Decimal(18, 2)
-  refundAmount      Decimal   @default(0) @db.Decimal(18, 2)
+  baseAmount        Decimal   @default(0) @db.Decimal(18, 4)
+  approvedAmount    Decimal?  @db.Decimal(18, 4)
+  paidAmount        Decimal   @default(0) @db.Decimal(18, 4)
+  settledAmount     Decimal   @default(0) @db.Decimal(18, 4)
+  refundAmount      Decimal   @default(0) @db.Decimal(18, 4)
   settledDate       DateTime? @db.Date
   refundDate        DateTime? @db.Date
   purpose           String    @db.Text
@@ -1984,20 +1984,20 @@ model PettyCashAdvance {
   requesterId       Int?
   requesterName     String    @db.VarChar(150)
   employeeNo        String    @db.VarChar(50)
-  requestedAmount   Decimal   @db.Decimal(18, 2)
-  approvedAmount    Decimal   @db.Decimal(18, 2)
-  amountPaid        Decimal   @db.Decimal(18, 2)
-  settledAmount     Decimal   @default(0) @db.Decimal(18, 2)
-  refundAmount      Decimal   @default(0) @db.Decimal(18, 2)
+  requestedAmount   Decimal   @db.Decimal(18, 4)
+  approvedAmount    Decimal   @db.Decimal(18, 4)
+  amountPaid        Decimal   @db.Decimal(18, 4)
+  settledAmount     Decimal   @default(0) @db.Decimal(18, 4)
+  refundAmount      Decimal   @default(0) @db.Decimal(18, 4)
   refundDate        DateTime? @db.Date
-  balanceDue        Decimal   @default(0) @db.Decimal(18, 2)
+  balanceDue        Decimal   @default(0) @db.Decimal(18, 4)
   paymentType       String    @default("Cash Handover") @db.VarChar(50)
   floatAccountId    Int?
   bankOrCashAccount String    @db.VarChar(200)
   currencyId        Int
   exRate            Decimal   @default(1) @db.Decimal(18, 6)
   baseCurrencyCode  String    @default("USD") @db.VarChar(10)
-  baseAmountPaid    Decimal   @default(0) @db.Decimal(18, 2)
+  baseAmountPaid    Decimal   @default(0) @db.Decimal(18, 4)
   amountInWords     String?   @db.VarChar(255)
   narration         String?   @db.Text
   settledStatus     String    @default("Unsettled (Active Advance)") @db.VarChar(80)
@@ -2046,15 +2046,15 @@ model PettyCashBillSubmission {
   requestId           Int?
   advanceId           Int?
   baseCurrencyCode       String    @default("MVR") @db.VarChar(10)
-  totalAdvanceBalance    Decimal   @default(0) @db.Decimal(18, 2)
-  totalBillAmount        Decimal   @default(0) @db.Decimal(18, 2)
-  totalAdvanceSettlement Decimal   @default(0) @db.Decimal(18, 2)
-  remainingAmount        Decimal   @default(0) @db.Decimal(18, 2)
-  returnAmount           Decimal   @default(0) @db.Decimal(18, 2)
+  totalAdvanceBalance    Decimal   @default(0) @db.Decimal(18, 4)
+  totalBillAmount        Decimal   @default(0) @db.Decimal(18, 4)
+  totalAdvanceSettlement Decimal   @default(0) @db.Decimal(18, 4)
+  remainingAmount        Decimal   @default(0) @db.Decimal(18, 4)
+  returnAmount           Decimal   @default(0) @db.Decimal(18, 4)
   autoAdjustedBillId     Int?
   autoAdjustedBillNo     String?   @db.VarChar(60)
-  taxTotal               Decimal   @default(0) @db.Decimal(18, 2)
-  balanceToReturn        Decimal   @default(0) @db.Decimal(18, 2)
+  taxTotal               Decimal   @default(0) @db.Decimal(18, 4)
+  balanceToReturn        Decimal   @default(0) @db.Decimal(18, 4)
   dueDays             Int       @default(0)
   cashierNotified     Boolean   @default(false)
   approverAction      String    @default("Pending Verification") @db.VarChar(60)
@@ -2101,11 +2101,11 @@ model PettyCashBillLine {
   location            String?  @db.VarChar(150)
   description         String   @db.Text
   currencyId          Int
-  amount              Decimal  @db.Decimal(18, 2)
+  amount              Decimal  @db.Decimal(18, 4)
   exRate              Decimal  @default(1) @db.Decimal(18, 6)
-  baseAmount          Decimal  @default(0) @db.Decimal(18, 2)
+  baseAmount          Decimal  @default(0) @db.Decimal(18, 4)
   taxRate             Decimal  @default(8) @db.Decimal(5, 2)
-  taxAmount           Decimal  @default(0) @db.Decimal(18, 2)
+  taxAmount           Decimal  @default(0) @db.Decimal(18, 4)
   attachmentName      String?  @db.VarChar(255)
 
   billSubmission  PettyCashBillSubmission @relation(fields: [billSubmissionId], references: [id], onDelete: Cascade)
@@ -2128,12 +2128,12 @@ model PettyCashBillAdjustment {
   billSubmissionId    Int
   paymentNo           String    @db.VarChar(60)
   paymentDate         DateTime? @db.Date
-  balanceAmount        Decimal   @default(0) @db.Decimal(18, 2)
-  adjustedAmount       Decimal   @default(0) @db.Decimal(18, 2)
-  returnAmount         Decimal   @default(0) @db.Decimal(18, 2)
-  remainingAmount      Decimal   @default(0) @db.Decimal(18, 2)
+  balanceAmount        Decimal   @default(0) @db.Decimal(18, 4)
+  adjustedAmount       Decimal   @default(0) @db.Decimal(18, 4)
+  returnAmount         Decimal   @default(0) @db.Decimal(18, 4)
+  remainingAmount      Decimal   @default(0) @db.Decimal(18, 4)
   autoAdjustedToBillNo String?   @db.VarChar(60)
-  adjustedAmountLocal  Decimal   @default(0) @db.Decimal(18, 2)
+  adjustedAmountLocal  Decimal   @default(0) @db.Decimal(18, 4)
   localCurrencyCode   String    @default("MVR") @db.VarChar(10)
   remark              String?   @db.VarChar(255)
 
@@ -2164,16 +2164,16 @@ model PettyCashReturn {
   requesterName     String   @db.VarChar(150)
   employeeNo        String   @db.VarChar(50)
   receivedByName    String   @db.VarChar(150)
-  advanceAmount     Decimal  @default(0) @db.Decimal(18, 2)
-  settledAmount     Decimal  @default(0) @db.Decimal(18, 2)
-  balance           Decimal  @default(0) @db.Decimal(18, 2)
+  advanceAmount     Decimal  @default(0) @db.Decimal(18, 4)
+  settledAmount     Decimal  @default(0) @db.Decimal(18, 4)
+  balance           Decimal  @default(0) @db.Decimal(18, 4)
   receiptType       String   @default("Cash") @db.VarChar(40)
   bankOrCashAccount String   @db.VarChar(200)
-  returnAmount      Decimal  @db.Decimal(18, 2)
+  returnAmount      Decimal  @db.Decimal(18, 4)
   currencyId        Int
   exRate            Decimal  @default(1) @db.Decimal(18, 6)
   baseCurrencyCode  String   @default("USD") @db.VarChar(10)
-  baseReturnAmount  Decimal  @default(0) @db.Decimal(18, 2)
+  baseReturnAmount  Decimal  @default(0) @db.Decimal(18, 4)
   amountInWords     String?  @db.VarChar(255)
   narration         String?  @db.Text
   status            String   @default("Receipt Issued & Settled") @db.VarChar(60)
@@ -2212,10 +2212,10 @@ model FloatReimbursement {
   floatAccountId    Int?
   floatAccountName  String   @db.VarChar(200)
   baseCurrencyCode  String   @default("USD") @db.VarChar(10)
-  floatAmount       Decimal  @default(0) @db.Decimal(18, 2)
-  reimburseAmount   Decimal  @default(0) @db.Decimal(18, 2)
-  settledAmount     Decimal  @default(0) @db.Decimal(18, 2)
-  balanceCashInHand Decimal  @default(0) @db.Decimal(18, 2)
+  floatAmount       Decimal  @default(0) @db.Decimal(18, 4)
+  reimburseAmount   Decimal  @default(0) @db.Decimal(18, 4)
+  settledAmount     Decimal  @default(0) @db.Decimal(18, 4)
+  balanceCashInHand Decimal  @default(0) @db.Decimal(18, 4)
   narration         String?  @db.Text
   status            String   @default("Draft") @db.VarChar(60)
   createdById       Int?
@@ -2247,8 +2247,8 @@ model FloatReimbursementVoucher {
   employeeName        String  @db.VarChar(150)
   expenseCategoryName String  @db.VarChar(150)
   remark              String? @db.VarChar(255)
-  amount              Decimal @db.Decimal(18, 2)
-  runningTotal        Decimal @db.Decimal(18, 2)
+  amount              Decimal @db.Decimal(18, 4)
+  runningTotal        Decimal @db.Decimal(18, 4)
 
   reimbursement  FloatReimbursement       @relation(fields: [reimbursementId], references: [id], onDelete: Cascade)
   billSubmission PettyCashBillSubmission? @relation(fields: [billSubmissionId], references: [id], onDelete: SetNull)
@@ -2274,11 +2274,11 @@ model PettyCashIOU {
   departmentName    String?  @db.VarChar(150)
   purpose           String?  @db.VarChar(255)
   baseCurrencyCode  String   @default("USD") @db.VarChar(10)
-  advAmount         Decimal  @default(0) @db.Decimal(18, 2)
-  settledAmount     Decimal  @default(0) @db.Decimal(18, 2)
+  advAmount         Decimal  @default(0) @db.Decimal(18, 4)
+  settledAmount     Decimal  @default(0) @db.Decimal(18, 4)
   settledVfApproved String   @default("Pending Verification") @db.VarChar(60)
-  returnAmount      Decimal  @default(0) @db.Decimal(18, 2)
-  pendingAmount     Decimal  @default(0) @db.Decimal(18, 2)
+  returnAmount      Decimal  @default(0) @db.Decimal(18, 4)
+  pendingAmount     Decimal  @default(0) @db.Decimal(18, 4)
   status            String   @default("Active Advance") @db.VarChar(60)
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -2310,11 +2310,11 @@ model SalesReconciliation {
   cashierId           Int?
   shiftStatus         String    @default("Closed") @db.VarChar(40)
   baseCurrencyCode    String    @default("USD") @db.VarChar(10)
-  posGrossSales       Decimal   @default(0) @db.Decimal(18, 2)
-  returnsAmount       Decimal   @default(0) @db.Decimal(18, 2)
-  netSales            Decimal   @default(0) @db.Decimal(18, 2)
-  totalCollectionBase Decimal   @default(0) @db.Decimal(18, 2)
-  varianceAmount      Decimal   @default(0) @db.Decimal(18, 2)
+  posGrossSales       Decimal   @default(0) @db.Decimal(18, 4)
+  returnsAmount       Decimal   @default(0) @db.Decimal(18, 4)
+  netSales            Decimal   @default(0) @db.Decimal(18, 4)
+  totalCollectionBase Decimal   @default(0) @db.Decimal(18, 4)
+  varianceAmount      Decimal   @default(0) @db.Decimal(18, 4)
   varianceStatus      String    @default("Matched (Zero Variance)") @db.VarChar(100)
   rootCauseCategory   String?   @db.VarChar(120)
   overrideReason      String?   @db.Text
@@ -2362,15 +2362,15 @@ model SalesReconciliationLine {
   shiftId                 Int?
   shiftName               String  @db.VarChar(80)
   cashierName             String  @db.VarChar(150)
-  shiftTotalSales         Decimal @default(0) @db.Decimal(18, 2)
+  shiftTotalSales         Decimal @default(0) @db.Decimal(18, 4)
   bankOrSafe              String  @db.VarChar(120)
   paymentTypeId           Int?
   paymentTypeName         String  @db.VarChar(100)
   subTypeName             String  @db.VarChar(120)
   currencyId              Int
-  amount                  Decimal @default(0) @db.Decimal(18, 2)
+  amount                  Decimal @default(0) @db.Decimal(18, 4)
   exRate                  Decimal @default(1) @db.Decimal(18, 6)
-  baseAmount              Decimal @default(0) @db.Decimal(18, 2)
+  baseAmount              Decimal @default(0) @db.Decimal(18, 4)
   autoFilledFromDepositId Int?
   diffType                String? @db.VarChar(60)
   remarks                 String? @db.VarChar(255)
@@ -2403,9 +2403,9 @@ model VarianceIncident {
   cashierId          Int?
   cashierName        String   @db.VarChar(150)
   type               String   @db.VarChar(20)
-  posExpectedAmount  Decimal  @db.Decimal(18, 2)
-  actualCountAmount  Decimal  @db.Decimal(18, 2)
-  varianceAmount     Decimal  @db.Decimal(18, 2)
+  posExpectedAmount  Decimal  @db.Decimal(18, 4)
+  actualCountAmount  Decimal  @db.Decimal(18, 4)
+  varianceAmount     Decimal  @db.Decimal(18, 4)
   rootCause          String   @db.VarChar(200)
   cashierExplanation String?  @db.Text
   checkerAction      String?  @db.Text
@@ -2460,7 +2460,7 @@ model ApprovalStageApprover {
   id           Int     @id @default(autoincrement())
   stageId      Int
   userId       Int
-  maxLimitBase Decimal @default(10000) @db.Decimal(18, 2)
+  maxLimitBase Decimal @default(10000) @db.Decimal(18, 4)
 
   stage        ApprovalStage @relation(fields: [stageId], references: [id], onDelete: Cascade)
   user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -2567,7 +2567,7 @@ model ApprovalInstance {
   branchId          Int?
   outletId          Int?
   submittedById     Int
-  amountBase        Decimal   @default(0) @db.Decimal(18, 2)
+  amountBase        Decimal   @default(0) @db.Decimal(18, 4)
   baseCurrencyCode  String    @default("USD") @db.VarChar(10)
   triggerSummary    String?   @db.VarChar(255)
   currentStageOrder Int       @default(1)

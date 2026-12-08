@@ -450,6 +450,10 @@ export class CreateCollectionReceiptDto {
   @IsString()
   narration?: string;
 
+  @IsOptional()
+  @IsString()
+  status?: string;
+
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => ReceiptLineInputDto)
@@ -603,11 +607,24 @@ export class CreateOutletBankDepositDto {
   @IsOptional()
   @IsString()
   remark?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 }
 
 export class CreatePayoutReimbursementItemDto {
-  @IsIn(['cashier_payment', 'main_cashier_payment'])
-  sourceTable!: 'cashier_payment' | 'main_cashier_payment';
+  @IsIn([
+    'cashier_settlement',
+    'main_cashier_settlement',
+    'cashier_payment',
+    'main_cashier_payment',
+  ])
+  sourceTable!:
+    | 'cashier_settlement'
+    | 'main_cashier_settlement'
+    | 'cashier_payment'
+    | 'main_cashier_payment';
 
   @Type(() => Number)
   @IsInt()
@@ -661,6 +678,10 @@ export class CreatePayoutReimbursementDto {
   @IsOptional()
   @IsString()
   remark?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 
   @IsArray()
   @ValidateNested({ each: true })
@@ -732,6 +753,10 @@ export class ExecuteDepositControlReconciliationDto {
   @IsOptional()
   @IsString()
   remarks?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 
   @IsArray()
   @ValidateNested({ each: true })
