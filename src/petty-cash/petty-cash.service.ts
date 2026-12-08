@@ -953,7 +953,8 @@ export class PettyCashService {
           ? await tx.floatAccount.findFirst({ where: { name: { contains: dto.bankOrCash.split('-')[0].trim(), mode: 'insensitive' } } })
           : null;
 
-      if (floatAcc) {
+      const isDraft = dto.status === 'Draft';
+      if (floatAcc && !isDraft) {
         if (floatAcc.currencyId !== cur.id) {
           throw new BadRequestException(
             `Currency mismatch: advance currency (${cur.code}) does not match float account "${floatAcc.name}".`,
@@ -984,9 +985,9 @@ export class PettyCashService {
         }
       }
 
-      // Update Department Budget consumed/available atomically
+      // Update Department Budget consumed/available atomically (skip while Draft)
       const deptId = dto.departmentId || linkedReq?.departmentId || null;
-      if (deptId) {
+      if (deptId && !isDraft) {
         const budget = await tx.budget.findFirst({
           where: { departmentId: deptId, isActive: true },
           orderBy: { fiscalYear: 'desc' },
@@ -1517,7 +1518,7 @@ export class PettyCashService {
             ? Math.max(0, Math.floor((Date.now() - advance.docDate.getTime()) / (1000 * 60 * 60 * 24)))
             : 0,
           approverRemark: dto.approverRemark || '',
-          status: 'Pending Verification',
+          status: dto.status === 'Draft' ? 'Draft' : 'Pending Verification',
           createdById: user.id,
           createUserId: user.id,
           updateUserId: user.id,
@@ -2184,7 +2185,7 @@ export class PettyCashService {
           baseReturnAmount: toPrismaDecimal(baseAmount),
           amountInWords: dto.amountInWords || null,
           narration: dto.narration || '',
-          status: 'Receipt Issued & Settled',
+          status: dto.status === 'Draft' ? 'Draft' : 'Receipt Issued & Settled',
           createdById: user.id,
           createUserId: user.id,
           updateUserId: user.id,
@@ -2202,8 +2203,8 @@ export class PettyCashService {
         });
       }
 
-      // Credit float account & close advance/IOU atomically
-      if (adv?.floatAccountId) {
+      // Credit float account & close advance/IOU atomically (skip while Draft)
+      if (dto.status !== 'Draft' && adv?.floatAccountId) {
         const floatBefore = await tx.floatAccount.findUnique({ where: { id: adv.floatAccountId } });
         if (floatBefore) {
           if (floatBefore.currencyId !== cur.id) {
@@ -2454,7 +2455,7 @@ export class PettyCashService {
           settledAmount: toPrismaDecimal(dto.settledAmount),
           balanceCashInHand: toPrismaDecimal(dto.balanceCashInHand),
           narration: dto.narration || '',
-          status: 'Draft',
+          status: dto.status === 'Draft' ? 'Draft' : (dto.status || 'Submitted'),
           createdById: user.id,
           createUserId: user.id,
           updateUserId: user.id,

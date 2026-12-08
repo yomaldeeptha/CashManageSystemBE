@@ -388,6 +388,10 @@ export class CreateBillSubmissionDto {
   @IsString()
   approverRemark?: string;
 
+  @IsOptional()
+  @IsString()
+  status?: string;
+
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => BillExpenseLineInputDto)
@@ -496,6 +500,10 @@ export class CreatePettyCashReturnDto {
   @IsOptional()
   @IsString()
   narration?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 }
 
 export class PostBillReturnDto {
@@ -615,6 +623,10 @@ export class CreateFloatReimbursementDto {
   @IsOptional()
   @IsString()
   narration?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 
   @IsOptional()
   @IsArray()

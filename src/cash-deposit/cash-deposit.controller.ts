@@ -49,19 +49,23 @@ export class CashDepositController {
 
   @Get('cash-deposit/balance-in-hand')
   @RequirePermission('cashDeposit', 'read')
-  @ApiOperation({ summary: 'Get real-time cashier balance in hand by currency and level' })
+  @ApiOperation({ summary: 'Get real-time cashier balance in hand by currency, cashier, and level' })
   getBalanceInHand(
     @CurrentUser() user: AuthenticatedUser,
     @Query('currency') currency?: string,
     @Query('companyId') companyId?: string,
     @Query('floatAccountId') floatAccountId?: string,
     @Query('cashierLevel') cashierLevel?: string,
+    @Query('cashierId') cashierId?: string,
+    @Query('cashierName') cashierName?: string,
   ) {
     return this.service.getBalanceInHand(user, {
       currency,
       companyId: companyId ? Number(companyId) : undefined,
       floatAccountId: floatAccountId ? Number(floatAccountId) : undefined,
       cashierLevel,
+      cashierId: cashierId ? Number(cashierId) : undefined,
+      cashierName,
     });
   }
 

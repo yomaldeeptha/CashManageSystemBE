@@ -1392,4 +1392,82 @@ describe('CashDepositService', () => {
       }),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('computes cashier-specific Balance in Hand and Collector Current Balance when cashierId or cashierName is provided', async () => {
+    const prisma = {
+      ...makeScopeMocks(),
+      floatAccount: { findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({
+        code: 'USD',
+        symbol: '$',
+        operationalCurrency: 'MVR',
+        operationalSymbol: 'Rf',
+      }),
+      resolveRate: jest.fn().mockResolvedValue(new Decimal('15.42')),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    jest.spyOn(service, 'getSettlementAutoLoad').mockResolvedValue({
+      fromCashierId: 1,
+      fromCashier: 'Pramuditha',
+      fromDate: '2026-12-07',
+      toDate: '2026-12-07',
+      cashierLevel: 'Assistant Cashier',
+      baseCurrency: 'USD',
+      localCurrencyCode: 'MVR',
+      localCurrencySymbol: 'Rf',
+      baseToLocalRate: 15.42,
+      collectionCount: 2,
+      paymentCount: 1,
+      totalClosingBase: 145.5,
+      totalClosingLocal: 2243.61,
+      rows: [
+        {
+          currency: 'MVR',
+          currencyName: 'Maldivian Rufiyaa',
+          symbol: 'Rf',
+          exRate: 0.064851,
+          openingBalance: 1000,
+          collection: 1500,
+          cashOut: 256.39,
+          closingBalance: 2243.61,
+          transferAmount: 2243.61,
+          denominations: {},
+          suggestedDenominations: {},
+        },
+      ],
+    });
+
+    const bal = await service.getBalanceInHand(outletCashier, {
+      currency: 'MVR',
+      companyId: 1,
+      cashierId: 1,
+      cashierName: 'Pramuditha',
+      cashierLevel: 'Assistant Cashier',
+    });
+
+    expect(service.getSettlementAutoLoad).toHaveBeenCalledWith(
+      outletCashier,
+      expect.objectContaining({
+        companyId: 1,
+        fromCashierId: 1,
+        fromCashier: 'Pramuditha',
+        cashierLevel: 'Assistant Cashier',
+      }),
+    );
+    expect(bal.currency).toBe('MVR');
+    expect(bal.balanceInHand).toBe(2243.61);
+    expect(bal.totalBalanceLocal).toBe(2243.61);
+    expect(bal.cashierName).toBe('Pramuditha');
+  });
 });

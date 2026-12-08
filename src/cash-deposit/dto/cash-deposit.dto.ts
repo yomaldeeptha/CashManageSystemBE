@@ -450,6 +450,10 @@ export class CreateCollectionReceiptDto {
   @IsString()
   narration?: string;
 
+  @IsOptional()
+  @IsString()
+  status?: string;
+
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => ReceiptLineInputDto)
@@ -603,6 +607,10 @@ export class CreateOutletBankDepositDto {
   @IsOptional()
   @IsString()
   remark?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 }
 
 export class CreatePayoutReimbursementItemDto {
@@ -670,6 +678,10 @@ export class CreatePayoutReimbursementDto {
   @IsOptional()
   @IsString()
   remark?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 
   @IsArray()
   @ValidateNested({ each: true })
@@ -741,6 +753,10 @@ export class ExecuteDepositControlReconciliationDto {
   @IsOptional()
   @IsString()
   remarks?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 
   @IsArray()
   @ValidateNested({ each: true })

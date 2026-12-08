@@ -264,10 +264,82 @@ export class CashDepositService {
 
   async getBalanceInHand(
     user: AuthenticatedUser,
-    query?: { currency?: string; companyId?: number; floatAccountId?: number; cashierLevel?: string },
+    query?: {
+      currency?: string;
+      companyId?: number;
+      floatAccountId?: number;
+      cashierLevel?: string;
+      cashierId?: number;
+      cashierName?: string;
+    },
   ) {
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
     const requestedCurrency = (query?.currency || baseInfo.code).trim().toUpperCase();
+    const localCurrencyCode = baseInfo.operationalCurrency || 'MVR';
+    const localSymbol = baseInfo.operationalSymbol || 'Rf';
+    const baseToLocalRate = await this.fxResolver.resolveRate(baseInfo.code, localCurrencyCode);
+
+    // When a specific cashier is identified, compute their exact live balance across
+    // prior settlements, assigned floats, collections, and payments via getSettlementAutoLoad.
+    const hasCashierTarget = Boolean(
+      (query?.cashierId && Number.isFinite(query.cashierId)) ||
+        (query?.cashierName && query.cashierName.trim()),
+    );
+    if (hasCashierTarget) {
+      const todayIso = formatIsoDate(new Date()) || undefined;
+      const auto = await this.getSettlementAutoLoad(user, {
+        companyId: query?.companyId,
+        fromCashierId: query?.cashierId,
+        fromCashier: query?.cashierName?.trim(),
+        fromDate: todayIso,
+        toDate: todayIso,
+        cashierLevel: query?.cashierLevel,
+      });
+
+      const matchedRow = (auto.rows || []).find(
+        (r) => String(r.currency || '').toUpperCase() === requestedCurrency,
+      );
+      let balanceInCurrency = matchedRow ? toDecimal(matchedRow.closingBalance) : new Decimal(0);
+
+      // If no movement row in requestedCurrency yet, check explicitly chosen float account if owned/unassigned
+      if (!matchedRow && query?.floatAccountId) {
+        const exactFloat = await this.prisma.floatAccount.findUnique({
+          where: { id: query.floatAccountId },
+          include: { currency: true },
+        });
+        if (
+          exactFloat &&
+          exactFloat.isActive &&
+          exactFloat.currency.code.toUpperCase() === requestedCurrency &&
+          (!exactFloat.assignedEmployeeId ||
+            !auto.fromCashierId ||
+            exactFloat.assignedEmployeeId === auto.fromCashierId)
+        ) {
+          balanceInCurrency = toDecimal(exactFloat.currentBalance);
+        }
+      }
+
+      const totalBase = toDecimal(auto.totalClosingBase ?? 0);
+      const totalLocal = toDecimal(auto.totalClosingLocal ?? roundMoney(totalBase.times(baseToLocalRate)));
+
+      return {
+        currency: requestedCurrency,
+        balanceInHand: toNumber(roundMoney(balanceInCurrency)),
+        cashierId: auto.fromCashierId,
+        cashierName: auto.fromCashier,
+        baseCurrency: baseInfo.code,
+        totalBalanceBase: toNumber(roundMoney(totalBase)),
+        totalBalanceBaseUSD: toNumber(roundMoney(totalBase)),
+        localCurrencyCode: auto.localCurrencyCode || localCurrencyCode,
+        localCurrencySymbol: auto.localCurrencySymbol || localSymbol,
+        totalBalanceLocal: toNumber(roundMoney(totalLocal)),
+        totalBalanceLocalMVR: toNumber(roundMoney(totalLocal)),
+        baseToLocalRate: toNumber(baseToLocalRate, 6),
+        usdToLocalRate: toNumber(baseToLocalRate, 6),
+        rows: auto.rows || [],
+      };
+    }
+
     const cur = await this.prisma.currency.findUnique({ where: { code: requestedCurrency } });
     const floats = await this.prisma.floatAccount.findMany({
       where: { isActive: true },
@@ -328,9 +400,6 @@ export class CashDepositService {
       totalBase = totalBase.plus(baseAmount);
     }
 
-    const localCurrencyCode = baseInfo.operationalCurrency || 'MVR';
-    const localSymbol = baseInfo.operationalSymbol || 'Rf';
-    const baseToLocalRate = await this.fxResolver.resolveRate(baseInfo.code, localCurrencyCode);
     const totalLocal = roundMoney(totalBase.times(baseToLocalRate));
 
     return {
@@ -2145,9 +2214,9 @@ export class CashDepositService {
     const linkedUsers =
       userOrConditions.length > 0
         ? await this.prisma.user.findMany({
-            where: { OR: userOrConditions },
-            select: { id: true },
-          })
+          where: { OR: userOrConditions },
+          select: { id: true },
+        })
         : [];
     const matchedUserIds = linkedUsers.map((u) => u.id);
 
@@ -2209,15 +2278,15 @@ export class CashDepositService {
     // Load active Float Accounts assigned specifically to this From Cashier
     const assignedFloats = resolvedEmployee
       ? await this.prisma.floatAccount.findMany({
-          where: {
-            isActive: true,
-            assignedEmployeeId: resolvedEmployee.id,
-          },
-          include: {
-            currency: true,
-            outlet: { include: { branch: true } },
-          },
-        })
+        where: {
+          isActive: true,
+          assignedEmployeeId: resolvedEmployee.id,
+        },
+        include: {
+          currency: true,
+          outlet: { include: { branch: true } },
+        },
+      })
       : [];
 
     const filteredAssignedFloats = assignedFloats.filter((f) => {
@@ -3043,6 +3112,7 @@ export class CashDepositService {
           ? dto.receiptVoucherNo
           : `RV-BNF-${Date.now().toString().slice(-5)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
+      const isDraft = dto.status === 'Draft';
       const receipt = await tx.cashCollectionReceipt.create({
         data: {
           docNo,
@@ -3067,7 +3137,7 @@ export class CashDepositService {
           settlementBaseAmt: toPrismaDecimal(totalSettleBase),
           receiptBaseAmt: toPrismaDecimal(totalReceiptBase),
           differenceBaseAmt: toPrismaDecimal(totalDiffBase),
-          postedStatus: 'Posted to General Ledger',
+          postedStatus: isDraft ? 'Draft' : 'Posted to General Ledger',
           postedById: user.id,
           postedByName: user.fullName,
           narration: dto.narration || '',
@@ -3078,6 +3148,7 @@ export class CashDepositService {
       });
 
       if (
+        !isDraft &&
         resolvedSettlement &&
         ['Pending', 'Pending Acceptance', 'Submitted', 'Under Review'].includes(resolvedSettlement.status)
       ) {
@@ -4022,15 +4093,18 @@ export class CashDepositService {
       throw new BadRequestException('Deposit total amount must be greater than 0.');
     }
 
+    const isDraft = dto.status === 'Draft';
     const isBank = dto.processFlowDecision === 'bank';
-    const bankRefNo = (dto.depositBankRefNo || '').trim() || (isBank ? '' : `CF-${Date.now().toString().slice(-6)}`);
-    if (isBank && !bankRefNo) {
+    const bankRefNo =
+      (dto.depositBankRefNo || '').trim() ||
+      (isDraft ? `DRF-${Date.now().toString().slice(-6)}` : isBank ? '' : `CF-${Date.now().toString().slice(-6)}`);
+    if (!isDraft && isBank && !bankRefNo) {
       throw new BadRequestException('Bank deposit slip reference number is required for Bank Deposit.');
     }
     const depositAccountName = isBank
       ? dto.depositAccount || 'Corporate General Bank Account'
       : 'Carried Forward Next Day Vault Float';
-    const status = isBank ? 'Completed Deposit' : 'Carried Forward Opening';
+    const status = isDraft ? 'Draft' : isBank ? 'Completed Deposit' : 'Carried Forward Opening';
 
     const glAccounting = isBank
       ? [
@@ -4698,10 +4772,10 @@ export class CashDepositService {
     const createdId = await this.prisma.$transaction(async (tx) => {
       const preparedItems: Array<{
         sourceTable:
-          | 'cashier_settlement'
-          | 'main_cashier_settlement'
-          | 'cashier_payment'
-          | 'main_cashier_payment';
+        | 'cashier_settlement'
+        | 'main_cashier_settlement'
+        | 'cashier_payment'
+        | 'main_cashier_payment';
         sourcePaymentId: number;
         cashierName: string;
         cashierAccount: string;
@@ -4926,6 +5000,7 @@ export class CashDepositService {
             fallbackPrefix: `PRD-${new Date().getUTCFullYear()}-`,
           });
 
+      const isDraft = dto.status === 'Draft';
       const reimb = await tx.cashierPayoutReimbursement.create({
         data: {
           docNo,
@@ -4939,7 +5014,7 @@ export class CashDepositService {
           baseCurrencyCode: baseInfo.code,
           totalAmount: toPrismaDecimal(totalAmountBase),
           totalSettledAmount: toPrismaDecimal(totalSettledBase),
-          status: 'Completed',
+          status: isDraft ? 'Draft' : 'Completed',
           remark: dto.remark || '',
           createdById: user.id,
           createUserId: user.id,
@@ -4966,7 +5041,8 @@ export class CashDepositService {
         })),
       });
 
-      // Atomically mark source payments reimbursed & replenish float account (settlements are protected by unique item constraint)
+      // Atomically mark source payments reimbursed & replenish float account when finalized (skip when saved as Draft)
+      if (!isDraft) {
       for (const i of preparedItems) {
         if (i.sourceTable === 'cashier_payment') {
           const upd = await tx.cashierPayment.updateMany({
@@ -5007,6 +5083,7 @@ export class CashDepositService {
             },
           });
         }
+      }
       }
 
       if (this.changeLogService) {
@@ -5183,6 +5260,7 @@ export class CashDepositService {
     const scope = await this.resolveScopeWithFallback(user, { companyId: dto.companyId });
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
 
+    const isDraft = dto.status === 'Draft';
     const createdId = await this.prisma.$transaction(async (tx) => {
       const verifiedItems: Array<{
         side: 'receive' | 'pay';
@@ -5209,12 +5287,18 @@ export class CashDepositService {
           if (!rec || rec.companyId !== scope.companyId) {
             throw new NotFoundException(`Cashier Deposit ${item.documentNo} not found in authorized scope.`);
           }
-          const upd = await tx.mainCashierSettlement.updateMany({
-            where: { id: item.sourceId, isReconciled: false },
-            data: { isReconciled: true, updateUserId: user.id },
-          });
-          if (upd.count === 0) {
-            throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+          if (isDraft) {
+            if (rec.isReconciled) {
+              throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+            }
+          } else {
+            const upd = await tx.mainCashierSettlement.updateMany({
+              where: { id: item.sourceId, isReconciled: false },
+              data: { isReconciled: true, updateUserId: user.id },
+            });
+            if (upd.count === 0) {
+              throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+            }
           }
           verifiedItems.push({
             side: 'receive',
@@ -5232,12 +5316,18 @@ export class CashDepositService {
           if (!rec || rec.companyId !== scope.companyId) {
             throw new NotFoundException(`Payout Reimbursement ${item.documentNo} not found in authorized scope.`);
           }
-          const upd = await tx.cashierPayoutReimbursement.updateMany({
-            where: { id: item.sourceId, isReconciled: false },
-            data: { isReconciled: true, updateUserId: user.id },
-          });
-          if (upd.count === 0) {
-            throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+          if (isDraft) {
+            if (rec.isReconciled) {
+              throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+            }
+          } else {
+            const upd = await tx.cashierPayoutReimbursement.updateMany({
+              where: { id: item.sourceId, isReconciled: false },
+              data: { isReconciled: true, updateUserId: user.id },
+            });
+            if (upd.count === 0) {
+              throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+            }
           }
           verifiedItems.push({
             side: 'receive',
@@ -5255,12 +5345,18 @@ export class CashDepositService {
           if (!rec || rec.companyId !== scope.companyId) {
             throw new NotFoundException(`Direct Sales Deposit ${item.documentNo} not found in authorized scope.`);
           }
-          const upd = await tx.salesReconciliation.updateMany({
-            where: { id: item.sourceId, isDepositReconciled: false },
-            data: { isDepositReconciled: true, updateUserId: user.id },
-          });
-          if (upd.count === 0) {
-            throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+          if (isDraft) {
+            if (rec.isDepositReconciled) {
+              throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+            }
+          } else {
+            const upd = await tx.salesReconciliation.updateMany({
+              where: { id: item.sourceId, isDepositReconciled: false },
+              data: { isDepositReconciled: true, updateUserId: user.id },
+            });
+            if (upd.count === 0) {
+              throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+            }
           }
           verifiedItems.push({
             side: 'receive',
@@ -5281,12 +5377,18 @@ export class CashDepositService {
           if (!rec || rec.companyId !== scope.companyId) {
             throw new NotFoundException(`Outlet Bank Settlement ${item.documentNo} not found in authorized scope.`);
           }
-          const upd = await tx.outletBankDeposit.updateMany({
-            where: { id: item.sourceId, isReconciled: false },
-            data: { isReconciled: true, updateUserId: user.id },
-          });
-          if (upd.count === 0) {
-            throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+          if (isDraft) {
+            if (rec.isReconciled) {
+              throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+            }
+          } else {
+            const upd = await tx.outletBankDeposit.updateMany({
+              where: { id: item.sourceId, isReconciled: false },
+              data: { isReconciled: true, updateUserId: user.id },
+            });
+            if (upd.count === 0) {
+              throw new BadRequestException(`Transaction ${rec.docNo} is already reconciled.`);
+            }
           }
           verifiedItems.push({
             side: 'pay',
@@ -5330,7 +5432,7 @@ export class CashDepositService {
           totalPayAmount: toPrismaDecimal(authTotalPay),
           balanceAmount: toPrismaDecimal(authBalance),
           remarks: dto.remarks || '',
-          status: 'Reconciled',
+          status: isDraft ? 'Draft' : 'Reconciled',
           reconciledById: user.id,
           reconciledByName: user.fullName,
           createUserId: user.id,
