@@ -209,88 +209,171 @@ export class ScreensService {
     userId: number,
     dto: SaveUserScreenAuthDto,
   ) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const [user, screens] = await Promise.all([
+      this.prisma.user.findUnique({ where: { id: userId } }),
+      this.prisma.screen.findMany(),
+    ]);
     if (!user) throw new NotFoundException(`User #${userId} not found.`);
 
-    const screens = await this.prisma.screen.findMany();
     const byScreenId = new Map(screens.map((s) => [s.screenId, s]));
     const byFormId = new Map(screens.map((s) => [s.formId, s]));
 
-    await this.prisma.$transaction(async (tx) => {
-      const existingAuths = await tx.userScreenAuthorization.findMany({
-        where: { userId },
-        include: { screen: true },
-      });
-      const oldMap: Record<string, unknown> = {};
-      for (const a of existingAuths) {
-        oldMap[a.screen.screenId] = {
-          canAccess: a.canAccess,
-          canCreate: a.canCreate,
-          canEdit: a.canEdit,
-          canApprove: a.canApprove,
-          canExport: a.canExport,
-          authLevel: a.authLevel,
-        };
-      }
-      const newMap: Record<string, unknown> = { ...oldMap };
-
-      const seenScreenDbIds = new Set<number>();
-      for (const [key, val] of Object.entries(dto.authorizations)) {
-        const screen = byScreenId.get(val.screenId || key) || byFormId.get(val.formId || key);
-        if (!screen || seenScreenDbIds.has(screen.id)) continue;
-        seenScreenDbIds.add(screen.id);
-
-        const nextEntry = {
-          authLevel: val.authLevel,
-          canAccess: Boolean(val.canAccess),
-          canCreate: Boolean(val.canCreate),
-          canEdit: Boolean(val.canEdit),
-          canApprove: Boolean(val.canApprove),
-          canExport: Boolean(val.canExport),
-        };
-        newMap[screen.screenId] = nextEntry;
-
-        await tx.userScreenAuthorization.upsert({
-          where: { userId_screenId: { userId, screenId: screen.id } },
-          create: {
-            userId,
-            screenId: screen.id,
-            ...nextEntry,
-            createUserId: actor.id,
-            updateUserId: actor.id,
-          },
-          update: {
-            ...nextEntry,
-            updateUserId: actor.id,
-          },
+    const resultMap = await this.prisma.$transaction(
+      async (tx) => {
+        const existingAuths = await tx.userScreenAuthorization.findMany({
+          where: { userId },
+          include: { screen: true },
         });
-      }
 
-      if (this.changeLogService) {
-        await this.changeLogService.logUpdate({
-          tableName: 'UserScreenAuthorization',
-          recordId: userId,
-          recordCode: user.username,
-          oldValues: oldMap,
-          newValues: newMap,
-          description: `Updated screen authorizations for user ${user.username}`,
-          actor,
-          tx,
-        });
-      }
+        const existingByScreenDbId = new Map(existingAuths.map((a) => [a.screenId, a]));
+        const oldMap: Record<string, unknown> = {};
+        const finalByScreenDbId = new Map<
+          number,
+          {
+            screen: { id: number; screenId: string; formId: string };
+            authLevel: number;
+            canAccess: boolean;
+            canCreate: boolean;
+            canEdit: boolean;
+            canApprove: boolean;
+            canExport: boolean;
+          }
+        >();
 
-      await this.auditService.log({
-        entityType: 'user_screen_authorization',
-        entityId: userId,
-        action: 'UPDATE',
-        step: `Updated screen authorizations for user ${user.username}`,
-        performedById: actor.id,
-        performedByName: actor.fullName,
-        tx,
-      });
-    });
+        for (const a of existingAuths) {
+          const snapshot = {
+            canAccess: a.canAccess,
+            canCreate: a.canCreate,
+            canEdit: a.canEdit,
+            canApprove: a.canApprove,
+            canExport: a.canExport,
+            authLevel: a.authLevel,
+          };
+          oldMap[a.screen.screenId] = snapshot;
+          finalByScreenDbId.set(a.screenId, {
+            screen: a.screen,
+            ...snapshot,
+          });
+        }
 
-    return this.getUserAuthorizations(userId);
+        const newMap: Record<string, unknown> = { ...oldMap };
+        const changedEntries: Array<{
+          screenDbId: number;
+          nextEntry: {
+            authLevel: number;
+            canAccess: boolean;
+            canCreate: boolean;
+            canEdit: boolean;
+            canApprove: boolean;
+            canExport: boolean;
+          };
+        }> = [];
+
+        const seenScreenDbIds = new Set<number>();
+        for (const [key, val] of Object.entries(dto.authorizations)) {
+          const screen = byScreenId.get(val.screenId || key) || byFormId.get(val.formId || key);
+          if (!screen || seenScreenDbIds.has(screen.id)) continue;
+          seenScreenDbIds.add(screen.id);
+
+          const nextEntry = {
+            authLevel: val.authLevel,
+            canAccess: Boolean(val.canAccess),
+            canCreate: Boolean(val.canCreate),
+            canEdit: Boolean(val.canEdit),
+            canApprove: Boolean(val.canApprove),
+            canExport: Boolean(val.canExport),
+          };
+          newMap[screen.screenId] = nextEntry;
+          finalByScreenDbId.set(screen.id, { screen, ...nextEntry });
+
+          const prev = existingByScreenDbId.get(screen.id);
+          const isUnchanged =
+            prev &&
+            prev.authLevel === nextEntry.authLevel &&
+            prev.canAccess === nextEntry.canAccess &&
+            prev.canCreate === nextEntry.canCreate &&
+            prev.canEdit === nextEntry.canEdit &&
+            prev.canApprove === nextEntry.canApprove &&
+            prev.canExport === nextEntry.canExport;
+
+          if (!isUnchanged) {
+            changedEntries.push({ screenDbId: screen.id, nextEntry });
+          }
+        }
+
+        // Execute only modified screen upserts in parallel batches (avoids slow sequential WAN round-trips)
+        if (changedEntries.length > 0) {
+          const BATCH_SIZE = 12;
+          for (let i = 0; i < changedEntries.length; i += BATCH_SIZE) {
+            const batch = changedEntries.slice(i, i + BATCH_SIZE);
+            await Promise.all(
+              batch.map(({ screenDbId, nextEntry }) =>
+                tx.userScreenAuthorization.upsert({
+                  where: { userId_screenId: { userId, screenId: screenDbId } },
+                  create: {
+                    userId,
+                    screenId: screenDbId,
+                    ...nextEntry,
+                    createUserId: actor.id,
+                    updateUserId: actor.id,
+                  },
+                  update: {
+                    ...nextEntry,
+                    updateUserId: actor.id,
+                  },
+                }),
+              ),
+            );
+          }
+        }
+
+        if (changedEntries.length > 0 || Object.keys(dto.authorizations).length > 0) {
+          if (this.changeLogService) {
+            await this.changeLogService.logUpdate({
+              tableName: 'UserScreenAuthorization',
+              recordId: userId,
+              recordCode: user.username,
+              oldValues: oldMap,
+              newValues: newMap,
+              description: `Updated ${changedEntries.length} screen authorization(s) for user ${user.username}`,
+              actor,
+              tx,
+            });
+          }
+
+          await this.auditService.log({
+            entityType: 'user_screen_authorization',
+            entityId: userId,
+            action: 'UPDATE',
+            step: `Updated ${changedEntries.length} screen authorization(s) for user ${user.username}`,
+            performedById: actor.id,
+            performedByName: actor.fullName,
+            tx,
+          });
+        }
+
+        // Return full normalized authorization map directly without an extra post-transaction DB query
+        const built: Record<string, unknown> = {};
+        for (const item of finalByScreenDbId.values()) {
+          const entry = {
+            screenId: item.screen.screenId,
+            formId: item.screen.formId,
+            canAccess: item.canAccess,
+            canCreate: item.canCreate,
+            canEdit: item.canEdit,
+            canApprove: item.canApprove,
+            canExport: item.canExport,
+            authLevel: item.authLevel,
+          };
+          built[item.screen.screenId] = entry;
+          built[item.screen.formId] = entry;
+        }
+        return built;
+      },
+      { timeout: 20000 },
+    );
+
+    return resultMap;
   }
 
   async copyAuthorizations(actor: AuthenticatedUser, dto: CopyScreenAuthDto) {

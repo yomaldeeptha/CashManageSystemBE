@@ -167,6 +167,60 @@ describe('ScreensService', () => {
     expect(changeLogService.logUpdate).toHaveBeenCalled();
   });
 
+  it('saveUserAuthorizations skips unchanged screens and returns updated map without extra query', async () => {
+    const { prisma, tx, auditService, changeLogService } = createMocks();
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({ id: 5, username: 'cashier1' });
+    (prisma.screen.findMany as jest.Mock).mockResolvedValue([
+      { id: 1, screenId: 'SCR-01', formId: 'FRM-01' },
+      { id: 2, screenId: 'SCR-02', formId: 'FRM-02' },
+    ]);
+    tx.userScreenAuthorization.findMany.mockResolvedValue([
+      {
+        userId: 5,
+        screenId: 1,
+        authLevel: 2,
+        canAccess: true,
+        canCreate: true,
+        canEdit: true,
+        canApprove: false,
+        canExport: true,
+        screen: { id: 1, screenId: 'SCR-01', formId: 'FRM-01' },
+      },
+      {
+        userId: 5,
+        screenId: 2,
+        authLevel: 6,
+        canAccess: false,
+        canCreate: false,
+        canEdit: false,
+        canApprove: false,
+        canExport: false,
+        screen: { id: 2, screenId: 'SCR-02', formId: 'FRM-02' },
+      },
+    ]);
+
+    const service = new ScreensService(prisma, auditService, changeLogService);
+    const res = await service.saveUserAuthorizations(actor, 5, {
+      authorizations: {
+        // Unchanged SCR-01 -> must NOT be upserted
+        'SCR-01': { screenId: 'SCR-01', authLevel: 2, canAccess: true, canCreate: true, canEdit: true, canApprove: false, canExport: true },
+        // Changed SCR-02 -> MUST be upserted
+        'SCR-02': { screenId: 'SCR-02', authLevel: 4, canAccess: true, canCreate: false, canEdit: false, canApprove: false, canExport: true },
+      },
+    });
+
+    expect(tx.userScreenAuthorization.upsert).toHaveBeenCalledTimes(1);
+    expect(tx.userScreenAuthorization.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { userId_screenId: { userId: 5, screenId: 2 } },
+      }),
+    );
+    // No extra post-transaction findMany query needed
+    expect(prisma.userScreenAuthorization.findMany).not.toHaveBeenCalled();
+    expect((res['SCR-02'] as { canAccess: boolean }).canAccess).toBe(true);
+    expect((res['FRM-01'] as { canCreate: boolean }).canCreate).toBe(true);
+  });
+
   it('copyAuthorizations replaces target authorizations and throws if source or target user is missing', async () => {
     const { prisma, tx, auditService, changeLogService } = createMocks();
     tx.user.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 2, username: 'target' });
