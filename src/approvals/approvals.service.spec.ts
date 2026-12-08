@@ -200,7 +200,13 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
               name: 'Finance Checker Audit',
               noOfApproval: 1,
               noOfReject: 1,
-              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+              approvers: [
+                {
+                  userId: checkerUser.id,
+                  maxLimitBase: new Prisma.Decimal(15000),
+                  user: { fullName: 'Hassan Shareef', empNo: 'EMP-02' },
+                },
+              ],
             },
           },
         ],
@@ -234,7 +240,13 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
               name: 'Finance Checker Audit',
               noOfApproval: 1,
               noOfReject: 1,
-              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+              approvers: [
+                {
+                  userId: checkerUser.id,
+                  maxLimitBase: new Prisma.Decimal(15000),
+                  user: { fullName: 'Hassan Shareef', empNo: 'EMP-02' },
+                },
+              ],
             },
           },
           {
@@ -346,7 +358,13 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
               name: 'Finance Checker Audit',
               noOfApproval: 1,
               noOfReject: 1,
-              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+              approvers: [
+                {
+                  userId: checkerUser.id,
+                  maxLimitBase: new Prisma.Decimal(15000),
+                  user: { fullName: 'Hassan Shareef', empNo: 'EMP-02' },
+                },
+              ],
             },
           },
         ],
@@ -499,7 +517,13 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
               name: 'Finance Checker Audit',
               noOfApproval: 1,
               noOfReject: 1,
-              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+              approvers: [
+                {
+                  userId: checkerUser.id,
+                  maxLimitBase: new Prisma.Decimal(15000),
+                  user: { fullName: 'Hassan Shareef', empNo: 'EMP-02' },
+                },
+              ],
             },
           },
         ],
@@ -756,7 +780,13 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
               name: 'Finance Checker Audit',
               noOfApproval: 1,
               noOfReject: 1,
-              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+              approvers: [
+                {
+                  userId: checkerUser.id,
+                  maxLimitBase: new Prisma.Decimal(15000),
+                  user: { fullName: 'Hassan Shareef', empNo: 'EMP-02' },
+                },
+              ],
             },
           },
         ],
@@ -904,5 +934,129 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
     const res = await service.decide(stageOnlyAuthorizer, 30, { decision: 'approve', comment: 'Stage authorizer verified' });
     expect(res.status).toBe('Approved');
     expect(res.documentStatus).toBe('Approved');
+  });
+
+  it('notifies ONLY relevant Stage 1 approvers even when initiateApproval runs inside a Prisma transaction', async () => {
+    const tplMasterVendor = {
+      id: 41,
+      code: 'TPL-VEND-01',
+      name: 'Vendor Master Governance',
+      isActive: true,
+      governedDocuments: ['master:vendor', '__mode:always', '__logic:AND', '__onUpdate:true'],
+      stages: [
+        {
+          stageId: 2,
+          stageOrder: 1,
+          stage: {
+            id: 2,
+            code: 'STG-02',
+            name: 'Finance Checker Audit',
+            noOfApproval: 1,
+            noOfReject: 1,
+            approvers: [
+              { userId: makerUser.id, maxLimitBase: new Prisma.Decimal(15000) }, // Originator must NOT be notified!
+              { userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }, // Relevant approver MUST be notified!
+            ],
+          },
+        },
+      ],
+      originators: [],
+      terms: [],
+    };
+
+    const { service } = createService(null, {
+      approvalTemplate: { findMany: jest.fn().mockResolvedValue([tplMasterVendor]) },
+    });
+
+    const txMock = {
+      approvalInstance: {
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        create: jest.fn().mockResolvedValue({
+          id: 501,
+          docNo: 'VND-009',
+          status: 'Pending',
+          currentStageOrder: 1,
+          totalStages: 1,
+          templateId: 41,
+          triggerSummary: 'Terms Mode: Always',
+        }),
+      },
+      notificationLog: {
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+    } as unknown as Prisma.TransactionClient;
+
+    const res = await service.initiateApproval({
+      entityType: 'master_data:vendor',
+      documentKey: 'master:vendor',
+      entityId: 9,
+      docNo: 'VND-009',
+      title: 'Vendor: Acme Logistics',
+      companyId: 1,
+      submittedById: makerUser.id,
+      amountBase: 0,
+      baseCurrencyCode: 'USD',
+      tx: txMock,
+    });
+
+    expect(res.triggered).toBe(true);
+    expect((txMock.notificationLog.createMany as jest.Mock)).toHaveBeenCalledTimes(1);
+    const createdNotifs = (txMock.notificationLog.createMany as jest.Mock).mock.calls[0][0].data;
+    expect(createdNotifs).toHaveLength(1);
+    expect(createdNotifs[0]).toMatchObject({
+      recipientUserId: checkerUser.id,
+      entityType: 'master_data:vendor',
+      entityId: 9,
+      severity: 'warning',
+    });
+    expect(createdNotifs[0].title).toContain('VND-009');
+  });
+
+  it('matches granular document keys (cashierPayment) against legacy aggregate templates (cashierTransfer)', async () => {
+    const legacyTpl = {
+      id: 42,
+      code: 'TPL-LEGACY-TRF',
+      name: 'Legacy Cashier Transfers',
+      isActive: true,
+      governedDocuments: ['cashierTransfer', '__mode:always', '__logic:AND', '__onUpdate:false'],
+      stages: [
+        {
+          stageId: 2,
+          stageOrder: 1,
+          stage: {
+            id: 2,
+            code: 'STG-02',
+            name: 'Finance Checker Audit',
+            noOfApproval: 1,
+            noOfReject: 1,
+            approvers: [
+              {
+                userId: checkerUser.id,
+                maxLimitBase: new Prisma.Decimal(15000),
+                user: { fullName: 'Hassan Shareef', empNo: 'EMP-02' },
+              },
+            ],
+          },
+        },
+      ],
+      originators: [],
+      terms: [],
+    };
+
+    const { service } = createService(null, {
+      approvalTemplate: { findMany: jest.fn().mockResolvedValue([legacyTpl]) },
+    });
+
+    const sim = await service.simulateApproval(adminUser, {
+      documentKey: 'cashierPayment',
+      originatorUserId: makerUser.id,
+      amountBase: 2000,
+    });
+
+    expect(sim.willTriggerApproval).toBe(true);
+    expect(sim.matchedTemplate?.code).toBe('TPL-LEGACY-TRF');
+    expect(sim.notifiedUsers).toEqual(
+      expect.arrayContaining([expect.objectContaining({ userId: checkerUser.id })]),
+    );
   });
 });

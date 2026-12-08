@@ -20,6 +20,13 @@ import {
   SaveApprovalTemplateDto,
   SimulateApprovalDto,
 } from './dto/approvals.dto';
+import {
+  ALL_GOVERNED_DOC_KEYS,
+  getMatchingDocumentKeys,
+  resolveGovernedLabel,
+} from './approval-catalog';
+
+export { ALL_GOVERNED_DOC_KEYS };
 
 export type ApprovalEntityType =
   | 'cash_deposit'
@@ -27,11 +34,18 @@ export type ApprovalEntityType =
   | 'main_cashier_payment'
   | 'cashier_settlement'
   | 'main_cashier_settlement'
+  | 'main_cash_collection'
+  | 'payout_reimbursement'
   | 'outlet_bank_deposit'
+  | 'bank_reconciliation'
   | 'petty_cash_request'
+  | 'petty_cash_advance_payment'
   | 'petty_cash_bill'
+  | 'petty_cash_return'
   | 'float_reimbursement'
-  | 'sales_reconciliation';
+  | 'sales_day_end'
+  | 'sales_reconciliation'
+  | `master_data:${string}`;
 
 export interface InitiateApprovalParams {
   entityType: ApprovalEntityType;
@@ -73,25 +87,22 @@ export interface InitiateApprovalResult {
   triggerSummary: string;
 }
 
-export const ALL_GOVERNED_DOC_KEYS = [
-  'cashCollectionDeposit',
-  'pettyCashAdvance',
-  'pettyCashBillSettlement',
-  'cashierTransfer',
-  'salesReconciliation',
-  'bankDepositJournal',
-] as const;
-
 const ENTITY_TO_GROUP: Record<string, { itemType: string; label: string }> = {
   cash_deposit: { itemType: 'deposit', label: 'Outlet Cash Collection' },
   cashier_payment: { itemType: 'cashier_transfer', label: 'Cashier Payment Voucher' },
+  main_cash_collection: { itemType: 'cashier_transfer', label: 'Main Cash Collection Receipt' },
   main_cashier_payment: { itemType: 'cashier_transfer', label: 'Main Cashier Payment' },
   cashier_settlement: { itemType: 'cashier_transfer', label: 'Cashier Settlement Handover' },
   main_cashier_settlement: { itemType: 'cashier_transfer', label: 'Main Cashier Bank Settlement' },
+  payout_reimbursement: { itemType: 'cashier_transfer', label: 'Payout Reimbursement' },
   outlet_bank_deposit: { itemType: 'bank_deposit', label: 'Outlet Bank Deposit Batch' },
+  bank_reconciliation: { itemType: 'bank_deposit', label: 'Bank Reconciliation Control' },
   petty_cash_request: { itemType: 'petty', label: 'Petty Cash Request' },
+  petty_cash_advance_payment: { itemType: 'petty', label: 'Petty Cash Advance Payment' },
   petty_cash_bill: { itemType: 'petty_bill', label: 'Petty Cash Bill Submission' },
+  petty_cash_return: { itemType: 'petty', label: 'Petty Cash Return Amount' },
   float_reimbursement: { itemType: 'bank_deposit', label: 'Float Reimbursement Claim' },
+  sales_day_end: { itemType: 'recon', label: 'Daily Sales Day-End Summary' },
   sales_reconciliation: { itemType: 'recon', label: 'Sales Day-End Reconciliation' },
 };
 
@@ -347,6 +358,9 @@ export class ApprovalsService {
       const docMap: Record<string, boolean> = {};
       for (const key of ALL_GOVERNED_DOC_KEYS) {
         docMap[key] = meta.cleanDocKeys.includes(key);
+      }
+      for (const key of meta.cleanDocKeys) {
+        docMap[key] = true;
       }
       return {
         approvalTemplateId: t.id,
@@ -677,7 +691,8 @@ export class ApprovalsService {
     if (!tpl.isActive) {
       return { matched: false, reason: 'Template is Inactive', meta, matchedTerms: [] as typeof tpl.terms };
     }
-    if (!meta.cleanDocKeys.includes(ctx.documentKey)) {
+    const matchingDocKeys = getMatchingDocumentKeys(ctx.documentKey);
+    if (!matchingDocKeys.some((k) => meta.cleanDocKeys.includes(k))) {
       return { matched: false, reason: `Document "${ctx.documentKey}" is not governed by this template`, meta, matchedTerms: [] as typeof tpl.terms };
     }
     if (tpl.stages.length === 0) {
@@ -838,6 +853,13 @@ export class ApprovalsService {
         }))
       : [];
 
+    const stage1 = stageChain[0] || null;
+    const notifiedUsers = stage1
+      ? stage1.approvers
+          .filter((a) => !a.isOriginator)
+          .map((a) => ({ userId: a.userId, name: a.name, empNo: a.empNo, withinLimit: a.withinLimit }))
+      : [];
+
     return {
       willTriggerApproval: Boolean(winner),
       outcome: winner
@@ -855,17 +877,58 @@ export class ApprovalsService {
         : null,
       matchedCount: matchedList.length,
       stageChain,
+      notifiedUsers,
       evaluations: evaluations.map(({ tpl: _ignored, ...rest }) => rest),
     };
   }
 
+  private resolveRelevantStageApproverIds(
+    approvers: Array<{ userId: number; maxLimitBase?: Prisma.Decimal | number }> | undefined,
+    submittedById: number,
+    amountBase: number,
+  ): number[] {
+    const nonMaker = (approvers || []).filter((a) => a.userId !== submittedById);
+    if (nonMaker.length === 0) return [];
+    const eligibleByLimit = nonMaker.filter((a) => {
+      if (a.maxLimitBase === undefined || a.maxLimitBase === null) return true;
+      const limit = toNumber(a.maxLimitBase);
+      return limit <= 0 || limit >= amountBase;
+    });
+    const targets = eligibleByLimit.length > 0 ? eligibleByLimit : nonMaker;
+    return Array.from(new Set(targets.map((a) => a.userId)));
+  }
+
+  private async resolveFallbackApproverIds(
+    db: Prisma.TransactionClient | PrismaService,
+    submittedById: number,
+  ): Promise<number[]> {
+    const userDelegate = (db as unknown as { user?: { findMany?: Function } })?.user;
+    if (typeof userDelegate?.findMany !== 'function') return [];
+    const users = (await userDelegate.findMany({
+      where: {
+        isActive: true,
+        id: { not: submittedById },
+        role: {
+          OR: [
+            { code: 'ADM' },
+            { permissions: { some: { moduleKey: 'approvals', canApprove: true } } },
+          ],
+        },
+      },
+      select: { id: true },
+      take: 25,
+    })) as Array<{ id: number }>;
+    return Array.from(new Set((users || []).map((u) => u.id)));
+  }
+
   async initiateApproval(params: InitiateApprovalParams): Promise<InitiateApprovalResult> {
     const db = params.tx || this.prisma;
+    const matchingDocKeys = getMatchingDocumentKeys(params.documentKey);
 
     const templates = await this.prisma.approvalTemplate.findMany({
       where: {
         isActive: true,
-        governedDocuments: { has: params.documentKey },
+        governedDocuments: { hasSome: matchingDocKeys },
       },
       include: {
         stages: {
@@ -958,22 +1021,54 @@ export class ApprovalsService {
       },
     });
 
-    // Notify Stage 1 authorizers non-blockingly (outside tx to avoid extra Neon RTT inside transaction)
+    // Notify ONLY the relevant Stage 1 approvers (atomically inside tx when tx is provided, or via NotificationsService)
     const stage1 = matchedTemplate?.stages.find((s) => s.stageOrder === 1) || matchedTemplate?.stages[0];
-    const stage1ApproverIds = (stage1?.stage?.approvers || [])
-      .map((a) => a.userId)
-      .filter((uid) => uid !== params.submittedById);
+    let stage1ApproverIds = this.resolveRelevantStageApproverIds(
+      stage1?.stage?.approvers,
+      params.submittedById,
+      Number(params.amountBase) || 0,
+    );
+    if (stage1ApproverIds.length === 0 && !stage1) {
+      stage1ApproverIds = await this.resolveFallbackApproverIds(db, params.submittedById).catch(() => []);
+    }
 
-    if (stage1ApproverIds.length > 0 && !params.tx) {
-      await this.notifyStageApprovers(
-        stage1ApproverIds,
-        instance.docNo,
-        params.entityType,
-        params.entityId,
-        stage1?.stage?.name || 'Stage 1 Review',
-        params.amountBase,
-        params.baseCurrencyCode,
-      );
+    if (stage1ApproverIds.length > 0) {
+      const stageName = stage1?.stage?.name || 'Stage 1 Review';
+      const docLabel =
+        ENTITY_TO_GROUP[params.entityType]?.label || resolveGovernedLabel(params.entityType);
+      const amountSuffix =
+        Number(params.amountBase) > 0
+          ? ` (${params.baseCurrencyCode} ${Number(params.amountBase).toFixed(2)})`
+          : '';
+      const alertTitle = `Approval Required: ${instance.docNo}`;
+      const alertMessage = `${docLabel} ${instance.docNo}${amountSuffix} is awaiting your approval at stage "${stageName}".`;
+
+      if (
+        params.tx &&
+        typeof (params.tx as unknown as { notificationLog?: { createMany?: Function } })?.notificationLog?.createMany === 'function'
+      ) {
+        await params.tx.notificationLog.createMany({
+          data: stage1ApproverIds.map((uid) => ({
+            title: alertTitle,
+            message: alertMessage,
+            severity: 'warning',
+            entityType: params.entityType,
+            entityId: params.entityId,
+            recipientUserId: uid,
+            channel: 'system',
+          })),
+        });
+      } else {
+        await this.notifyStageApprovers(
+          stage1ApproverIds,
+          instance.docNo,
+          params.entityType,
+          params.entityId,
+          stageName,
+          params.amountBase,
+          params.baseCurrencyCode,
+        );
+      }
     }
 
     return {
@@ -996,18 +1091,27 @@ export class ApprovalsService {
     baseCurrencyCode: string,
   ) {
     if (!this.notificationsService || userIds.length === 0) return;
+    const docLabel = ENTITY_TO_GROUP[entityType]?.label || resolveGovernedLabel(entityType);
+    const amountSuffix =
+      Number(amountBase) > 0 ? ` (${baseCurrencyCode} ${Number(amountBase).toFixed(2)})` : '';
+    const alerts = userIds.map((uid) => ({
+      title: `Approval Required: ${docNo}`,
+      message: `${docLabel} ${docNo}${amountSuffix} is awaiting your approval at stage "${stageName}".`,
+      severity: 'warning',
+      entityType,
+      entityId,
+      recipientUserId: uid,
+      channel: 'system',
+    }));
+
+    if (typeof this.notificationsService.createBulkSystemAlerts === 'function') {
+      await this.notificationsService.createBulkSystemAlerts(alerts).catch(() => undefined);
+      return;
+    }
+
     await Promise.all(
-      userIds.map((uid) =>
-        this.notificationsService
-          .createSystemAlert({
-            title: `Approval Required: ${docNo}`,
-            message: `Document ${docNo} (${baseCurrencyCode} ${Number(amountBase || 0).toFixed(2)}) is awaiting your decision at stage "${stageName}".`,
-            severity: 'info',
-            entityType,
-            entityId,
-            recipientUserId: uid,
-          })
-          .catch(() => undefined),
+      alerts.map((alert) =>
+        this.notificationsService.createSystemAlert(alert).catch(() => undefined),
       ),
     );
   }
@@ -1019,14 +1123,17 @@ export class ApprovalsService {
   private buildEntityTypeFilter(filterType?: string): Prisma.ApprovalInstanceWhereInput['entityType'] | undefined {
     if (!filterType || filterType === 'all') return undefined;
     if (filterType === 'deposit') return 'cash_deposit';
-    if (filterType === 'petty') return { in: ['petty_cash_request', 'petty_cash_bill'] };
+    if (filterType === 'petty') return { in: ['petty_cash_request', 'petty_cash_advance_payment', 'petty_cash_bill', 'petty_cash_return'] };
     if (filterType === 'petty_bill') return 'petty_cash_bill';
-    if (filterType === 'recon') return 'sales_reconciliation';
+    if (filterType === 'recon') return { in: ['sales_reconciliation', 'sales_day_end'] };
     if (filterType === 'cashier_transfer') {
-      return { in: ['cashier_payment', 'main_cashier_payment', 'cashier_settlement', 'main_cashier_settlement'] };
+      return { in: ['cashier_payment', 'main_cash_collection', 'main_cashier_payment', 'cashier_settlement', 'main_cashier_settlement', 'payout_reimbursement'] };
     }
     if (filterType === 'bank_deposit') {
-      return { in: ['outlet_bank_deposit', 'float_reimbursement'] };
+      return { in: ['outlet_bank_deposit', 'bank_reconciliation', 'float_reimbursement'] };
+    }
+    if (filterType === 'master_data') {
+      return { startsWith: 'master_data:' };
     }
     return filterType;
   }
@@ -1099,7 +1206,11 @@ export class ApprovalsService {
       })) || [];
 
     const activeStage = stages.find((s) => s.order === inst.currentStageOrder) || stages[0] || null;
-    const mapping = ENTITY_TO_GROUP[inst.entityType] || { itemType: 'deposit', label: inst.entityType };
+    const mapping =
+      ENTITY_TO_GROUP[inst.entityType] ||
+      (inst.entityType.startsWith('master_data:')
+        ? { itemType: 'master_data', label: resolveGovernedLabel(inst.entityType) }
+        : { itemType: 'deposit', label: inst.entityType });
     const meta = inst.template
       ? this.parseTemplateMeta(inst.template.governedDocuments, inst.template.terms)
       : { termMode: 'always' as const, termLogic: 'AND' as const, triggerOnUpdate: false };
@@ -1840,24 +1951,42 @@ export class ApprovalsService {
       return { updatedInstance, nextDocStatus, auditStep, advancedToStage, nextStageOrder };
     });
 
-    // Notify submitter outside transaction
+    // Notify submitter with clear decision outcome & actor details
+    const submitterTitle =
+      result.updatedInstance.status === 'Approved'
+        ? `Approved: ${instance.docNo}`
+        : result.advancedToStage
+          ? `Stage ${instance.currentStageOrder} Approved: ${instance.docNo}`
+          : result.updatedInstance.status === 'Clarification'
+            ? `Clarification Needed: ${instance.docNo}`
+            : result.updatedInstance.status === 'Rejected'
+              ? `Rejected: ${instance.docNo}`
+              : `${instance.docNo} — ${result.nextDocStatus}`;
+
     await this.notificationsService
       .createSystemAlert({
-        title: `${instance.docNo} — ${result.nextDocStatus}`,
-        message: result.auditStep,
-        severity: dto.decision === 'approve' ? 'info' : 'warning',
+        title: submitterTitle,
+        message: `${actor.fullName}: ${result.auditStep}`,
+        severity:
+          dto.decision === 'approve'
+            ? 'info'
+            : dto.decision === 'reject'
+              ? 'error'
+              : 'warning',
         entityType: instance.entityType,
         entityId: instance.entityId,
         recipientUserId: instance.submittedById,
       })
       .catch(() => undefined);
 
-    // Notify next stage's authorizers if stage advanced
+    // Notify ONLY relevant next stage authorizers if stage advanced
     if (result.advancedToStage) {
       const nextStageRow = instance.template?.stages.find((s) => s.stageOrder === result.nextStageOrder);
-      const nextApproverIds = (nextStageRow?.stage?.approvers || [])
-        .map((a) => a.userId)
-        .filter((uid) => uid !== instance.submittedById);
+      const nextApproverIds = this.resolveRelevantStageApproverIds(
+        nextStageRow?.stage?.approvers,
+        instance.submittedById,
+        toNumber(instance.amountBase),
+      );
       await this.notifyStageApprovers(
         nextApproverIds,
         instance.docNo,
@@ -1923,7 +2052,18 @@ export class ApprovalsService {
   }
 
   async cancelApprovalRequest(actor: AuthenticatedUser, instanceId: number, reason?: string) {
-    const instance = await this.prisma.approvalInstance.findUnique({ where: { id: instanceId } });
+    const instance = await this.prisma.approvalInstance.findUnique({
+      where: { id: instanceId },
+      include: {
+        template: {
+          include: {
+            stages: {
+              include: { stage: { include: { approvers: true } } },
+            },
+          },
+        },
+      },
+    });
     if (!instance) throw new NotFoundException(`Approval request #${instanceId} not found.`);
     if (!['Pending', 'In Review'].includes(instance.status)) {
       throw new BadRequestException(`Only Pending or In Review approval requests can be cancelled (current: "${instance.status}").`);
@@ -1970,6 +2110,30 @@ export class ApprovalsService {
         tx,
       });
     });
+
+    // Notify current stage authorizers that the pending approval was cancelled
+    const activeStageRow = instance.template?.stages?.find(
+      (s) => s.stageOrder === instance.currentStageOrder,
+    );
+    const activeApproverIds = this.resolveRelevantStageApproverIds(
+      activeStageRow?.stage?.approvers,
+      actor.id,
+      toNumber(instance.amountBase),
+    );
+    if (activeApproverIds.length > 0 && this.notificationsService) {
+      const alerts = activeApproverIds.map((uid) => ({
+        title: `Approval Cancelled: ${instance.docNo}`,
+        message: `${actor.fullName} cancelled approval request ${instance.docNo} (${note}).`,
+        severity: 'info',
+        entityType: instance.entityType,
+        entityId: instance.entityId,
+        recipientUserId: uid,
+        channel: 'system',
+      }));
+      if (typeof this.notificationsService.createBulkSystemAlerts === 'function') {
+        await this.notificationsService.createBulkSystemAlerts(alerts).catch(() => undefined);
+      }
+    }
 
     return {
       id: instanceId,

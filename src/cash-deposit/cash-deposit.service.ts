@@ -1805,7 +1805,7 @@ export class CashDepositService {
       if (payment.approvalStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
         const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'cashier_payment',
-          documentKey: 'cashierTransfer',
+          documentKey: 'cashierPayment',
           entityId: payment.id,
           docNo: payment.docNo,
           title: `Cashier Payment: ${payment.vendorName}`,
@@ -2026,7 +2026,7 @@ export class CashDepositService {
       if (saved.approvalStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
         const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'cashier_payment',
-          documentKey: 'cashierTransfer',
+          documentKey: 'cashierPayment',
           entityId: saved.id,
           docNo: saved.docNo,
           title: `Cashier Payment: ${saved.vendorName}`,
@@ -3572,7 +3572,7 @@ export class CashDepositService {
         if (effectiveMainStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
           const approvalRes = await this.approvalsService.initiateApproval({
             entityType: 'main_cashier_payment',
-            documentKey: 'cashierTransfer',
+            documentKey: 'mainCashierPayment',
             entityId: updated.id,
             docNo: updated.docNo,
             title: `Main Cashier Payment: ${updated.vendorName}`,
@@ -3678,7 +3678,7 @@ export class CashDepositService {
       if (effectiveCreateStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
         const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'main_cashier_payment',
-          documentKey: 'cashierTransfer',
+          documentKey: 'mainCashierPayment',
           entityId: created.id,
           docNo: created.docNo,
           title: `Main Cashier Payment: ${created.vendorName}`,
@@ -3948,7 +3948,7 @@ export class CashDepositService {
       if (finalStatus !== 'Draft' && typeof this.approvalsService?.initiateApproval === 'function') {
         const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'main_cashier_settlement',
-          documentKey: 'cashierTransfer',
+          documentKey: 'mainCashierSettlement',
           entityId: settlementId!,
           docNo,
           title: `Main Cashier Settlement: ${dto.fromCashier} -> ${dto.toBank}`,
@@ -4336,7 +4336,7 @@ export class CashDepositService {
         );
         const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'outlet_bank_deposit',
-          documentKey: 'bankDepositJournal',
+          documentKey: 'outletBankDeposit',
           entityId: bankDep.id,
           docNo: bankDep.docNo,
           title: `Bank Settlement: ${depositAccountName} (${bankRefNo})`,

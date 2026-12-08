@@ -16,7 +16,9 @@ import { ScreensService } from './screens.service';
 import {
   CopyScreenAuthDto,
   SaveScreenDto,
+  SaveScreenUsersAuthDto,
   SaveUserScreenAuthDto,
+  SyncMenuCatalogDto,
 } from './dto/screens.dto';
 
 @ApiTags('Screen Registry & Authorization')
@@ -26,7 +28,7 @@ export class ScreensController {
   constructor(private readonly screensService: ScreensService) {}
 
   @Get()
-  @ApiOperation({ summary: 'List all registered screens (SCR-*)' })
+  @ApiOperation({ summary: 'List all registered menu & screen entries (SCR-*)' })
   listScreens() {
     return this.screensService.listScreens();
   }
@@ -37,11 +39,29 @@ export class ScreensController {
     return this.screensService.listMenuTree();
   }
 
+  @Post('sync-catalog')
+  @RequirePermission('rolesPermissions', 'update')
+  @ApiOperation({ summary: 'Synchronize all canonical & newly added menus into Screen Authorization' })
+  syncCatalog(@CurrentUser() actor: AuthenticatedUser, @Body() dto: SyncMenuCatalogDto) {
+    return this.screensService.syncMenuCatalog(actor, dto?.items);
+  }
+
   @Post()
   @RequirePermission('rolesPermissions', 'update')
-  @ApiOperation({ summary: 'Register or update a screen and synchronize its Form Master' })
+  @ApiOperation({ summary: 'Register or update a screen, sync Form Master, and setup initial authorizations' })
   saveScreen(@CurrentUser() actor: AuthenticatedUser, @Body() dto: SaveScreenDto) {
     return this.screensService.saveScreen(actor, dto);
+  }
+
+  @Put(':screenId/authorizations')
+  @RequirePermission('userManagement', 'update')
+  @ApiOperation({ summary: 'Setup authorizations for one screen across multiple users at once' })
+  saveScreenUsersAuth(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('screenId') screenId: string,
+    @Body() dto: SaveScreenUsersAuthDto,
+  ) {
+    return this.screensService.saveScreenAuthorizationsForUsers(actor, screenId, dto);
   }
 
   @Get('user-authorizations')

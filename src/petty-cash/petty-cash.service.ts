@@ -2585,7 +2585,7 @@ export class PettyCashService {
         const baseInfo = await this.fxResolver.getSystemBaseCurrency();
         const approvalRes = await this.approvalsService.initiateApproval({
           entityType: 'float_reimbursement',
-          documentKey: 'bankDepositJournal',
+          documentKey: 'floatReimbursement',
           entityId: id,
           docNo: existing.docNo,
           title: `Float Reimbursement: ${existing.floatAccountName}`,

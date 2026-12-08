@@ -174,13 +174,42 @@ export class NotificationsService {
     });
   }
 
+  async createBulkSystemAlerts(
+    alerts: Array<{
+      title: string;
+      message: string;
+      severity?: string;
+      entityType?: string;
+      entityId?: number;
+      recipientUserId: number;
+      channel?: string;
+    }>,
+  ) {
+    if (!alerts || alerts.length === 0) return { count: 0 };
+    if (typeof this.prisma.notificationLog.createMany === 'function') {
+      return this.prisma.notificationLog.createMany({
+        data: alerts.map((a) => ({
+          title: a.title,
+          message: a.message,
+          severity: a.severity || 'info',
+          entityType: a.entityType || null,
+          entityId: a.entityId || null,
+          recipientUserId: a.recipientUserId,
+          channel: a.channel || 'system',
+        })),
+      });
+    }
+    await Promise.all(alerts.map((a) => this.createSystemAlert(a)));
+    return { count: alerts.length };
+  }
+
   async getInbox(user: AuthenticatedUser) {
     const items = await this.prisma.notificationLog.findMany({
       where: {
         OR: [{ recipientUserId: user.id }, { recipientUserId: null }],
       },
       orderBy: { createdAt: 'desc' },
-      take: 30,
+      take: 40,
     });
     const unreadCount = items.filter((i) => !i.isRead).length;
     return {
@@ -193,6 +222,12 @@ export class NotificationsService {
         severity: i.severity,
         entityType: i.entityType,
         entityId: i.entityId,
+        recipientUserId: i.recipientUserId,
+        isApproval:
+          i.title.toLowerCase().includes('approval') ||
+          i.title.toLowerCase().includes('approved') ||
+          i.title.toLowerCase().includes('rejected') ||
+          i.title.toLowerCase().includes('clarification'),
         isRead: i.isRead,
         createdAt: i.createdAt.toISOString(),
       })),

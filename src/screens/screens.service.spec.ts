@@ -28,19 +28,31 @@ function createMocks() {
   const tx = {
     screen: { findUnique: jest.fn(), upsert: jest.fn() },
     formMaster: { upsert: jest.fn() },
-    user: { findUnique: jest.fn() },
+    user: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
     userScreenAuthorization: {
       findMany: jest.fn(),
       upsert: jest.fn(),
       deleteMany: jest.fn(),
-      createMany: jest.fn(),
+      createMany: jest.fn().mockResolvedValue({ count: 0 }),
     },
   };
   const prisma = {
-    screen: { findMany: jest.fn() },
+    screen: {
+      findMany: jest.fn(),
+      findFirst: jest.fn(),
+      createMany: jest.fn().mockResolvedValue({ count: 0 }),
+      update: jest.fn(),
+    },
+    formMaster: {
+      findMany: jest.fn().mockResolvedValue([]),
+      createMany: jest.fn().mockResolvedValue({ count: 0 }),
+    },
     menuNode: { findMany: jest.fn() },
-    user: { findUnique: jest.fn() },
-    userScreenAuthorization: { findMany: jest.fn() },
+    user: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+    userScreenAuthorization: {
+      findMany: jest.fn().mockResolvedValue([]),
+      createMany: jest.fn().mockResolvedValue({ count: 0 }),
+    },
     $transaction: jest.fn((fn: (client: typeof tx) => unknown) => fn(tx)),
   } as unknown as PrismaService;
   const auditService = { log: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
@@ -243,5 +255,115 @@ describe('ScreensService', () => {
     expect(tx.userScreenAuthorization.deleteMany).toHaveBeenCalledWith({ where: { userId: 2 } });
     expect(tx.userScreenAuthorization.createMany).toHaveBeenCalledTimes(1);
     expect(changeLogService.logAction).toHaveBeenCalled();
+  });
+
+  it('saveScreen applies explicit initialAuthorizations and defaults remaining users (ADM full, non-ADM blocked)', async () => {
+    const { prisma, tx, auditService, changeLogService } = createMocks();
+    tx.screen.findUnique.mockResolvedValue(null);
+    tx.screen.upsert.mockResolvedValue({
+      id: 77,
+      screenId: 'SCR-NEW-01',
+      formId: 'FRM-NEW-01',
+      screenName: 'New Treasury Menu',
+      category: 'Operations',
+      routeKey: 'treasury-new',
+      iconName: 'LayoutGrid',
+      description: '',
+      makerCheckerType: 'Dual Control',
+      isActive: true,
+      supportedActions: ['view', 'create'],
+    });
+    tx.user.findMany.mockResolvedValue([
+      { id: 1, role: { code: 'ADM' } },
+      { id: 2, role: { code: 'MKR' } },
+      { id: 3, role: { code: 'CHK' } },
+    ]);
+
+    const service = new ScreensService(prisma, auditService, changeLogService);
+    await service.saveScreen(actor, {
+      screenId: 'SCR-NEW-01',
+      formId: 'FRM-NEW-01',
+      screenName: 'New Treasury Menu',
+      category: 'Operations',
+      routeKey: 'treasury-new',
+      initialAuthorizations: [
+        {
+          userId: 2,
+          authLevel: 2,
+          canAccess: true,
+          canCreate: true,
+          canEdit: true,
+          canApprove: false,
+          canExport: true,
+        },
+      ],
+    });
+
+    expect(tx.userScreenAuthorization.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { userId_screenId: { userId: 2, screenId: 77 } },
+      }),
+    );
+    expect(tx.userScreenAuthorization.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skipDuplicates: true,
+        data: expect.arrayContaining([
+          expect.objectContaining({ userId: 1, screenId: 77, canAccess: true, authLevel: 0 }),
+          expect.objectContaining({ userId: 3, screenId: 77, canAccess: false, authLevel: 6 }),
+        ]),
+      }),
+    );
+  });
+
+  it('saveScreenAuthorizationsForUsers updates multiple users for a single screen', async () => {
+    const { prisma, tx, auditService, changeLogService } = createMocks();
+    (prisma.screen.findFirst as jest.Mock).mockResolvedValue({
+      id: 55,
+      screenId: 'SCR-CASH-003',
+      formId: 'FRM-CCD-PAY',
+      screenName: 'Cashier Payment',
+    });
+
+    const service = new ScreensService(prisma, auditService, changeLogService);
+    const res = await service.saveScreenAuthorizationsForUsers(actor, 'SCR-CASH-003', {
+      userAuthorizations: [
+        { userId: 2, authLevel: 2, canAccess: true, canCreate: true, canEdit: true, canApprove: false, canExport: true },
+        { userId: 3, authLevel: 6, canAccess: false, canCreate: false, canEdit: false, canApprove: false, canExport: false },
+      ],
+    });
+
+    expect(tx.userScreenAuthorization.upsert).toHaveBeenCalledTimes(2);
+    expect(res.updatedUsersCount).toBe(2);
+    expect((res.authorizationsByUserId[2] as { canAccess: boolean }).canAccess).toBe(true);
+    expect((res.authorizationsByUserId[3] as { canAccess: boolean }).canAccess).toBe(false);
+  });
+
+  it('syncMenuCatalog registers missing canonical menus and initializes default user authorizations', async () => {
+    const { prisma, auditService, changeLogService } = createMocks();
+    (prisma.formMaster.findMany as jest.Mock).mockResolvedValue([]);
+    (prisma.screen.findMany as jest.Mock)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: 1, screenId: 'SCR-DASH-001', formId: 'FRM-DASH-001', screenName: 'Control Dashboard', category: 'Operations', routeKey: 'dashboard', isActive: true }])
+      .mockResolvedValueOnce([{ id: 1, screenId: 'SCR-DASH-001', formId: 'FRM-DASH-001', screenName: 'Control Dashboard', category: 'Operations', routeKey: 'dashboard', isActive: true }]);
+    (prisma.user.findMany as jest.Mock).mockResolvedValue([
+      { id: 1, role: { code: 'ADM' } },
+      { id: 2, role: { code: 'MKR' } },
+    ]);
+    (prisma.userScreenAuthorization.findMany as jest.Mock).mockResolvedValue([]);
+
+    const service = new ScreensService(prisma, auditService, changeLogService);
+    const res = await service.syncMenuCatalog(actor);
+
+    expect(res.createdScreens).toBeGreaterThan(50);
+    expect(prisma.formMaster.createMany).toHaveBeenCalledTimes(1);
+    expect(prisma.screen.createMany).toHaveBeenCalledTimes(1);
+    expect(prisma.userScreenAuthorization.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([
+          expect.objectContaining({ userId: 1, canAccess: true, authLevel: 0 }),
+          expect.objectContaining({ userId: 2, canAccess: false, authLevel: 6 }),
+        ]),
+      }),
+    );
   });
 });

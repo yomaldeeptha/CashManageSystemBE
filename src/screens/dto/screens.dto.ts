@@ -6,8 +6,34 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+
+export class ScreenUserAuthItemDto {
+  @Type(() => Number)
+  @IsInt()
+  userId!: number;
+
+  @Type(() => Number)
+  @IsInt()
+  authLevel!: number;
+
+  @IsBoolean()
+  canAccess!: boolean;
+
+  @IsBoolean()
+  canCreate!: boolean;
+
+  @IsBoolean()
+  canEdit!: boolean;
+
+  @IsBoolean()
+  canApprove!: boolean;
+
+  @IsBoolean()
+  canExport!: boolean;
+}
 
 export class SaveScreenDto {
   @IsString()
@@ -62,6 +88,57 @@ export class SaveScreenDto {
   @IsOptional()
   @IsBoolean()
   isTransactional?: boolean;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ScreenUserAuthItemDto)
+  initialAuthorizations?: ScreenUserAuthItemDto[];
+}
+
+export class SaveScreenUsersAuthDto {
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ScreenUserAuthItemDto)
+  userAuthorizations!: ScreenUserAuthItemDto[];
+}
+
+export class SyncMenuCatalogItemDto {
+  @IsString()
+  @IsNotEmpty()
+  screenId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  formId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  screenName!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  category!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  routeKey!: string;
+
+  @IsOptional()
+  @IsString()
+  makerCheckerType?: string;
+
+  @IsOptional()
+  @IsString()
+  description?: string;
+}
+
+export class SyncMenuCatalogDto {
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => SyncMenuCatalogItemDto)
+  items?: SyncMenuCatalogItemDto[];
 }
 
 export class SaveUserScreenAuthDto {

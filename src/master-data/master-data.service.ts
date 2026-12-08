@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
+import { ApprovalsService } from '../approvals/approvals.service';
 import { ExchangeRateResolverService } from '../common/services/exchange-rate-resolver.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { getEffectiveScope, invalidateAdminScopeCache } from '../common/utils/scope.util';
@@ -59,6 +60,7 @@ export class MasterDataService {
     private readonly auditService: AuditService,
     private readonly fxResolver: ExchangeRateResolverService,
     @Optional() private readonly changeLogService?: ChangeLogService,
+    @Optional() private readonly approvalsService?: ApprovalsService,
   ) {}
 
   private getCatalogDelegate(tx: Prisma.TransactionClient, catalog: string): CrudDelegate | null {
@@ -1190,6 +1192,34 @@ export class MasterDataService {
               ...auditStamp,
             },
           });
+          // Automatically seed fail-closed authorization rows for all existing users (ADM = Full Access, non-ADM = No Access)
+          if (
+            typeof tx.user?.findMany === 'function' &&
+            typeof tx.userScreenAuthorization?.createMany === 'function'
+          ) {
+            const allUsers = await tx.user.findMany({
+              select: { id: true, role: { select: { code: true } } },
+            });
+            if (allUsers.length > 0) {
+              await tx.userScreenAuthorization.createMany({
+                data: allUsers.map((u) => {
+                  const isAdmin = u.role?.code === 'ADM';
+                  return {
+                    userId: u.id,
+                    screenId: Number(created.id),
+                    authLevel: isAdmin ? 0 : 6,
+                    canAccess: isAdmin,
+                    canCreate: isAdmin,
+                    canEdit: isAdmin,
+                    canApprove: isAdmin,
+                    canExport: isAdmin,
+                    ...auditStamp,
+                  };
+                }),
+                skipDuplicates: true,
+              });
+            }
+          }
           break;
         }
         default:
@@ -1216,6 +1246,37 @@ export class MasterDataService {
         performedByName: actor.fullName,
         tx,
       });
+
+      // Trigger SAP B1 Approval Procedure if an active Approval Template governs this Master Data catalog
+      if (this.approvalsService) {
+        const defaultCompanyId = actor.companyIds?.[0] || 1;
+        const recordCode =
+          this.str((created as Record<string, unknown>).code) ||
+          this.str((created as Record<string, unknown>).empNo) ||
+          this.str((created as Record<string, unknown>).screenId) ||
+          this.str((created as Record<string, unknown>).formId) ||
+          `${catalog.toUpperCase()}-${createdId}`;
+        const recordLabel =
+          this.str((created as Record<string, unknown>).name) ||
+          this.str((created as Record<string, unknown>).screenName) ||
+          this.str((created as Record<string, unknown>).formName) ||
+          recordCode;
+        await this.approvalsService.initiateApproval({
+          entityType: `master_data:${catalog}`,
+          documentKey: `master:${catalog}`,
+          entityId: createdId,
+          docNo: recordCode,
+          title: `${tableName}: ${recordLabel}`,
+          companyId: Number(payload.companyId) || defaultCompanyId,
+          branchId: payload.branchId ? Number(payload.branchId) : null,
+          outletId: payload.outletId ? Number(payload.outletId) : null,
+          submittedById: actor.id,
+          amountBase: Number(payload.allocatedUSD ?? payload.baseLimit ?? payload.defaultMaxLimitUSD ?? 0) || 0,
+          baseCurrencyCode: 'USD',
+          isUpdate: false,
+          tx,
+        });
+      }
 
       return created;
     });
@@ -1915,6 +1976,37 @@ export class MasterDataService {
         performedByName: actor.fullName,
         tx,
       });
+
+      // Trigger SAP B1 Approval Procedure on Master Data update when template enables "Active When Updating Documents"
+      if (this.approvalsService) {
+        const defaultCompanyId = actor.companyIds?.[0] || 1;
+        const recordCode =
+          this.str((updatedRecord as Record<string, unknown>)?.code) ||
+          this.str((updatedRecord as Record<string, unknown>)?.empNo) ||
+          this.str((updatedRecord as Record<string, unknown>)?.screenId) ||
+          this.str((updatedRecord as Record<string, unknown>)?.formId) ||
+          `${catalog.toUpperCase()}-${id}`;
+        const recordLabel =
+          this.str((updatedRecord as Record<string, unknown>)?.name) ||
+          this.str((updatedRecord as Record<string, unknown>)?.screenName) ||
+          this.str((updatedRecord as Record<string, unknown>)?.formName) ||
+          recordCode;
+        await this.approvalsService.initiateApproval({
+          entityType: `master_data:${catalog}`,
+          documentKey: `master:${catalog}`,
+          entityId: id,
+          docNo: recordCode,
+          title: `${tableName} Update: ${recordLabel}`,
+          companyId: Number(payload.companyId) || defaultCompanyId,
+          branchId: payload.branchId ? Number(payload.branchId) : null,
+          outletId: payload.outletId ? Number(payload.outletId) : null,
+          submittedById: actor.id,
+          amountBase: Number(payload.allocatedUSD ?? payload.baseLimit ?? payload.defaultMaxLimitUSD ?? 0) || 0,
+          baseCurrencyCode: 'USD',
+          isUpdate: true,
+          tx,
+        });
+      }
     });
 
     const list = await this.listCatalog(catalog, actor);
