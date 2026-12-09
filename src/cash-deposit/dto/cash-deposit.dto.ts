@@ -491,6 +491,11 @@ export class CreateMainCashierSettlementDto {
   @IsInt()
   outletId?: number;
 
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  fromCashierId?: number;
+
   @IsString()
   @IsNotEmpty()
   fromCashier!: string;
@@ -795,4 +800,23 @@ export class ImportBankStatementDto {
   @ValidateNested({ each: true })
   @Type(() => ImportBankStatementRowDto)
   rows!: ImportBankStatementRowDto[];
+}
+
+export class UpsertGlMappingDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  companyId?: number | null;
+
+  @IsString()
+  @IsNotEmpty()
+  mappingKey!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  glAccountId!: number;
+
+  @IsOptional()
+  @IsString()
+  description?: string;
 }

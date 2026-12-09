@@ -23,6 +23,7 @@ import {
   CreatePayoutReimbursementDto,
   ExecuteDepositControlReconciliationDto,
   ImportBankStatementDto,
+  UpsertGlMappingDto,
 } from './dto/cash-deposit.dto';
 import { ApprovalDecisionDto } from '../approvals/dto/approvals.dto';
 
@@ -591,5 +592,72 @@ export class CashDepositController {
     @Body() dto: ImportBankStatementDto,
   ) {
     return this.service.importBankStatements(user, dto);
+  }
+
+  // ---- Standard Accounting: GL Trial Balance, Journals, Balances & Account Determination ----
+  @Get('cash-deposit/gl/trial-balance')
+  @RequirePermission('cashDeposit', 'read')
+  @ApiOperation({ summary: 'Get Standard Accounting GL Trial Balance with per-currency cash/control balances' })
+  getGlTrialBalance(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+  ) {
+    return this.service.getGlTrialBalance(user, {
+      companyId: companyId ? Number(companyId) : undefined,
+      fromDate,
+      toDate,
+    });
+  }
+
+  @Get('cash-deposit/gl/journals')
+  @RequirePermission('cashDeposit', 'read')
+  @ApiOperation({ summary: 'List posted Double-Entry GL Journal Entries for Cash Collection transactions' })
+  listGlJournalEntries(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId?: string,
+    @Query('sourceEntityType') sourceEntityType?: string,
+    @Query('sourceEntityId') sourceEntityId?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.service.listGlJournalEntries(user, {
+      companyId: companyId ? Number(companyId) : undefined,
+      sourceEntityType,
+      sourceEntityId: sourceEntityId ? Number(sourceEntityId) : undefined,
+      limit: limit ? Number(limit) : undefined,
+    });
+  }
+
+  @Get('cash-deposit/gl/balance')
+  @RequirePermission('cashDeposit', 'read')
+  @ApiOperation({ summary: 'Get real-time GL account balance by glAccountId or standard mappingKey and currency' })
+  getGlBalance(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId?: string,
+    @Query('glAccountId') glAccountId?: string,
+    @Query('mappingKey') mappingKey?: string,
+    @Query('currency') currency?: string,
+  ) {
+    return this.service.getGlBalance(user, {
+      companyId: companyId ? Number(companyId) : undefined,
+      glAccountId: glAccountId ? Number(glAccountId) : undefined,
+      mappingKey,
+      currency,
+    });
+  }
+
+  @Get('cash-deposit/gl/mappings')
+  @RequirePermission('cashDeposit', 'read')
+  @ApiOperation({ summary: 'List Standard Accounting GL Account Determination mappings' })
+  listGlMappings(@Query('companyId') companyId?: string) {
+    return this.service.listGlMappings(companyId ? Number(companyId) : undefined);
+  }
+
+  @Post('cash-deposit/gl/mappings')
+  @RequirePermission('cashDeposit', 'update')
+  @ApiOperation({ summary: 'Update a Standard Accounting GL Account Determination mapping' })
+  upsertGlMapping(@CurrentUser() user: AuthenticatedUser, @Body() dto: UpsertGlMappingDto) {
+    return this.service.upsertGlMapping(user, dto);
   }
 }

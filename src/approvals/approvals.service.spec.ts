@@ -4,6 +4,7 @@ import { ApprovalsService } from './approvals.service';
 import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { GlAccountingService } from '../common/services/gl-accounting.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 
 describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
@@ -1058,5 +1059,85 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
     expect(sim.notifiedUsers).toEqual(
       expect.arrayContaining([expect.objectContaining({ userId: checkerUser.id })]),
     );
+  });
+
+  it('reverses posted GL entry and refunds only bounded imprest float capacity when a CashierPayment is rejected', async () => {
+    const instanceMock = {
+      id: 77,
+      entityType: 'cashier_payment',
+      entityId: 55,
+      docNo: 'CPY-2026-0055',
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(1500),
+      baseCurrencyCode: 'MVR',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      decisions: [],
+      template: {
+        stages: [
+          {
+            stageOrder: 1,
+            stage: {
+              id: 2,
+              name: 'Finance Checker Audit',
+              noOfApproval: 1,
+              noOfReject: 1,
+              approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(15000) }],
+            },
+          },
+        ],
+      },
+    };
+    const tx = {
+      approvalDecision: { create: jest.fn() },
+      approvalInstance: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue({ id: 77, status: 'Rejected', totalStages: 1 }),
+      },
+      cashierPayment: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 55,
+          docNo: 'CPY-2026-0055',
+          approvalStatus: 'Submitted',
+          floatAccountId: 1,
+          amount: new Prisma.Decimal(1500),
+          narration: '',
+        }),
+        update: jest.fn().mockResolvedValue({ id: 55, docNo: 'CPY-2026-0055', approvalStatus: 'Rejected' }),
+      },
+      floatAccount: {
+        // Imprest float had baseLimit 1000, currentBalance 0 -> should refund capped at 1000 (not 1500!)
+        findUnique: jest.fn().mockResolvedValue({
+          id: 1,
+          baseLimit: new Prisma.Decimal(1000),
+          currentBalance: new Prisma.Decimal(0),
+        }),
+        update: jest.fn().mockResolvedValue({ id: 1, currentBalance: new Prisma.Decimal(1000) }),
+      },
+    };
+    const prisma = {
+      approvalInstance: { findUnique: jest.fn().mockResolvedValue(instanceMock) },
+      $transaction: jest.fn(async (cb: (client: typeof tx) => unknown) => cb(tx)),
+    } as unknown as PrismaService;
+    const audit = { log: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
+    const notif = { createSystemAlert: jest.fn().mockResolvedValue(undefined) } as unknown as NotificationsService;
+    const glAccounting = { reverseBySource: jest.fn().mockResolvedValue([99]) } as unknown as GlAccountingService;
+
+    const service = new ApprovalsService(prisma, audit, notif, undefined, glAccounting);
+    const res = await service.decide(checkerUser, 77, { decision: 'reject', comment: 'Incorrect vendor invoice' });
+
+    expect(res.status).toBe('Rejected');
+    expect(glAccounting.reverseBySource).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceEntityType: 'cashier_payment',
+        sourceEntityId: 55,
+      }),
+      tx,
+    );
+    expect(tx.floatAccount.update).toHaveBeenCalledWith({
+      where: { id: 1 },
+      data: { currentBalance: { increment: new Prisma.Decimal(1000) }, updateUserId: checkerUser.id },
+    });
   });
 });

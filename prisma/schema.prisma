@@ -47,6 +47,8 @@ model Company {
   varianceIncidents             VarianceIncident[]
   cashierPayoutReimbursements   CashierPayoutReimbursement[]
   depositControlReconciliations DepositControlReconciliation[]
+  glAccountMappings             GlAccountMapping[]
+  glJournalEntries              GlJournalEntry[]
 
   @@index([isActive])
   @@index([createUserId])
@@ -414,21 +416,24 @@ model BankAccount {
   name           String   @db.VarChar(150)
   branchLocation String?  @db.VarChar(150)
   accountType    String   @default("Current") @db.VarChar(50)
+  glAccountId    Int?
   isActive       Boolean  @default(true)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
   createUserId   Int?
   updateUserId   Int?
 
-  bank                   Bank                    @relation(fields: [bankId], references: [id], onDelete: Restrict)
-  currency               Currency                @relation(fields: [currencyId], references: [id], onDelete: Restrict)
-  cashCollectionReceipts CashCollectionReceipt[]
+  bank                        Bank                         @relation(fields: [bankId], references: [id], onDelete: Restrict)
+  currency                    Currency                     @relation(fields: [currencyId], references: [id], onDelete: Restrict)
+  glAccount                   GlAccount?                   @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
+  cashCollectionReceipts      CashCollectionReceipt[]
   mainCashierSettlements      MainCashierSettlement[]
   outletBankDeposits          OutletBankDeposit[]
   cashierPayoutReimbursements CashierPayoutReimbursement[]
 
   @@index([bankId])
   @@index([currencyId])
+  @@index([glAccountId])
   @@index([createUserId])
   @@index([updateUserId])
   @@map("bank_accounts")
@@ -441,6 +446,7 @@ model FloatAccount {
   currencyId         Int
   assignedEmployeeId Int?
   outletId           Int?
+  glAccountId        Int?
   baseLimit          Decimal  @default(0) @db.Decimal(18, 4)
   currentBalance     Decimal  @default(0) @db.Decimal(18, 4)
   isActive           Boolean  @default(true)
@@ -452,6 +458,7 @@ model FloatAccount {
   currency            Currency             @relation(fields: [currencyId], references: [id], onDelete: Restrict)
   assignedEmployee    Employee?            @relation(fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
   outlet              Outlet?              @relation(fields: [outletId], references: [id], onDelete: SetNull)
+  glAccount           GlAccount?           @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
   cashierPayments     CashierPayment[]
   cashierSettlements  CashierSettlement[]
   mainCashierPayments MainCashierPayment[]
@@ -461,29 +468,119 @@ model FloatAccount {
   @@index([currencyId])
   @@index([assignedEmployeeId])
   @@index([outletId])
+  @@index([glAccountId])
   @@index([createUserId])
   @@index([updateUserId])
   @@map("float_accounts")
 }
 
 model GlAccount {
+  id                   Int      @id @default(autoincrement())
+  code                 String   @unique @db.VarChar(50)
+  name                 String   @db.VarChar(150)
+  category             String   @db.VarChar(50)
+  normalBalance        String   @default("Debit") @db.VarChar(10)
+  isCashBank           Boolean  @default(false)
+  allowNegativeBalance Boolean  @default(false)
+  isActive             Boolean  @default(true)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+  createUserId         Int?
+  updateUserId         Int?
+
+  expenseCategories ExpenseCategory[]
+  paymentTypes      PaymentType[]
+  floatAccounts     FloatAccount[]
+  bankAccounts      BankAccount[]
+  accountMappings   GlAccountMapping[]
+  journalLines      GlJournalLine[]
+
+  @@index([createUserId])
+  @@index([updateUserId])
+  @@map("gl_accounts")
+}
+
+// ============================================================================
+// STANDARD ACCOUNTING: GL ACCOUNT DETERMINATION & DOUBLE-ENTRY JOURNAL LEDGER
+// ============================================================================
+
+model GlAccountMapping {
   id           Int      @id @default(autoincrement())
-  code         String   @unique @db.VarChar(50)
-  name         String   @db.VarChar(150)
-  category     String   @db.VarChar(50)
-  isCashBank   Boolean  @default(false)
+  companyId    Int?
+  mappingKey   String   @db.VarChar(80)
+  glAccountId  Int
+  description  String?  @db.VarChar(255)
   isActive     Boolean  @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
   createUserId Int?
   updateUserId Int?
 
-  expenseCategories ExpenseCategory[]
-  paymentTypes      PaymentType[]
+  company   Company?  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  glAccount GlAccount @relation(fields: [glAccountId], references: [id], onDelete: Restrict)
 
-  @@index([createUserId])
-  @@index([updateUserId])
-  @@map("gl_accounts")
+  @@unique([companyId, mappingKey])
+  @@index([mappingKey])
+  @@index([glAccountId])
+  @@map("gl_account_mappings")
+}
+
+model GlJournalEntry {
+  id                Int      @id @default(autoincrement())
+  entryNo           String   @unique @db.VarChar(60)
+  postingDate       DateTime @db.Date
+  companyId         Int
+  branchId          Int?
+  outletId          Int?
+  sourceEntityType  String   @db.VarChar(60)
+  sourceEntityId    Int
+  sourceDocNo       String   @db.VarChar(80)
+  memo              String?  @db.Text
+  baseCurrencyCode  String   @default("MVR") @db.VarChar(10)
+  totalDebitBase    Decimal  @default(0) @db.Decimal(18, 4)
+  totalCreditBase   Decimal  @default(0) @db.Decimal(18, 4)
+  status            String   @default("Posted") @db.VarChar(30)
+  reversedByEntryId Int?
+  createdById       Int?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  createUserId      Int?
+  updateUserId      Int?
+
+  company Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  lines   GlJournalLine[]
+
+  @@index([companyId, postingDate])
+  @@index([sourceEntityType, sourceEntityId])
+  @@index([status])
+  @@map("gl_journal_entries")
+}
+
+model GlJournalLine {
+  id             Int      @id @default(autoincrement())
+  journalEntryId Int
+  lineNo         Int      @default(1)
+  glAccountId    Int
+  currencyCode   String   @db.VarChar(10)
+  exRate         Decimal  @default(1) @db.Decimal(18, 6)
+  debitAmount    Decimal  @default(0) @db.Decimal(18, 4)
+  creditAmount   Decimal  @default(0) @db.Decimal(18, 4)
+  debitBase      Decimal  @default(0) @db.Decimal(18, 4)
+  creditBase     Decimal  @default(0) @db.Decimal(18, 4)
+  cashierId      Int?
+  floatAccountId Int?
+  bankAccountId  Int?
+  description    String?  @db.VarChar(255)
+  createdAt      DateTime @default(now())
+
+  journalEntry GlJournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  glAccount    GlAccount      @relation(fields: [glAccountId], references: [id], onDelete: Restrict)
+
+  @@index([journalEntryId])
+  @@index([glAccountId, currencyCode])
+  @@index([cashierId])
+  @@index([floatAccountId])
+  @@map("gl_journal_lines")
 }
 
 model Vendor {

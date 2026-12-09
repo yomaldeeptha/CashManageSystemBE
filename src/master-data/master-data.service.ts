@@ -386,13 +386,15 @@ export class MasterDataService {
       case 'bankAccount':
       case 'bankAccounts': {
         const list = await this.prisma.bankAccount.findMany({
-          include: { bank: true, currency: true },
+          include: { bank: true, currency: true, glAccount: true },
           orderBy: { id: 'asc' },
         });
         rows = list.map((a) => ({
           id: a.id,
           bankId: a.bankId,
           currencyId: a.currencyId,
+          glAccountId: a.glAccountId,
+          glAccountCode: a.glAccount ? `${a.glAccount.code} - ${a.glAccount.name}` : '',
           accountNo: a.accountNo,
           name: a.name,
           currency: a.currency.code,
@@ -406,7 +408,7 @@ export class MasterDataService {
       case 'floatAccount':
       case 'floatAccounts': {
         const list = await this.prisma.floatAccount.findMany({
-          include: { currency: true, assignedEmployee: true },
+          include: { currency: true, assignedEmployee: true, glAccount: true },
           orderBy: { id: 'asc' },
         });
         rows = list.map((f) => ({
@@ -414,6 +416,8 @@ export class MasterDataService {
           cashierId: f.assignedEmployeeId,
           outletId: f.outletId,
           currencyId: f.currencyId,
+          glAccountId: f.glAccountId,
+          glAccountCode: f.glAccount ? `${f.glAccount.code} - ${f.glAccount.name}` : '',
           code: f.code,
           name: f.name,
           accountName: f.name,
@@ -429,14 +433,37 @@ export class MasterDataService {
       case 'glAccounts':
       case 'glAccount': {
         const list = await this.prisma.glAccount.findMany({ orderBy: { code: 'asc' } });
-        rows = list.map((g) => ({
-          id: g.id,
-          code: g.code,
-          name: g.name,
-          category: g.category,
-          isCashBank: g.isCashBank,
-          status: g.isActive ? 'Active' : 'Inactive',
-        }));
+        const balanceMap = new Map<number, { dr: number; cr: number }>();
+        if (this.prisma.glJournalLine?.groupBy) {
+          const grouped = await this.prisma.glJournalLine.groupBy({
+            by: ['glAccountId'],
+            _sum: { debitBase: true, creditBase: true },
+          });
+          for (const g of grouped) {
+            balanceMap.set(g.glAccountId, {
+              dr: toNumber(g._sum?.debitBase ?? 0),
+              cr: toNumber(g._sum?.creditBase ?? 0),
+            });
+          }
+        }
+        rows = list.map((g) => {
+          const sums = balanceMap.get(g.id) || { dr: 0, cr: 0 };
+          const isCredit = String(g.normalBalance || 'Debit').toLowerCase() === 'credit';
+          const netBalance = Number((isCredit ? sums.cr - sums.dr : sums.dr - sums.cr).toFixed(2));
+          return {
+            id: g.id,
+            code: g.code,
+            name: g.name,
+            category: g.category,
+            normalBalance: g.normalBalance || 'Debit',
+            isCashBank: g.isCashBank,
+            allowNegativeBalance: Boolean(g.allowNegativeBalance),
+            debitBalance: sums.dr,
+            creditBalance: sums.cr,
+            currentBalance: netBalance,
+            status: g.isActive ? 'Active' : 'Inactive',
+          };
+        });
         break;
       }
 
@@ -952,6 +979,7 @@ export class MasterDataService {
             data: {
               bankId: this.num(payload.bankId, 1),
               currencyId,
+              glAccountId: payload.glAccountId ? this.num(payload.glAccountId) : null,
               accountNo: this.str(payload.accountNo),
               name: this.str(payload.name),
               branchLocation: this.str(payload.branch) || null,
@@ -971,6 +999,7 @@ export class MasterDataService {
               currencyId,
               assignedEmployeeId: payload.cashierId ? this.num(payload.cashierId) : null,
               outletId: payload.outletId ? this.num(payload.outletId) : null,
+              glAccountId: payload.glAccountId ? this.num(payload.glAccountId) : null,
               baseLimit: toPrismaDecimal(this.num(payload.baseLimit, 0)),
               currentBalance: toPrismaDecimal(this.num(payload.currentBalance, 0)),
               isActive,
@@ -985,7 +1014,9 @@ export class MasterDataService {
               code: this.str(payload.code),
               name: this.str(payload.name),
               category: this.str(payload.category, 'Asset'),
+              normalBalance: this.str(payload.normalBalance, 'Debit'),
               isCashBank: this.bool(payload.isCashBank, false),
+              allowNegativeBalance: this.bool(payload.allowNegativeBalance, false),
               isActive,
               ...auditStamp,
             },
@@ -1629,6 +1660,14 @@ export class MasterDataService {
             data: {
               ...(payload.bankId !== undefined ? { bankId: this.num(payload.bankId) } : {}),
               ...(bankAccCurrencyId !== undefined ? { currencyId: bankAccCurrencyId } : {}),
+              ...(payload.glAccountId !== undefined
+                ? {
+                    glAccountId:
+                      payload.glAccountId === '' || payload.glAccountId === null
+                        ? null
+                        : this.num(payload.glAccountId),
+                  }
+                : {}),
               ...(payload.accountNo !== undefined ? { accountNo: this.str(payload.accountNo) } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.branch !== undefined ? { branchLocation: this.str(payload.branch) } : {}),
@@ -1672,6 +1711,14 @@ export class MasterDataService {
                         : this.num(payload.outletId),
                   }
                 : {}),
+              ...(payload.glAccountId !== undefined
+                ? {
+                    glAccountId:
+                      payload.glAccountId === '' || payload.glAccountId === null
+                        ? null
+                        : this.num(payload.glAccountId),
+                  }
+                : {}),
               ...(nextBaseLimit !== undefined
                 ? { baseLimit: toPrismaDecimal(nextBaseLimit) }
                 : {}),
@@ -1688,8 +1735,14 @@ export class MasterDataService {
               ...(payload.code !== undefined ? { code: this.str(payload.code) } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.category !== undefined ? { category: this.str(payload.category) } : {}),
+              ...(payload.normalBalance !== undefined
+                ? { normalBalance: this.str(payload.normalBalance) }
+                : {}),
               ...(payload.isCashBank !== undefined
                 ? { isCashBank: this.bool(payload.isCashBank) }
+                : {}),
+              ...(payload.allowNegativeBalance !== undefined
+                ? { allowNegativeBalance: this.bool(payload.allowNegativeBalance) }
                 : {}),
               isActive,
               ...updateStamp,

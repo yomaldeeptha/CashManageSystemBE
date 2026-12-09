@@ -10,6 +10,7 @@ import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { GlAccountingService } from '../common/services/gl-accounting.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { applyEntityScopeToWhere, getEffectiveScope, isUnrestrictedAdmin } from '../common/utils/scope.util';
 import { parseDateOnly, toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
@@ -113,6 +114,7 @@ export class ApprovalsService {
     private readonly auditService: AuditService,
     private readonly notificationsService: NotificationsService,
     @Optional() private readonly changeLogService?: ChangeLogService,
+    @Optional() private readonly glAccounting?: GlAccountingService,
   ) {}
 
   // ==========================================================================
@@ -1451,6 +1453,17 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
+      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'cash_deposit',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: changeAction,
@@ -1570,6 +1583,38 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
+      if (
+        ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus) &&
+        !['Rejected', 'Draft', 'Cancelled'].includes(oldPay.approvalStatus)
+      ) {
+        // Restore imprest float balance if it was drawn down from a funded float limit
+        if (oldPay.floatAccountId && tx.floatAccount?.findUnique && tx.floatAccount?.update) {
+          const fa = await tx.floatAccount.findUnique({ where: { id: oldPay.floatAccountId } });
+          if (fa && toDecimal(fa.baseLimit).gt(0)) {
+            const deficit = toDecimal(fa.baseLimit).minus(toDecimal(fa.currentBalance));
+            const refundAmt = deficit.gt(0)
+              ? (toDecimal(oldPay.amount).lt(deficit) ? toDecimal(oldPay.amount) : deficit)
+              : toDecimal(0);
+            if (refundAmt.gt(0)) {
+              await tx.floatAccount.update({
+                where: { id: fa.id },
+                data: { currentBalance: { increment: toPrismaDecimal(refundAmt) }, updateUserId: actor.id },
+              });
+            }
+          }
+        }
+        if (this.glAccounting) {
+          await this.glAccounting.reverseBySource(
+            {
+              sourceEntityType: 'cashier_payment',
+              sourceEntityId: instance.entityId,
+              reason: comment || auditStep,
+              userId: actor.id,
+            },
+            tx,
+          );
+        }
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: changeAction,
@@ -1595,6 +1640,37 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
+      if (
+        ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus) &&
+        !['Rejected', 'Draft', 'Cancelled'].includes(oldPay.approvalStatus)
+      ) {
+        if (oldPay.floatAccountId && tx.floatAccount?.findUnique && tx.floatAccount?.update) {
+          const fa = await tx.floatAccount.findUnique({ where: { id: oldPay.floatAccountId } });
+          if (fa && toDecimal(fa.baseLimit).gt(0)) {
+            const deficit = toDecimal(fa.baseLimit).minus(toDecimal(fa.currentBalance));
+            const refundAmt = deficit.gt(0)
+              ? (toDecimal(oldPay.amount).lt(deficit) ? toDecimal(oldPay.amount) : deficit)
+              : toDecimal(0);
+            if (refundAmt.gt(0)) {
+              await tx.floatAccount.update({
+                where: { id: fa.id },
+                data: { currentBalance: { increment: toPrismaDecimal(refundAmt) }, updateUserId: actor.id },
+              });
+            }
+          }
+        }
+        if (this.glAccounting) {
+          await this.glAccounting.reverseBySource(
+            {
+              sourceEntityType: 'main_cashier_payment',
+              sourceEntityId: instance.entityId,
+              reason: comment || auditStep,
+              userId: actor.id,
+            },
+            tx,
+          );
+        }
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: changeAction,
@@ -1640,6 +1716,17 @@ export class ApprovalsService {
         where: { id: instance.entityId },
         data: { status: nextDocStatus, updateUserId: actor.id },
       });
+      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'main_cashier_settlement',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: changeAction,
@@ -1669,6 +1756,17 @@ export class ApprovalsService {
         where: { id: instance.entityId },
         data: { status: mappedStatus, updateUserId: actor.id },
       });
+      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'outlet_bank_deposit',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
+      }
       if (nextDocStatus === 'Approved' && oldBd.processFlowDecision === 'bank' && oldBd.collectionItems.length > 0) {
         const fullySettledIds = oldBd.collectionItems
           .filter((item) => item.cashDepositId != null && toDecimal(item.balance).lte(0.009))

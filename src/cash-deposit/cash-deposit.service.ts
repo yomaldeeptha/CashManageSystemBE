@@ -14,6 +14,11 @@ import { ChangeLogService } from '../common/audit/audit.service';
 import { ApprovalsService } from '../approvals/approvals.service';
 import { ExchangeRateResolverService } from '../common/services/exchange-rate-resolver.service';
 import { NumberSeriesGeneratorService } from '../common/services/number-series-generator.service';
+import {
+  GL_MAPPING_KEYS,
+  GlAccountingService,
+  GlMappingKey,
+} from '../common/services/gl-accounting.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import {
   applyEntityScopeToWhere,
@@ -40,6 +45,7 @@ import {
   CreatePayoutReimbursementDto,
   ExecuteDepositControlReconciliationDto,
   ImportBankStatementDto,
+  UpsertGlMappingDto,
 } from './dto/cash-deposit.dto';
 import { ApprovalDecisionDto } from '../approvals/dto/approvals.dto';
 
@@ -52,7 +58,127 @@ export class CashDepositService {
     private readonly fxResolver: ExchangeRateResolverService,
     private readonly numberSeries: NumberSeriesGeneratorService,
     @Optional() private readonly changeLogService?: ChangeLogService,
+    @Optional() private readonly glAccounting?: GlAccountingService,
   ) { }
+
+  /**
+   * Standard Accounting Helper: Posts balanced double-entry GL for Outlet Cash Collection (Step 1).
+   * Dr Assistant Cashier Cash GL (actual receipt counted)
+   * Dr/Cr Cash Over/Short Variance GL (if submitted != receipt in envelope mode)
+   * Cr Outlet Cash Sales Clearing GL (submitted amount in envelope mode, or receipt amount in manual mode)
+   */
+  private async postCashDepositGl(
+    tx: Prisma.TransactionClient,
+    params: {
+      depositId: number;
+      docNo: string;
+      postingDate: Date;
+      companyId: number;
+      branchId: number;
+      outletId: number;
+      cashierId: number;
+      paymentTypeGlAccountId?: number | null;
+      isEnvelopeMode: boolean;
+      envelopeNo: string;
+      userId: number;
+      lines: Array<{
+        currencyCode: string;
+        submittedAmount: Decimal;
+        amount: Decimal;
+        difference: Decimal;
+        rate: Decimal;
+      }>;
+    },
+  ) {
+    if (!this.glAccounting) return;
+    await this.glAccounting.reverseBySource(
+      {
+        sourceEntityType: 'cash_deposit',
+        sourceEntityId: params.depositId,
+        reason: 'Superseded by updated posting',
+        userId: params.userId,
+        postingDate: params.postingDate,
+      },
+      tx,
+    );
+
+    const glLines: Array<{
+      glAccountId?: number | null;
+      mappingKey?: GlMappingKey;
+      currencyCode: string;
+      exRate: Decimal;
+      debitAmount?: Decimal;
+      creditAmount?: Decimal;
+      cashierId?: number;
+      description: string;
+    }> = [];
+
+    for (const l of params.lines) {
+      if (l.amount.lte(0) && l.submittedAmount.lte(0)) continue;
+      if (l.amount.gt(0)) {
+        glLines.push({
+          glAccountId: params.paymentTypeGlAccountId ?? undefined,
+          mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+          currencyCode: l.currencyCode,
+          exRate: l.rate,
+          debitAmount: l.amount,
+          cashierId: params.cashierId,
+          description: `Outlet Cash Collection ${params.docNo} (${params.envelopeNo})`,
+        });
+      }
+      const clearingCredit = params.isEnvelopeMode && l.submittedAmount.gt(0) ? l.submittedAmount : l.amount;
+      if (params.isEnvelopeMode && l.difference.abs().gt(0.009)) {
+        if (l.difference.gt(0)) {
+          // Shortage: submitted > actual receipt -> Dr Cash Over/Short Expense
+          glLines.push({
+            mappingKey: GL_MAPPING_KEYS.CASH_OVER_SHORT_VARIANCE,
+            currencyCode: l.currencyCode,
+            exRate: l.rate,
+            debitAmount: l.difference,
+            cashierId: params.cashierId,
+            description: `Collection Shortage Variance (${params.docNo})`,
+          });
+        } else {
+          // Overage: actual receipt > submitted -> Cr Cash Over/Short
+          glLines.push({
+            mappingKey: GL_MAPPING_KEYS.CASH_OVER_SHORT_VARIANCE,
+            currencyCode: l.currencyCode,
+            exRate: l.rate,
+            creditAmount: l.difference.abs(),
+            cashierId: params.cashierId,
+            description: `Collection Overage Variance (${params.docNo})`,
+          });
+        }
+      }
+      if (clearingCredit.gt(0)) {
+        glLines.push({
+          mappingKey: GL_MAPPING_KEYS.OUTLET_CASH_CLEARING,
+          currencyCode: l.currencyCode,
+          exRate: l.rate,
+          creditAmount: clearingCredit,
+          cashierId: params.cashierId,
+          description: `Outlet Cash Sales Clearing (${params.docNo})`,
+        });
+      }
+    }
+
+    if (glLines.length >= 2) {
+      await this.glAccounting.postJournalEntry({
+        postingDate: params.postingDate,
+        companyId: params.companyId,
+        branchId: params.branchId,
+        outletId: params.outletId,
+        sourceEntityType: 'cash_deposit',
+        sourceEntityId: params.depositId,
+        sourceDocNo: params.docNo,
+        memo: `Outlet Cash Collection ${params.docNo} (${params.envelopeNo})`,
+        userId: params.userId,
+        enforceCashGlBalance: false,
+        lines: glLines,
+        tx,
+      });
+    }
+  }
 
   private async getCurrencyByCode(code: string) {
     const cur = await this.prisma.currency.findUnique({
@@ -318,48 +444,8 @@ export class CashDepositService {
         }
       }
 
-      // Deduct any same-day submitted/completed Main Cashier Settlements already transferred to bank today
-      let adjustedRows = (auto.rows || []).map((r) => ({ ...r }));
-      let hadSameDayDeduction = false;
-      if (isMain && todayIso && this.prisma.mainCashierSettlement?.findMany) {
-        const todayDate = parseDateOnly(todayIso);
-        const scope = await getEffectiveScope(this.prisma, user);
-        const sameDayWhere: Prisma.MainCashierSettlementWhereInput = {
-          toDate: todayDate,
-          status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
-        };
-        applyEntityScopeToWhere(
-          sameDayWhere as Record<string, unknown>,
-          scope,
-          { companyId: query?.companyId },
-          { includeOutlet: true },
-        );
-        const sameDaySettled = await this.prisma.mainCashierSettlement.findMany({
-          where: sameDayWhere,
-          include: { lines: { include: { currency: true } } },
-        });
-        if (sameDaySettled.length > 0) {
-          const settledByCur = new Map<string, Decimal>();
-          for (const s of sameDaySettled) {
-            for (const line of s.lines || []) {
-              const code = String(line.currency?.code || '').toUpperCase();
-              if (!code) continue;
-              settledByCur.set(code, (settledByCur.get(code) || new Decimal(0)).plus(toDecimal(line.transferAmount)));
-            }
-          }
-          adjustedRows = adjustedRows.map((row) => {
-            const code = String(row.currency || '').toUpperCase();
-            const deducted = settledByCur.get(code);
-            if (!deducted || deducted.lte(0)) return row;
-            hadSameDayDeduction = true;
-            const nextClosing = Decimal.max(0, toDecimal(row.closingBalance).minus(deducted));
-            return {
-              ...row,
-              closingBalance: toNumber(roundMoney(nextClosing)),
-            };
-          });
-        }
-      }
+      // getSettlementAutoLoad already deducts same-day/in-range settlements for both Assistant & Main Cashiers
+      const adjustedRows = (auto.rows || []).map((r) => ({ ...r }));
 
       const matchedRow = adjustedRows.find(
         (r) => String(r.currency || '').toUpperCase() === requestedCurrency,
@@ -367,34 +453,61 @@ export class CashDepositService {
       let balanceInCurrency = matchedRow ? toDecimal(matchedRow.closingBalance) : new Decimal(0);
 
       // If no movement row in requestedCurrency yet, check explicitly chosen float account if owned/unassigned
-      if (!matchedRow && query?.floatAccountId) {
+      let explicitFloatGlAccountId: number | null = null;
+      if (query?.floatAccountId && this.prisma.floatAccount?.findUnique) {
         const exactFloat = await this.prisma.floatAccount.findUnique({
           where: { id: query.floatAccountId },
           include: { currency: true },
         });
-        if (
-          exactFloat &&
-          exactFloat.isActive &&
-          exactFloat.currency.code.toUpperCase() === requestedCurrency &&
-          (!exactFloat.assignedEmployeeId ||
-            !auto.fromCashierId ||
-            exactFloat.assignedEmployeeId === auto.fromCashierId)
-        ) {
-          balanceInCurrency = toDecimal(exactFloat.currentBalance);
+        if (exactFloat) {
+          explicitFloatGlAccountId = exactFloat.glAccountId ?? null;
+          if (
+            !matchedRow &&
+            exactFloat.isActive &&
+            exactFloat.currency.code.toUpperCase() === requestedCurrency &&
+            (!exactFloat.assignedEmployeeId ||
+              !auto.fromCashierId ||
+              exactFloat.assignedEmployeeId === auto.fromCashierId)
+          ) {
+            balanceInCurrency = toDecimal(exactFloat.currentBalance);
+          }
         }
       }
 
-      let totalBase = toDecimal(auto.totalClosingBase ?? 0);
-      if (hadSameDayDeduction && adjustedRows.length > 0) {
-        totalBase = new Decimal(0);
-        for (const r of adjustedRows) {
-          const { baseAmount } = await this.fxResolver.convertToBase(toDecimal(r.closingBalance), r.currency);
-          totalBase = totalBase.plus(baseAmount);
+      const totalBase = toDecimal(auto.totalClosingBase ?? 0);
+      const totalLocal = toDecimal(auto.totalClosingLocal ?? roundMoney(totalBase.times(baseToLocalRate)));
+
+      // Attach live Standard Accounting GL Balance for the relevant Cash GL account
+      let glSummary: {
+        glAccountId: number;
+        glAccountCode: string;
+        glAccountName: string;
+        glBalanceInCurrency: number;
+        glBalanceBase: number;
+      } | null = null;
+      if (this.glAccounting && query?.companyId) {
+        try {
+          const glAcc = await this.glAccounting.resolveGlAccount({
+            companyId: query.companyId,
+            explicitGlAccountId: explicitFloatGlAccountId,
+            mappingKey: isMain ? GL_MAPPING_KEYS.MAIN_CASHIER_CASH : GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+          });
+          const glBal = await this.glAccounting.getAccountBalance({
+            glAccountId: glAcc.id,
+            companyId: query.companyId,
+            currencyCode: requestedCurrency,
+          });
+          glSummary = {
+            glAccountId: glAcc.id,
+            glAccountCode: glAcc.code,
+            glAccountName: glAcc.name,
+            glBalanceInCurrency: glBal.netBalance,
+            glBalanceBase: glBal.netBalanceBase,
+          };
+        } catch {
+          // Non-blocking when GL catalog is unavailable in isolated unit tests
         }
       }
-      const totalLocal = hadSameDayDeduction
-        ? roundMoney(totalBase.times(baseToLocalRate))
-        : toDecimal(auto.totalClosingLocal ?? roundMoney(totalBase.times(baseToLocalRate)));
 
       return {
         currency: requestedCurrency,
@@ -410,6 +523,7 @@ export class CashDepositService {
         totalBalanceLocalMVR: toNumber(roundMoney(totalLocal)),
         baseToLocalRate: toNumber(baseToLocalRate, 6),
         usdToLocalRate: toNumber(baseToLocalRate, 6),
+        glAccount: glSummary,
         rows: adjustedRows,
       };
     }
@@ -477,6 +591,8 @@ export class CashDepositService {
     return {
       currency: requestedCurrency,
       balanceInHand: toNumber(roundMoney(balanceInCurrency)),
+      cashierId: null as number | null,
+      cashierName: '',
       baseCurrency: baseInfo.code,
       totalBalanceBase: toNumber(roundMoney(totalBase)),
       totalBalanceBaseUSD: toNumber(roundMoney(totalBase)),
@@ -486,6 +602,26 @@ export class CashDepositService {
       totalBalanceLocalMVR: toNumber(totalLocal),
       baseToLocalRate: toNumber(baseToLocalRate, 6),
       usdToLocalRate: toNumber(baseToLocalRate, 6),
+      glAccount: null as {
+        glAccountId: number;
+        glAccountCode: string;
+        glAccountName: string;
+        glBalanceInCurrency: number;
+        glBalanceBase: number;
+      } | null,
+      rows: [] as Array<{
+        currency: string;
+        currencyName: string;
+        symbol: string;
+        exRate: number;
+        openingBalance: number;
+        collection: number;
+        cashOut: number;
+        closingBalance: number;
+        transferAmount: number;
+        denominations: Record<string, number>;
+        suggestedDenominations: Record<string, number>;
+      }>,
     };
   }
 
@@ -980,6 +1116,20 @@ export class CashDepositService {
             },
           });
         }
+        await this.postCashDepositGl(tx, {
+          depositId: dep.id,
+          docNo: dep.docNo,
+          postingDate: dep.collectionDate,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId!,
+          cashierId: cashier.id,
+          paymentTypeGlAccountId: paymentType.glAccountId,
+          isEnvelopeMode,
+          envelopeNo: dep.envelopeNo,
+          userId: user.id,
+          lines: resolvedLines,
+        });
       }
 
       await this.auditService.log({
@@ -1270,6 +1420,20 @@ export class CashDepositService {
             },
           });
         }
+        await this.postCashDepositGl(tx, {
+          depositId: id,
+          docNo: updated.docNo,
+          postingDate: updated.collectionDate,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId!,
+          cashierId: cashier.id,
+          paymentTypeGlAccountId: paymentType.glAccountId,
+          isEnvelopeMode,
+          envelopeNo: updated.envelopeNo,
+          userId: user.id,
+          lines: resolvedLines,
+        });
       }
 
       await this.auditService.log({
@@ -1294,7 +1458,13 @@ export class CashDepositService {
   }
 
   async submitDeposit(user: AuthenticatedUser, id: number) {
-    const dep = await this.prisma.cashDeposit.findUnique({ where: { id } });
+    const dep = await this.prisma.cashDeposit.findUnique({
+      where: { id },
+      include: {
+        paymentType: true,
+        currencies: { include: { currency: true } },
+      },
+    });
     if (!dep) throw new NotFoundException(`Cash Deposit #${id} not found.`);
     await assertEntityScope(this.prisma, user, dep);
     if (!['Draft', 'Rejected'].includes(dep.status)) {
@@ -1347,6 +1517,28 @@ export class CashDepositService {
           data: { status: 'Approved', approvedById: user.id, approvedAt: new Date(), updateUserId: user.id },
         });
       }
+      if (Array.isArray(dep.currencies) && dep.currencies.length > 0) {
+        await this.postCashDepositGl(tx, {
+          depositId: dep.id,
+          docNo: dep.docNo,
+          postingDate: dep.collectionDate,
+          companyId: dep.companyId,
+          branchId: dep.branchId,
+          outletId: dep.outletId,
+          cashierId: dep.cashierId,
+          paymentTypeGlAccountId: dep.paymentType?.glAccountId,
+          isEnvelopeMode: (dep.collectionMode || 'envelope') === 'envelope',
+          envelopeNo: dep.envelopeNo,
+          userId: user.id,
+          lines: dep.currencies.map((c) => ({
+            currencyCode: c.currency.code,
+            submittedAmount: toDecimal(c.submittedAmount),
+            amount: toDecimal(c.amount),
+            difference: toDecimal(c.difference),
+            rate: toDecimal(c.exRate),
+          })),
+        });
+      }
       await this.auditService.log({
         entityType: 'cash_deposit',
         entityId: id,
@@ -1394,6 +1586,17 @@ export class CashDepositService {
         },
         data: { status: 'Cancelled', completedAt: new Date(), updateUserId: user.id },
       });
+      if (this.glAccounting) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'cash_deposit',
+            sourceEntityId: id,
+            reason: note,
+            userId: user.id,
+          },
+          tx,
+        );
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: 'CANCEL',
@@ -1495,6 +1698,17 @@ export class CashDepositService {
         where: { linkedCashDepositId: id },
         data: { linkedCashDepositId: null, updateUserId: user.id },
       });
+      if (this.glAccounting) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'cash_deposit',
+            sourceEntityId: id,
+            reason: note,
+            userId: user.id,
+          },
+          tx,
+        );
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: 'REVERSE',
@@ -1686,7 +1900,24 @@ export class CashDepositService {
       outletId: dto.outletId,
     });
     const cur = await this.getCurrencyByCode(dto.transactionCurrency);
-    const { baseCurrency, baseAmount } = await this.fxResolver.convertToBase(dto.amount, cur.code);
+    const { baseCurrency, baseAmount, rate: fxRate } = await this.fxResolver.convertToBase(dto.amount, cur.code);
+    const isDraft = dto.approvalStatus === 'Draft';
+    const resolvedCashierId = dto.cashierId || user.employeeId || null;
+    const resolvedCashierName = dto.cashierName || user.fullName;
+
+    // Pre-check live Cashier Balance in Hand (when live GL / ledger context exists)
+    let liveAvailableInCurrency: Decimal | null = null;
+    if (!isDraft && this.glAccounting) {
+      const liveBal = await this.getBalanceInHand(user, {
+        currency: cur.code,
+        companyId: scope.companyId,
+        floatAccountId: dto.floatAccountId,
+        cashierLevel: dto.cashierLevel || 'Assistant Cashier',
+        cashierId: resolvedCashierId || undefined,
+        cashierName: resolvedCashierName || undefined,
+      });
+      liveAvailableInCurrency = toDecimal(liveBal.balanceInHand ?? 0);
+    }
 
     const created = await this.prisma.$transaction(async (tx) => {
       let floatAcc = dto.floatAccountId
@@ -1704,32 +1935,70 @@ export class CashDepositService {
         floatAcc = currencyFloat;
       }
 
+      const deductAmt = toPrismaDecimal(dto.amount);
+      const deductDec = toDecimal(dto.amount);
       let balanceAfter = new Decimal(0);
-      if (floatAcc) {
-        const deductAmt = toPrismaDecimal(dto.amount);
-        const debited = await tx.floatAccount.updateMany({
-          where: { id: floatAcc.id, currentBalance: { gte: deductAmt } },
-          data: { currentBalance: { decrement: deductAmt }, updateUserId: user.id },
-        });
-        if (debited.count === 0) {
-          throw new BadRequestException(
-            `Insufficient float balance in "${floatAcc.name}". Available: ${toNumber(floatAcc.currentBalance)}, Requested: ${dto.amount}.`,
-          );
+      let openingFloatFallback = new Decimal(0);
+
+      if (!isDraft) {
+        if (floatAcc) {
+          const floatCurDec = toDecimal(floatAcc.currentBalance);
+          openingFloatFallback = floatCurDec;
+          if (floatCurDec.gte(deductDec)) {
+            const debited = await tx.floatAccount.updateMany({
+              where: { id: floatAcc.id, currentBalance: { gte: deductAmt } },
+              data: { currentBalance: { decrement: deductAmt }, updateUserId: user.id },
+            });
+            if (debited.count === 0) {
+              throw new BadRequestException(
+                `Insufficient float balance in "${floatAcc.name}". Available: ${toNumber(floatAcc.currentBalance)}, Requested: ${dto.amount}.`,
+              );
+            }
+            const updatedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
+            balanceAfter =
+              liveAvailableInCurrency !== null
+                ? Decimal.max(0, liveAvailableInCurrency.minus(deductDec))
+                : toDecimal(updatedFloat?.currentBalance ?? 0);
+            if (this.changeLogService && updatedFloat) {
+              await this.changeLogService.logUpdate({
+                tableName: 'FloatAccount',
+                recordId: floatAcc.id,
+                recordCode: floatAcc.code,
+                oldValues: floatAcc,
+                newValues: updatedFloat,
+                description: `Deducted ${cur.code} ${dto.amount} for Cashier Payment`,
+                actor: user,
+                tx,
+              });
+            }
+          } else if (liveAvailableInCurrency !== null && liveAvailableInCurrency.plus(0.009).gte(deductDec)) {
+            // Funded from collected outlet cash in hand (when float imprest balance is 0 or smaller than collected cash)
+            if (floatCurDec.gt(0)) {
+              await tx.floatAccount.updateMany({
+                where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(floatCurDec) } },
+                data: { currentBalance: { decrement: toPrismaDecimal(floatCurDec) }, updateUserId: user.id },
+              });
+            }
+            balanceAfter = Decimal.max(0, liveAvailableInCurrency.minus(deductDec));
+          } else {
+            const availDisplay =
+              liveAvailableInCurrency !== null
+                ? toNumber(Decimal.max(floatCurDec, liveAvailableInCurrency))
+                : toNumber(floatCurDec);
+            throw new BadRequestException(
+              `Insufficient cash/float balance in "${floatAcc.name}" for ${cur.code}. Available: ${availDisplay.toFixed(2)}, Requested: ${Number(dto.amount).toFixed(2)}.`,
+            );
+          }
+        } else if (liveAvailableInCurrency !== null) {
+          if (liveAvailableInCurrency.plus(0.009).lt(deductDec)) {
+            throw new BadRequestException(
+              `Insufficient Cashier Balance in Hand for ${cur.code}. Available: ${toNumber(liveAvailableInCurrency).toFixed(2)}, Requested: ${Number(dto.amount).toFixed(2)}.`,
+            );
+          }
+          balanceAfter = Decimal.max(0, liveAvailableInCurrency.minus(deductDec));
         }
-        const updatedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
-        balanceAfter = toDecimal(updatedFloat?.currentBalance ?? 0);
-        if (this.changeLogService && updatedFloat) {
-          await this.changeLogService.logUpdate({
-            tableName: 'FloatAccount',
-            recordId: floatAcc.id,
-            recordCode: floatAcc.code,
-            oldValues: floatAcc,
-            newValues: updatedFloat,
-            description: `Deducted ${cur.code} ${dto.amount} for Cashier Payment`,
-            actor: user,
-            tx,
-          });
-        }
+      } else {
+        balanceAfter = liveAvailableInCurrency ?? toDecimal(floatAcc?.currentBalance ?? 0);
       }
 
       const docNo =
@@ -1763,8 +2032,8 @@ export class CashDepositService {
           cashierLevel: dto.cashierLevel || 'Assistant Cashier',
           payeeType: resolvedPayeeType,
           payeeEmployeeId: dto.payeeEmployeeId || null,
-          cashierId: dto.cashierId || user.employeeId || null,
-          cashierName: dto.cashierName || user.fullName,
+          cashierId: resolvedCashierId,
+          cashierName: resolvedCashierName,
           requesterId: dto.requesterId || null,
           requesterName: dto.requester || user.fullName,
           vendorId: resolvedPayeeType === 'Vendor' ? dto.vendorId || null : null,
@@ -1782,7 +2051,7 @@ export class CashDepositService {
           receiptNumber: dto.receiptNumber || null,
           narration: dto.narration || '',
           denominations: (dto.denominations || {}) as Prisma.InputJsonValue,
-          approvalStatus: dto.approvalStatus === 'Draft' ? 'Draft' : 'Submitted',
+          approvalStatus: isDraft ? 'Draft' : 'Submitted',
           approvedByName: 'Pending Checker Audit',
           createdById: user.id,
           createUserId: user.id,
@@ -1790,6 +2059,56 @@ export class CashDepositService {
         },
         include: { company: true, branch: true, outlet: true, currency: true },
       });
+
+      // Standard Accounting Double-Entry GL Posting & GL Balance Verification
+      if (!isDraft && this.glAccounting) {
+        const cashGl = await this.glAccounting.resolveGlAccount(
+          {
+            companyId: scope.companyId,
+            explicitGlAccountId: floatAcc?.glAccountId ?? null,
+            mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+          },
+          tx,
+        );
+        const openingMap = new Map<string, Decimal>();
+        if (openingFloatFallback.gt(0)) {
+          openingMap.set(`${cashGl.id}:${cur.code.toUpperCase()}`, openingFloatFallback);
+        }
+        await this.glAccounting.postJournalEntry({
+          postingDate: payment.paymentDate,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          sourceEntityType: 'cashier_payment',
+          sourceEntityId: payment.id,
+          sourceDocNo: payment.docNo,
+          memo: `Assistant Cashier Payment ${payment.paymentVoucherNo} — ${payment.vendorName} (${payment.cashAdvanceType})`,
+          userId: user.id,
+          enforceCashGlBalance: true,
+          openingFallbackByGlCurrency: openingMap,
+          lines: [
+            {
+              mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
+              currencyCode: cur.code,
+              exRate: fxRate,
+              debitAmount: deductDec,
+              cashierId: resolvedCashierId,
+              floatAccountId: floatAcc?.id ?? null,
+              description: `Payout to ${payment.vendorName} (${payment.paymentVoucherNo})`,
+            },
+            {
+              glAccountId: cashGl.id,
+              currencyCode: cur.code,
+              exRate: fxRate,
+              creditAmount: deductDec,
+              cashierId: resolvedCashierId,
+              floatAccountId: floatAcc?.id ?? null,
+              description: `Cash disbursed from ${cashGl.code} (${payment.paymentVoucherNo})`,
+            },
+          ],
+          tx,
+        });
+      }
 
       if (this.changeLogService) {
         await this.changeLogService.logCreate({
@@ -1918,61 +2237,68 @@ export class CashDepositService {
 
       const oldFloatId = existing.floatAccountId ?? null;
       const newFloatId = floatAcc?.id ?? null;
+      const isNextDraft = dto.approvalStatus === 'Draft';
+      const wasPriorDeducted =
+        !this.glAccounting || !['Draft', 'Rejected', 'Cancelled'].includes(existing.approvalStatus);
       let balanceAfter = toDecimal(floatAcc?.currentBalance ?? existing.totalBalanceInHand ?? 0);
 
-      if (oldFloatId && oldFloatId !== newFloatId) {
-        await tx.floatAccount.update({
-          where: { id: oldFloatId },
-          data: { currentBalance: { increment: toPrismaDecimal(existing.amount) }, updateUserId: user.id },
-        });
-        if (floatAcc) {
+      if (!isNextDraft || !this.glAccounting) {
+        if (oldFloatId && oldFloatId !== newFloatId) {
+          if (wasPriorDeducted) {
+            await tx.floatAccount.update({
+              where: { id: oldFloatId },
+              data: { currentBalance: { increment: toPrismaDecimal(existing.amount) }, updateUserId: user.id },
+            });
+          }
+          if (floatAcc) {
+            const fullDeduct = toPrismaDecimal(dto.amount);
+            const debited = await tx.floatAccount.updateMany({
+              where: { id: floatAcc.id, currentBalance: { gte: fullDeduct } },
+              data: { currentBalance: { decrement: fullDeduct }, updateUserId: user.id },
+            });
+            if (debited.count === 0 && !this.glAccounting) {
+              throw new BadRequestException(
+                `Insufficient float balance in "${floatAcc.name}". Available: ${toNumber(floatAcc.currentBalance)}, Requested: ${dto.amount}.`,
+              );
+            }
+            const refreshedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
+            balanceAfter = toDecimal(refreshedFloat?.currentBalance ?? 0);
+          }
+        } else if ((!oldFloatId || !wasPriorDeducted) && floatAcc) {
           const fullDeduct = toPrismaDecimal(dto.amount);
           const debited = await tx.floatAccount.updateMany({
             where: { id: floatAcc.id, currentBalance: { gte: fullDeduct } },
             data: { currentBalance: { decrement: fullDeduct }, updateUserId: user.id },
           });
-          if (debited.count === 0) {
+          if (debited.count === 0 && !this.glAccounting) {
             throw new BadRequestException(
               `Insufficient float balance in "${floatAcc.name}". Available: ${toNumber(floatAcc.currentBalance)}, Requested: ${dto.amount}.`,
             );
           }
           const refreshedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
           balanceAfter = toDecimal(refreshedFloat?.currentBalance ?? 0);
-        }
-      } else if (!oldFloatId && floatAcc) {
-        const fullDeduct = toPrismaDecimal(dto.amount);
-        const debited = await tx.floatAccount.updateMany({
-          where: { id: floatAcc.id, currentBalance: { gte: fullDeduct } },
-          data: { currentBalance: { decrement: fullDeduct }, updateUserId: user.id },
-        });
-        if (debited.count === 0) {
-          throw new BadRequestException(
-            `Insufficient float balance in "${floatAcc.name}". Available: ${toNumber(floatAcc.currentBalance)}, Requested: ${dto.amount}.`,
-          );
-        }
-        const refreshedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
-        balanceAfter = toDecimal(refreshedFloat?.currentBalance ?? 0);
-      } else if (floatAcc) {
-        const delta = toDecimal(dto.amount).minus(toDecimal(existing.amount));
-        if (!delta.eq(0)) {
-          if (delta.gt(0)) {
-            const debited = await tx.floatAccount.updateMany({
-              where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(delta) } },
-              data: { currentBalance: { decrement: toPrismaDecimal(delta) }, updateUserId: user.id },
-            });
-            if (debited.count === 0) {
-              throw new BadRequestException(
-                `Insufficient float balance in "${floatAcc.name}" for increased payment amount.`,
-              );
+        } else if (floatAcc) {
+          const delta = toDecimal(dto.amount).minus(toDecimal(existing.amount));
+          if (!delta.eq(0)) {
+            if (delta.gt(0)) {
+              const debited = await tx.floatAccount.updateMany({
+                where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(delta) } },
+                data: { currentBalance: { decrement: toPrismaDecimal(delta) }, updateUserId: user.id },
+              });
+              if (debited.count === 0 && !this.glAccounting) {
+                throw new BadRequestException(
+                  `Insufficient float balance in "${floatAcc.name}" for increased payment amount.`,
+                );
+              }
+            } else {
+              await tx.floatAccount.update({
+                where: { id: floatAcc.id },
+                data: { currentBalance: { increment: toPrismaDecimal(delta.abs()) }, updateUserId: user.id },
+              });
             }
-          } else {
-            await tx.floatAccount.update({
-              where: { id: floatAcc.id },
-              data: { currentBalance: { increment: toPrismaDecimal(delta.abs()) }, updateUserId: user.id },
-            });
+            const refreshedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
+            balanceAfter = toDecimal(refreshedFloat?.currentBalance ?? 0);
           }
-          const refreshedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
-          balanceAfter = toDecimal(refreshedFloat?.currentBalance ?? 0);
         }
       }
 
@@ -1986,6 +2312,8 @@ export class CashDepositService {
           branchId: scope.branchId,
           outletId: scope.outletId,
           cashierLevel: dto.cashierLevel || existing.cashierLevel || 'Assistant Cashier',
+          cashierId: dto.cashierId !== undefined ? (dto.cashierId || null) : existing.cashierId,
+          cashierName: dto.cashierName || existing.cashierName || user.fullName,
           payeeType: resolvedPayeeType,
           payeeEmployeeId: dto.payeeEmployeeId || null,
           requesterId: dto.requesterId || existing.requesterId || null,
@@ -2010,6 +2338,60 @@ export class CashDepositService {
         },
         include: { company: true, branch: true, outlet: true, currency: true },
       });
+
+      if (this.glAccounting) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'cashier_payment',
+            sourceEntityId: saved.id,
+            reason: 'Updated payment voucher',
+            userId: user.id,
+            postingDate: saved.paymentDate,
+          },
+          tx,
+        );
+        if (saved.approvalStatus !== 'Draft') {
+          const cashGl = await this.glAccounting.resolveGlAccount(
+            {
+              companyId: scope.companyId,
+              explicitGlAccountId: floatAcc?.glAccountId ?? null,
+              mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+            },
+            tx,
+          );
+          await this.glAccounting.postJournalEntry({
+            postingDate: saved.paymentDate,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            sourceEntityType: 'cashier_payment',
+            sourceEntityId: saved.id,
+            sourceDocNo: saved.docNo,
+            memo: `Updated Assistant Cashier Payment ${saved.paymentVoucherNo} — ${saved.vendorName}`,
+            userId: user.id,
+            enforceCashGlBalance: true,
+            lines: [
+              {
+                mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
+                currencyCode: cur.code,
+                debitAmount: toDecimal(dto.amount),
+                cashierId: saved.cashierId,
+                floatAccountId: floatAcc?.id ?? null,
+                description: `Payout to ${saved.vendorName} (${saved.paymentVoucherNo})`,
+              },
+              {
+                glAccountId: cashGl.id,
+                currencyCode: cur.code,
+                creditAmount: toDecimal(dto.amount),
+                cashierId: saved.cashierId,
+                floatAccountId: floatAcc?.id ?? null,
+                description: `Cash disbursed from ${cashGl.code} (${saved.paymentVoucherNo})`,
+              },
+            ],
+            tx,
+          });
+        }
+      }
 
       if (this.changeLogService) {
         await this.changeLogService.logUpdate({
@@ -2310,6 +2692,8 @@ export class CashDepositService {
       symbol: string;
       assignedFloatIds: number[];
       floatCurrentBalance: Decimal;
+      floatMaxAddBack: Decimal;
+      unboundedFloatAddBack: boolean;
       priorSettlementDate: Date | null;
       priorSettlementCarryForward: Decimal;
       hasPriorSettlement: boolean;
@@ -2319,6 +2703,7 @@ export class CashDepositService {
       postOrInRangeUnreimbursedFloatCashOut: Decimal;
       inRangeCollection: Decimal;
       inRangeCashOut: Decimal;
+      inRangeSettled: Decimal;
       suggestedDenominations: Record<string, number>;
     };
 
@@ -2334,6 +2719,8 @@ export class CashDepositService {
           symbol: cur.symbol,
           assignedFloatIds: [],
           floatCurrentBalance: new Decimal(0),
+          floatMaxAddBack: new Decimal(0),
+          unboundedFloatAddBack: false,
           priorSettlementDate: null,
           priorSettlementCarryForward: new Decimal(0),
           hasPriorSettlement: false,
@@ -2343,6 +2730,7 @@ export class CashDepositService {
           postOrInRangeUnreimbursedFloatCashOut: new Decimal(0),
           inRangeCollection: new Decimal(0),
           inRangeCashOut: new Decimal(0),
+          inRangeSettled: new Decimal(0),
           suggestedDenominations: {},
         };
         buckets.set(code, b);
@@ -2396,7 +2784,19 @@ export class CashDepositService {
       const b = ensureBucket(f.currency);
       b.assignedFloatIds.push(f.id);
       assignedFloatIdSet.add(f.id);
-      b.floatCurrentBalance = b.floatCurrentBalance.plus(toDecimal(f.currentBalance));
+      const curBal = toDecimal(f.currentBalance);
+      b.floatCurrentBalance = b.floatCurrentBalance.plus(curBal);
+      // Track maximum amount that could have been deducted from an imprest float (baseLimit - currentBalance).
+      // Zero-limit cash drawers (baseLimit=0, currentBalance=0) never had float balance decremented, so add-back = 0.
+      const rawLimit = (f as { baseLimit?: Prisma.Decimal | number | null }).baseLimit;
+      if (rawLimit !== undefined && rawLimit !== null) {
+        const limDec = toDecimal(rawLimit);
+        if (limDec.gt(curBal)) {
+          b.floatMaxAddBack = b.floatMaxAddBack.plus(limDec.minus(curBal));
+        }
+      } else if (curBal.gt(0)) {
+        b.unboundedFloatAddBack = true;
+      }
     }
 
     let collectionCount = 0;
@@ -2404,6 +2804,9 @@ export class CashDepositService {
 
     if (!isMainCashier) {
       // ---- ASSISTANT CASHIER SETTLEMENT (STEP 3) ----
+      const fromMs = fromDate.getTime();
+      const toMs = toDate.getTime();
+
       const settlementCashierOr: Prisma.CashierSettlementWhereInput[] = [];
       if (resolvedEmployee) settlementCashierOr.push({ fromCashierId: resolvedEmployee.id });
       if (resolvedCashierName) {
@@ -2411,39 +2814,51 @@ export class CashDepositService {
       }
 
       if (settlementCashierOr.length > 0) {
-        const priorSettlementWhere: Prisma.CashierSettlementWhereInput = {
-          toDate: { lt: fromDate },
+        const settlementWhere: Prisma.CashierSettlementWhereInput = {
+          toDate: { lte: toDate },
           status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
           OR: settlementCashierOr,
         };
         applyEntityScopeToWhere(
-          priorSettlementWhere as Record<string, unknown>,
+          settlementWhere as Record<string, unknown>,
           scope,
           { companyId: query?.companyId },
           { includeOutlet: true },
         );
-        const priorSettlements = await this.prisma.cashierSettlement.findMany({
-          where: priorSettlementWhere,
+        const settlements = await this.prisma.cashierSettlement.findMany({
+          where: settlementWhere,
           include: { lines: { include: { currency: true } } },
           orderBy: [{ toDate: 'desc' }, { id: 'desc' }],
         });
-        for (const s of priorSettlements) {
-          for (const line of s.lines) {
-            const b = ensureBucket(line.currency);
-            if (!b.hasPriorSettlement) {
-              b.hasPriorSettlement = true;
-              b.priorSettlementDate = s.toDate;
-              const remaining = toDecimal(line.closingBalance).minus(toDecimal(line.transferAmount));
-              b.priorSettlementCarryForward = remaining.gt(0) ? roundMoney(remaining) : new Decimal(0);
+        for (const s of settlements) {
+          const sMs = s.toDate.getTime();
+          if (sMs < fromMs) {
+            for (const line of s.lines) {
+              const b = ensureBucket(line.currency);
+              if (!b.hasPriorSettlement) {
+                b.hasPriorSettlement = true;
+                b.priorSettlementDate = s.toDate;
+                const remaining = toDecimal(line.closingBalance).minus(toDecimal(line.transferAmount));
+                b.priorSettlementCarryForward = remaining.gt(0) ? roundMoney(remaining) : new Decimal(0);
+              }
+            }
+          } else if (sMs >= fromMs && sMs <= toMs) {
+            // Same-day / in-range handover already reduced physical cash in hand (prevents double-settlement)
+            for (const line of s.lines) {
+              const b = ensureBucket(line.currency);
+              const xfer = toDecimal(line.transferAmount);
+              if (xfer.gt(0)) {
+                b.inRangeSettled = b.inRangeSettled.plus(xfer);
+              }
             }
           }
         }
       }
 
-      // Cash Collections (Step 1 CashDeposit) for this relevant From Cashier
+      // Cash Collections (Step 1 CashDeposit) for this relevant From Cashier (exclude Draft/Void)
       const depositWhere: Prisma.CashDepositWhereInput = {
         collectionDate: { lte: toDate },
-        status: { notIn: ['Rejected', 'Cancelled', 'Reversed'] },
+        status: { notIn: ['Draft', 'Rejected', 'Cancelled', 'Reversed'] },
       };
       applyEntityScopeToWhere(
         depositWhere as Record<string, unknown>,
@@ -2466,9 +2881,6 @@ export class CashDepositService {
           denominations: { include: { currency: true } },
         },
       });
-
-      const fromMs = fromDate.getTime();
-      const toMs = toDate.getTime();
 
       for (const dep of deposits) {
         const depMs = dep.collectionDate.getTime();
@@ -2497,7 +2909,7 @@ export class CashDepositService {
         }
       }
 
-      // Cashier Payments (Step 2 CashierPayment — Cash Out) for this relevant From Cashier
+      // Cashier Payments (Step 2 CashierPayment — Cash Out) for this relevant From Cashier (exclude Draft/Void)
       const paymentCashierOr: Prisma.CashierPaymentWhereInput[] = [];
       if (resolvedEmployee) {
         paymentCashierOr.push({ cashierId: resolvedEmployee.id });
@@ -2511,7 +2923,7 @@ export class CashDepositService {
 
       if (paymentCashierOr.length > 0) {
         const payWhere: Prisma.CashierPaymentWhereInput = {
-          approvalStatus: { notIn: ['Rejected', 'Cancelled'] },
+          approvalStatus: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
           OR: paymentCashierOr,
         };
         applyEntityScopeToWhere(
@@ -2530,15 +2942,23 @@ export class CashDepositService {
           const payMs = pay.paymentDate.getTime();
           const b = ensureBucket(pay.currency);
           const amt = toDecimal(pay.amount);
+          const reimbAmt = pay.isReimbursed ? toDecimal(pay.reimbursedAmount ?? 0) : new Decimal(0);
           const deductedFromAssignedFloat =
             pay.floatAccountId !== null && assignedFloatIdSet.has(pay.floatAccountId);
 
           if (payMs >= fromMs && payMs <= toMs) {
             paymentCount += 1;
             b.inRangeCashOut = b.inRangeCashOut.plus(amt);
+            // If Finance reimbursed this payout back into the cashier's cash/float, count replenishment as inflow
+            if (reimbAmt.gt(0)) {
+              b.inRangeCollection = b.inRangeCollection.plus(reimbAmt);
+            }
           } else if (payMs < fromMs) {
             if (!b.hasPriorSettlement || (b.priorSettlementDate && payMs > b.priorSettlementDate.getTime())) {
               b.preCashOut = b.preCashOut.plus(amt);
+              if (reimbAmt.gt(0)) {
+                b.preCollections = b.preCollections.plus(reimbAmt);
+              }
               if (deductedFromAssignedFloat) {
                 b.preFloatCashOut = b.preFloatCashOut.plus(amt);
               }
@@ -2554,6 +2974,9 @@ export class CashDepositService {
       }
     } else {
       // ---- MAIN CASHIER SETTLEMENT (STEP 8) & MAIN CASHIER BALANCE IN HAND ----
+      const fromMs = fromDate.getTime();
+      const toMs = toDate.getTime();
+
       const mainSetOr: Prisma.MainCashierSettlementWhereInput[] = [];
       if (!companyWideMain) {
         if (resolvedEmployee) mainSetOr.push({ fromCashierId: resolvedEmployee.id });
@@ -2563,42 +2986,51 @@ export class CashDepositService {
       }
 
       if (companyWideMain || mainSetOr.length > 0) {
-        const priorMainWhere: Prisma.MainCashierSettlementWhereInput = {
-          toDate: { lt: fromDate },
+        const mainSetWhere: Prisma.MainCashierSettlementWhereInput = {
+          toDate: { lte: toDate },
           status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
           ...(mainSetOr.length > 0 ? { OR: mainSetOr } : {}),
         };
         applyEntityScopeToWhere(
-          priorMainWhere as Record<string, unknown>,
+          mainSetWhere as Record<string, unknown>,
           scope,
           { companyId: query?.companyId },
           { includeOutlet: true },
         );
-        const priorMain = await this.prisma.mainCashierSettlement.findMany({
-          where: priorMainWhere,
+        const mainSettlements = await this.prisma.mainCashierSettlement.findMany({
+          where: mainSetWhere,
           include: { lines: { include: { currency: true } } },
           orderBy: [{ toDate: 'desc' }, { id: 'desc' }],
         });
-        for (const s of priorMain) {
-          for (const line of s.lines) {
-            const b = ensureBucket(line.currency);
-            if (!b.hasPriorSettlement) {
-              b.hasPriorSettlement = true;
-              b.priorSettlementDate = s.toDate;
-              const remaining = toDecimal(line.closingBalance).minus(toDecimal(line.transferAmount));
-              b.priorSettlementCarryForward = remaining.gt(0) ? roundMoney(remaining) : new Decimal(0);
+        for (const s of mainSettlements) {
+          const sMs = s.toDate.getTime();
+          if (sMs < fromMs) {
+            for (const line of s.lines) {
+              const b = ensureBucket(line.currency);
+              if (!b.hasPriorSettlement) {
+                b.hasPriorSettlement = true;
+                b.priorSettlementDate = s.toDate;
+                const remaining = toDecimal(line.closingBalance).minus(toDecimal(line.transferAmount));
+                b.priorSettlementCarryForward = remaining.gt(0) ? roundMoney(remaining) : new Decimal(0);
+              }
+            }
+          } else if (sMs >= fromMs && sMs <= toMs) {
+            for (const line of s.lines) {
+              const b = ensureBucket(line.currency);
+              const xfer = toDecimal(line.transferAmount);
+              if (xfer.gt(0)) {
+                b.inRangeSettled = b.inRangeSettled.plus(xfer);
+              }
             }
           }
         }
       }
 
-      const fromMs = fromDate.getTime();
-      const toMs = toDate.getTime();
-
-      // Main Cash Collection Receipts received by this Main Cashier
+      // Main Cash Collection Receipts received by this Main Cashier (exclude Draft/Void)
       // Match by postedBy/createdBy OR by the underlying settlement's toCashier (Main Cashier recipient)
       const receiptWhere: Prisma.CashCollectionReceiptWhereInput = {
         receiptDate: { lte: toDate },
+        postedStatus: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
       };
       applyEntityScopeToWhere(
         receiptWhere as Record<string, unknown>,
@@ -2655,9 +3087,9 @@ export class CashDepositService {
         }
       }
 
-      // Main Cashier Payments (Cash Out)
+      // Main Cashier Payments (Cash Out — exclude Draft/Void)
       const mainPayWhere: Prisma.MainCashierPaymentWhereInput = {
-        approvalStatus: { notIn: ['Rejected', 'Cancelled'] },
+        approvalStatus: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
       };
       applyEntityScopeToWhere(
         mainPayWhere as Record<string, unknown>,
@@ -2690,15 +3122,22 @@ export class CashDepositService {
         const payMs = pay.paymentDate.getTime();
         const b = ensureBucket(pay.currency);
         const amt = toDecimal(pay.amount);
+        const reimbAmt = pay.isReimbursed ? toDecimal(pay.reimbursedAmount ?? 0) : new Decimal(0);
         const deductedFromAssignedFloat =
           pay.floatAccountId !== null && assignedFloatIdSet.has(pay.floatAccountId);
 
         if (payMs >= fromMs && payMs <= toMs) {
           paymentCount += 1;
           b.inRangeCashOut = b.inRangeCashOut.plus(amt);
+          if (reimbAmt.gt(0)) {
+            b.inRangeCollection = b.inRangeCollection.plus(reimbAmt);
+          }
         } else if (payMs < fromMs) {
           if (!b.hasPriorSettlement || (b.priorSettlementDate && payMs > b.priorSettlementDate.getTime())) {
             b.preCashOut = b.preCashOut.plus(amt);
+            if (reimbAmt.gt(0)) {
+              b.preCollections = b.preCollections.plus(reimbAmt);
+            }
             if (deductedFromAssignedFloat) {
               b.preFloatCashOut = b.preFloatCashOut.plus(amt);
             }
@@ -2739,7 +3178,10 @@ export class CashDepositService {
           .plus(b.preCollections)
           .minus(b.preCashOut);
       } else if (b.assignedFloatIds.length > 0) {
-        const floatAtFromDate = b.floatCurrentBalance.plus(b.postOrInRangeUnreimbursedFloatCashOut);
+        const effectiveFloatAddBack = b.unboundedFloatAddBack
+          ? b.postOrInRangeUnreimbursedFloatCashOut
+          : Decimal.min(b.postOrInRangeUnreimbursedFloatCashOut, b.floatMaxAddBack);
+        const floatAtFromDate = b.floatCurrentBalance.plus(effectiveFloatAddBack);
         const preNonFloatOut = Decimal.max(0, b.preCashOut.minus(b.preFloatCashOut));
         openingDec = floatAtFromDate.plus(b.preCollections).minus(preNonFloatOut);
       } else {
@@ -2749,8 +3191,9 @@ export class CashDepositService {
       openingDec = roundMoney(openingDec);
 
       const collectionDec = roundMoney(b.inRangeCollection);
-      const cashOutDec = roundMoney(b.inRangeCashOut);
-      const closingDec = roundMoney(openingDec.plus(collectionDec).minus(cashOutDec));
+      // Include any same-day/in-range handovers already settled in cashOut so Opening + Collection - CashOut === Closing invariant holds
+      const cashOutDec = roundMoney(b.inRangeCashOut.plus(b.inRangeSettled));
+      const closingDec = roundMoney(Decimal.max(0, openingDec.plus(collectionDec).minus(cashOutDec)));
 
       const hasActivityOrBalance =
         b.assignedFloatIds.length > 0 ||
@@ -2882,11 +3325,17 @@ export class CashDepositService {
     if (toDate.getTime() < fromDate.getTime()) {
       throw new BadRequestException('To Date cannot be earlier than From Date.');
     }
+    const resolvedFromCashierId = dto.fromCashierId || user.employeeId || null;
+    if (resolvedFromCashierId && dto.toCashierId && Number(resolvedFromCashierId) === Number(dto.toCashierId)) {
+      throw new BadRequestException('From Cashier and To Cashier cannot be the same employee.');
+    }
 
+    const isDraft = dto.status === 'Draft';
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
     let totalTransferBase = new Decimal(0);
     const preparedLines: Array<{
       currencyId: number;
+      currencyCode: string;
       opening: Decimal;
       collection: Decimal;
       cashOut: Decimal;
@@ -2914,6 +3363,7 @@ export class CashDepositService {
       totalTransferBase = totalTransferBase.plus(baseAmount);
       preparedLines.push({
         currencyId: cur.id,
+        currencyCode: cur.code,
         opening,
         collection,
         cashOut,
@@ -2923,6 +3373,10 @@ export class CashDepositService {
         baseTransfer: baseAmount,
         denominations: this.normalizeDenominationCounts(row.denominations) as Prisma.InputJsonValue,
       });
+    }
+
+    if (!isDraft && totalTransferBase.lte(0)) {
+      throw new BadRequestException('Cashier Settlement transfer amount must be greater than zero.');
     }
 
     const createdId = await this.prisma.$transaction(async (tx) => {
@@ -2944,7 +3398,7 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId,
-          fromCashierId: dto.fromCashierId || user.employeeId || null,
+          fromCashierId: resolvedFromCashierId,
           fromCashierName: dto.fromCashier,
           toCashierId: dto.toCashierId || null,
           toCashierName: dto.toCashier,
@@ -2957,7 +3411,7 @@ export class CashDepositService {
           totalTransferBase: toPrismaDecimal(totalTransferBase),
           narration: dto.narration || '',
           status:
-            dto.status === 'Draft'
+            isDraft
               ? 'Draft'
               : dto.status === 'Submitted' || dto.status === 'Finalized'
                 ? 'Submitted'
@@ -2984,6 +3438,52 @@ export class CashDepositService {
           updateUserId: user.id,
         })),
       });
+
+      // Standard Accounting Double-Entry GL Posting: Dr Cash in Transit (1015) / Cr Assistant Cashier Cash (ASAC)
+      if (!isDraft && this.glAccounting) {
+        const floatRec = dto.floatAccountId && tx.floatAccount?.findUnique
+          ? await tx.floatAccount.findUnique({ where: { id: dto.floatAccountId } })
+          : null;
+        const glLines = preparedLines
+          .filter((l) => l.transfer.gt(0))
+          .flatMap((l) => [
+            {
+              mappingKey: GL_MAPPING_KEYS.CASH_IN_TRANSIT,
+              currencyCode: l.currencyCode,
+              exRate: l.rate,
+              debitAmount: l.transfer,
+              cashierId: resolvedFromCashierId,
+              floatAccountId: dto.floatAccountId ?? null,
+              description: `Cash Handover in Transit (${settlement.docNo}: ${dto.fromCashier} -> ${dto.toCashier})`,
+            },
+            {
+              glAccountId: floatRec?.glAccountId ?? null,
+              mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+              currencyCode: l.currencyCode,
+              exRate: l.rate,
+              creditAmount: l.transfer,
+              cashierId: resolvedFromCashierId,
+              floatAccountId: dto.floatAccountId ?? null,
+              description: `Cash Settled Out (${settlement.docNo}: ${dto.fromCashier})`,
+            },
+          ]);
+        if (glLines.length >= 2) {
+          await this.glAccounting.postJournalEntry({
+            postingDate: settlement.docDate,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            sourceEntityType: 'cashier_settlement',
+            sourceEntityId: settlement.id,
+            sourceDocNo: settlement.docNo,
+            memo: `Cashier Settlement ${settlement.docNo} (${dto.fromCashier} -> ${dto.toCashier})`,
+            userId: user.id,
+            enforceCashGlBalance: true,
+            lines: glLines,
+            tx,
+          });
+        }
+      }
 
       if (this.changeLogService) {
         await this.changeLogService.logCreate({
@@ -3026,6 +3526,11 @@ export class CashDepositService {
     }
     if (settlement.status.includes('Accepted')) {
       throw new BadRequestException('Settlement has already been accepted.');
+    }
+    if (['Draft', 'Rejected', 'Cancelled'].includes(settlement.status)) {
+      throw new BadRequestException(
+        `Cannot accept Cashier Settlement ${settlement.docNo} in status "${settlement.status}".`,
+      );
     }
 
     await this.prisma.$transaction(async (tx) => {
@@ -3150,6 +3655,7 @@ export class CashDepositService {
     let totalReceiptBase = new Decimal(0);
     const preparedLines: Array<{
       currencyId: number;
+      currencyCode: string;
       settlementAmount: Decimal;
       receiptAmount: Decimal;
       difference: Decimal;
@@ -3168,6 +3674,7 @@ export class CashDepositService {
       totalReceiptBase = totalReceiptBase.plus(roundMoney(rec.times(rate)));
       preparedLines.push({
         currencyId: cur.id,
+        currencyCode: cur.code,
         settlementAmount: settle,
         receiptAmount: rec,
         difference: diff,
@@ -3292,25 +3799,123 @@ export class CashDepositService {
         })),
       });
 
+      // Standard Accounting Double-Entry GL Posting for Main Cash Collection Receipt:
+      // Linked to Settlement: Dr Main Cashier Cash (MCASH) [+ Dr/Cr Cash Over/Short (5190)] / Cr Cash in Transit (1015)
+      // Direct Vault Receipt: Dr Main Cashier Cash (MCASH) / Cr Outlet Cash Sales Clearing (1005)
+      if (!isDraft && this.glAccounting) {
+        const glLines: Array<{
+          mappingKey: GlMappingKey;
+          currencyCode: string;
+          exRate: Decimal;
+          debitAmount?: Decimal;
+          creditAmount?: Decimal;
+          cashierId?: number | null;
+          description: string;
+        }> = [];
+        const isLinkedSettlement = Boolean(resolvedSettlement);
+        for (const l of preparedLines) {
+          if (l.receiptAmount.lte(0) && l.settlementAmount.lte(0)) continue;
+          if (l.receiptAmount.gt(0)) {
+            glLines.push({
+              mappingKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
+              currencyCode: l.currencyCode,
+              exRate: l.rate,
+              debitAmount: l.receiptAmount,
+              cashierId: resolvedSettlement?.toCashierId ?? user.employeeId ?? null,
+              description: `Main Cash Collection Receipt ${receipt.receiptVoucherNo}`,
+            });
+          }
+          if (isLinkedSettlement) {
+            const creditTransit = l.settlementAmount.gt(0) ? l.settlementAmount : l.receiptAmount;
+            if (l.difference.abs().gt(0.009)) {
+              if (l.difference.lt(0)) {
+                // Shortage: received < settled -> Dr Cash Over/Short Expense
+                glLines.push({
+                  mappingKey: GL_MAPPING_KEYS.CASH_OVER_SHORT_VARIANCE,
+                  currencyCode: l.currencyCode,
+                  exRate: l.rate,
+                  debitAmount: l.difference.abs(),
+                  description: `Receipt Shortage Variance (${receipt.receiptVoucherNo})`,
+                });
+              } else {
+                // Overage: received > settled -> Cr Cash Over/Short
+                glLines.push({
+                  mappingKey: GL_MAPPING_KEYS.CASH_OVER_SHORT_VARIANCE,
+                  currencyCode: l.currencyCode,
+                  exRate: l.rate,
+                  creditAmount: l.difference,
+                  description: `Receipt Overage Variance (${receipt.receiptVoucherNo})`,
+                });
+              }
+            }
+            if (creditTransit.gt(0)) {
+              glLines.push({
+                mappingKey: GL_MAPPING_KEYS.CASH_IN_TRANSIT,
+                currencyCode: l.currencyCode,
+                exRate: l.rate,
+                creditAmount: creditTransit,
+                description: `Clear Cash in Transit for ${resolvedSettlement?.docNo || receipt.docNo}`,
+              });
+            }
+          } else if (l.receiptAmount.gt(0)) {
+            glLines.push({
+              mappingKey: GL_MAPPING_KEYS.OUTLET_CASH_CLEARING,
+              currencyCode: l.currencyCode,
+              exRate: l.rate,
+              creditAmount: l.receiptAmount,
+              description: `Direct Vault Deposit Clearing (${receipt.receiptVoucherNo})`,
+            });
+          }
+        }
+        if (glLines.length >= 2) {
+          await this.glAccounting.postJournalEntry({
+            postingDate: receipt.receiptDate,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId!,
+            sourceEntityType: 'cash_collection_receipt',
+            sourceEntityId: receipt.id,
+            sourceDocNo: receipt.docNo,
+            memo: `Main Cash Collection Receipt ${receipt.receiptVoucherNo}${resolvedSettlement ? ` (Settlement ${resolvedSettlement.docNo})` : ''}`,
+            userId: user.id,
+            enforceCashGlBalance: isLinkedSettlement,
+            lines: glLines,
+            tx,
+          });
+        }
+      }
+
       if (this.changeLogService) {
-        await this.changeLogService.logAction({
-          action: 'POST',
-          tableName: 'CashCollectionReceipt',
-          recordId: receipt.id,
-          recordCode: receipt.receiptVoucherNo,
-          newValues: receipt,
-          description: `Posted Main Cash Collection Receipt ${receipt.receiptVoucherNo}`,
-          actor: user,
-          tx,
-        });
+        if (isDraft) {
+          await this.changeLogService.logCreate({
+            tableName: 'CashCollectionReceipt',
+            recordId: receipt.id,
+            recordCode: receipt.receiptVoucherNo,
+            newValues: receipt,
+            description: `Saved Draft Main Cash Collection Receipt ${receipt.receiptVoucherNo}`,
+            actor: user,
+            tx,
+          });
+        } else {
+          await this.changeLogService.logAction({
+            action: 'POST',
+            tableName: 'CashCollectionReceipt',
+            recordId: receipt.id,
+            recordCode: receipt.receiptVoucherNo,
+            newValues: receipt,
+            description: `Posted Main Cash Collection Receipt ${receipt.receiptVoucherNo}`,
+            actor: user,
+            tx,
+          });
+        }
       }
 
       await this.auditService.log({
         entityType: 'cash_collection_receipt',
         entityId: receipt.id,
         docNo: receipt.docNo,
-        action: 'POST_RECEIPT',
-        step: `Posted Main Cash Collection Receipt ${receipt.receiptVoucherNo} (Variance: ${toNumber(totalDiffBase)} ${baseInfo.code})`,
+        action: isDraft ? 'SAVE_DRAFT' : 'POST_RECEIPT',
+        step: `${isDraft ? 'Saved Draft' : 'Posted'} Main Cash Collection Receipt ${receipt.receiptVoucherNo} (Variance: ${toNumber(totalDiffBase)} ${baseInfo.code})`,
         toStatus: receipt.postedStatus,
         performedById: user.id,
         performedByName: user.fullName,
@@ -3415,10 +4020,25 @@ export class CashDepositService {
       outletId: dto.outletId,
     });
     const cur = await this.getCurrencyByCode(dto.transactionCurrency);
-    const { baseCurrency, baseAmount } = await this.fxResolver.convertToBase(dto.amount, cur.code);
+    const { baseCurrency, baseAmount, rate: fxRate } = await this.fxResolver.convertToBase(dto.amount, cur.code);
     const resolvedPayeeType =
       dto.payeeType ||
       (String(dto.cashAdvanceType || '').toLowerCase().includes('employee') ? 'Employee' : 'Vendor');
+    const isDraft = dto.approvalStatus === 'Draft';
+
+    // Pre-check live Main Cashier Vault Balance in Hand (for new non-Draft payments when GL engine is active)
+    let liveVaultAvailable: Decimal | null = null;
+    if (!editId && !isDraft && this.glAccounting) {
+      const liveBal = await this.getBalanceInHand(user, {
+        currency: cur.code,
+        companyId: scope.companyId,
+        floatAccountId: dto.floatAccountId,
+        cashierLevel: 'Main Cashier',
+        cashierId: dto.cashierId || undefined,
+        cashierName: dto.cashierName || undefined,
+      });
+      liveVaultAvailable = toDecimal(liveBal.balanceInHand ?? 0);
+    }
 
     const savedId = await this.prisma.$transaction(async (tx) => {
       let floatAcc = dto.floatAccountId
@@ -3435,32 +4055,70 @@ export class CashDepositService {
         floatAcc = currencyFloat;
       }
 
+      const deductAmt = toPrismaDecimal(dto.amount);
+      const deductDec = toDecimal(dto.amount);
       let balanceAfter = toDecimal(floatAcc?.currentBalance ?? 0);
-      if (!editId && floatAcc) {
-        const deductAmt = toPrismaDecimal(dto.amount);
-        const debited = await tx.floatAccount.updateMany({
-          where: { id: floatAcc.id, currentBalance: { gte: deductAmt } },
-          data: { currentBalance: { decrement: deductAmt }, updateUserId: user.id },
-        });
-        if (debited.count === 0) {
-          throw new BadRequestException(
-            `Insufficient vault float balance in "${floatAcc.name}". Available: ${toNumber(balanceAfter)}.`,
-          );
+      let openingFloatFallback = new Decimal(0);
+
+      if (!editId && !isDraft) {
+        if (floatAcc) {
+          const floatCurDec = toDecimal(floatAcc.currentBalance);
+          openingFloatFallback = floatCurDec;
+          if (floatCurDec.gte(deductDec)) {
+            const debited = await tx.floatAccount.updateMany({
+              where: { id: floatAcc.id, currentBalance: { gte: deductAmt } },
+              data: { currentBalance: { decrement: deductAmt }, updateUserId: user.id },
+            });
+            if (debited.count === 0) {
+              throw new BadRequestException(
+                `Insufficient vault float balance in "${floatAcc.name}". Available: ${toNumber(balanceAfter)}.`,
+              );
+            }
+            const updatedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
+            balanceAfter =
+              liveVaultAvailable !== null
+                ? Decimal.max(0, liveVaultAvailable.minus(deductDec))
+                : toDecimal(updatedFloat?.currentBalance ?? 0);
+            if (this.changeLogService && updatedFloat) {
+              await this.changeLogService.logUpdate({
+                tableName: 'FloatAccount',
+                recordId: floatAcc.id,
+                recordCode: floatAcc.code,
+                oldValues: floatAcc,
+                newValues: updatedFloat,
+                description: `Deducted ${cur.code} ${dto.amount} for Main Cashier Payment`,
+                actor: user,
+                tx,
+              });
+            }
+          } else if (liveVaultAvailable !== null && liveVaultAvailable.plus(0.009).gte(deductDec)) {
+            // Funded from Main Cashier Vault collections received via Main Cash Collection Receipts
+            if (floatCurDec.gt(0)) {
+              await tx.floatAccount.updateMany({
+                where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(floatCurDec) } },
+                data: { currentBalance: { decrement: toPrismaDecimal(floatCurDec) }, updateUserId: user.id },
+              });
+            }
+            balanceAfter = Decimal.max(0, liveVaultAvailable.minus(deductDec));
+          } else {
+            const availDisplay =
+              liveVaultAvailable !== null
+                ? toNumber(Decimal.max(floatCurDec, liveVaultAvailable))
+                : toNumber(floatCurDec);
+            throw new BadRequestException(
+              `Insufficient Main Cashier vault balance in "${floatAcc.name}" for ${cur.code}. Available: ${availDisplay.toFixed(2)}, Requested: ${Number(dto.amount).toFixed(2)}.`,
+            );
+          }
+        } else if (liveVaultAvailable !== null) {
+          if (liveVaultAvailable.plus(0.009).lt(deductDec)) {
+            throw new BadRequestException(
+              `Insufficient Main Cashier Balance in Hand for ${cur.code}. Available: ${toNumber(liveVaultAvailable).toFixed(2)}, Requested: ${Number(dto.amount).toFixed(2)}.`,
+            );
+          }
+          balanceAfter = Decimal.max(0, liveVaultAvailable.minus(deductDec));
         }
-        const updatedFloat = await tx.floatAccount.findUnique({ where: { id: floatAcc.id } });
-        balanceAfter = toDecimal(updatedFloat?.currentBalance ?? 0);
-        if (this.changeLogService && updatedFloat) {
-          await this.changeLogService.logUpdate({
-            tableName: 'FloatAccount',
-            recordId: floatAcc.id,
-            recordCode: floatAcc.code,
-            oldValues: floatAcc,
-            newValues: updatedFloat,
-            description: `Deducted ${cur.code} ${dto.amount} for Main Cashier Payment`,
-            actor: user,
-            tx,
-          });
-        }
+      } else if (!editId) {
+        balanceAfter = liveVaultAvailable ?? toDecimal(floatAcc?.currentBalance ?? 0);
       }
 
       if (editId) {
@@ -3479,44 +4137,50 @@ export class CashDepositService {
         }
         const oldFloatId = oldMainPay.floatAccountId ?? null;
         const newFloatId = floatAcc?.id ?? null;
-        if (oldFloatId && oldFloatId !== newFloatId) {
-          await tx.floatAccount.update({
-            where: { id: oldFloatId },
-            data: { currentBalance: { increment: toPrismaDecimal(oldMainPay.amount) }, updateUserId: user.id },
-          });
-          if (floatAcc) {
+        const wasPriorDeducted =
+          !this.glAccounting || !['Draft', 'Rejected', 'Cancelled'].includes(oldMainPay.approvalStatus);
+        if (!isDraft || !this.glAccounting) {
+          if (oldFloatId && oldFloatId !== newFloatId) {
+            if (wasPriorDeducted) {
+              await tx.floatAccount.update({
+                where: { id: oldFloatId },
+                data: { currentBalance: { increment: toPrismaDecimal(oldMainPay.amount) }, updateUserId: user.id },
+              });
+            }
+            if (floatAcc) {
+              const debited = await tx.floatAccount.updateMany({
+                where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(dto.amount) } },
+                data: { currentBalance: { decrement: toPrismaDecimal(dto.amount) }, updateUserId: user.id },
+              });
+              if (debited.count === 0 && !this.glAccounting) {
+                throw new BadRequestException(`Insufficient vault float balance in "${floatAcc.name}".`);
+              }
+            }
+          } else if ((!oldFloatId || !wasPriorDeducted) && floatAcc) {
             const debited = await tx.floatAccount.updateMany({
               where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(dto.amount) } },
               data: { currentBalance: { decrement: toPrismaDecimal(dto.amount) }, updateUserId: user.id },
             });
-            if (debited.count === 0) {
+            if (debited.count === 0 && !this.glAccounting) {
               throw new BadRequestException(`Insufficient vault float balance in "${floatAcc.name}".`);
             }
-          }
-        } else if (!oldFloatId && floatAcc) {
-          const debited = await tx.floatAccount.updateMany({
-            where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(dto.amount) } },
-            data: { currentBalance: { decrement: toPrismaDecimal(dto.amount) }, updateUserId: user.id },
-          });
-          if (debited.count === 0) {
-            throw new BadRequestException(`Insufficient vault float balance in "${floatAcc.name}".`);
-          }
-        } else if (floatAcc) {
-          const delta = toDecimal(dto.amount).minus(toDecimal(oldMainPay.amount));
-          if (!delta.eq(0)) {
-            if (delta.gt(0)) {
-              const debited = await tx.floatAccount.updateMany({
-                where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(delta) } },
-                data: { currentBalance: { decrement: toPrismaDecimal(delta) }, updateUserId: user.id },
-              });
-              if (debited.count === 0) {
-                throw new BadRequestException(`Insufficient vault float balance for increased payment amount.`);
+          } else if (floatAcc) {
+            const delta = toDecimal(dto.amount).minus(toDecimal(oldMainPay.amount));
+            if (!delta.eq(0)) {
+              if (delta.gt(0)) {
+                const debited = await tx.floatAccount.updateMany({
+                  where: { id: floatAcc.id, currentBalance: { gte: toPrismaDecimal(delta) } },
+                  data: { currentBalance: { decrement: toPrismaDecimal(delta) }, updateUserId: user.id },
+                });
+                if (debited.count === 0 && !this.glAccounting) {
+                  throw new BadRequestException(`Insufficient vault float balance for increased payment amount.`);
+                }
+              } else {
+                await tx.floatAccount.update({
+                  where: { id: floatAcc.id },
+                  data: { currentBalance: { increment: toPrismaDecimal(delta.abs()) }, updateUserId: user.id },
+                });
               }
-            } else {
-              await tx.floatAccount.update({
-                where: { id: floatAcc.id },
-                data: { currentBalance: { increment: toPrismaDecimal(delta.abs()) }, updateUserId: user.id },
-              });
             }
           }
         }
@@ -3557,6 +4221,59 @@ export class CashDepositService {
             updateUserId: user.id,
           },
         });
+        if (this.glAccounting) {
+          await this.glAccounting.reverseBySource(
+            {
+              sourceEntityType: 'main_cashier_payment',
+              sourceEntityId: updated.id,
+              reason: 'Updated Main Cashier Payment',
+              userId: user.id,
+              postingDate: updated.paymentDate,
+            },
+            tx,
+          );
+          if (!isDraft) {
+            const mainGl = await this.glAccounting.resolveGlAccount(
+              {
+                companyId: scope.companyId,
+                explicitGlAccountId: floatAcc?.glAccountId ?? null,
+                mappingKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
+              },
+              tx,
+            );
+            await this.glAccounting.postJournalEntry({
+              postingDate: updated.paymentDate,
+              companyId: scope.companyId,
+              branchId: scope.branchId,
+              outletId: scope.outletId,
+              sourceEntityType: 'main_cashier_payment',
+              sourceEntityId: updated.id,
+              sourceDocNo: updated.docNo,
+              memo: `Updated Main Cashier Payment ${updated.paymentVoucherNo} — ${updated.vendorName}`,
+              userId: user.id,
+              enforceCashGlBalance: true,
+              lines: [
+                {
+                  mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
+                  currencyCode: cur.code,
+                  exRate: fxRate,
+                  debitAmount: deductDec,
+                  floatAccountId: floatAcc?.id ?? null,
+                  description: `Main Cashier Payout to ${updated.vendorName} (${updated.paymentVoucherNo})`,
+                },
+                {
+                  glAccountId: mainGl.id,
+                  currencyCode: cur.code,
+                  exRate: fxRate,
+                  creditAmount: deductDec,
+                  floatAccountId: floatAcc?.id ?? null,
+                  description: `Vault Cash Disbursed from ${mainGl.code} (${updated.paymentVoucherNo})`,
+                },
+              ],
+              tx,
+            });
+          }
+        }
         if (this.changeLogService && oldMainPay) {
           await this.changeLogService.logUpdate({
             tableName: 'MainCashierPayment',
@@ -3662,6 +4379,53 @@ export class CashDepositService {
           updateUserId: user.id,
         },
       });
+
+      if (!isDraft && this.glAccounting) {
+        const mainGl = await this.glAccounting.resolveGlAccount(
+          {
+            companyId: scope.companyId,
+            explicitGlAccountId: floatAcc?.glAccountId ?? null,
+            mappingKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
+          },
+          tx,
+        );
+        const openingMap = new Map<string, Decimal>();
+        if (openingFloatFallback.gt(0)) {
+          openingMap.set(`${mainGl.id}:${cur.code.toUpperCase()}`, openingFloatFallback);
+        }
+        await this.glAccounting.postJournalEntry({
+          postingDate: created.paymentDate,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          sourceEntityType: 'main_cashier_payment',
+          sourceEntityId: created.id,
+          sourceDocNo: created.docNo,
+          memo: `Main Cashier Payment ${created.paymentVoucherNo} — ${created.vendorName} (${created.cashAdvanceType})`,
+          userId: user.id,
+          enforceCashGlBalance: true,
+          openingFallbackByGlCurrency: openingMap,
+          lines: [
+            {
+              mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
+              currencyCode: cur.code,
+              exRate: fxRate,
+              debitAmount: deductDec,
+              floatAccountId: floatAcc?.id ?? null,
+              description: `Main Cashier Payout to ${created.vendorName} (${created.paymentVoucherNo})`,
+            },
+            {
+              glAccountId: mainGl.id,
+              currencyCode: cur.code,
+              exRate: fxRate,
+              creditAmount: deductDec,
+              floatAccountId: floatAcc?.id ?? null,
+              description: `Vault Cash Disbursed from ${mainGl.code} (${created.paymentVoucherNo})`,
+            },
+          ],
+          tx,
+        });
+      }
 
       if (this.changeLogService) {
         await this.changeLogService.logCreate({
@@ -3808,10 +4572,20 @@ export class CashDepositService {
       throw new BadRequestException('At least one currency settlement row is required.');
     }
 
+    const fromDate = parseDateOnly(dto.fromDate);
+    const toDate = parseDateOnly(dto.toDate);
+    if (toDate.getTime() < fromDate.getTime()) {
+      throw new BadRequestException('To Date cannot be earlier than From Date.');
+    }
+
+    const finalStatus = dto.status === 'Draft' ? 'Draft' : dto.status || 'Submitted';
+    const isDraft = finalStatus === 'Draft';
+
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
     let totalTransferBase = new Decimal(0);
     const preparedLines: Array<{
       currencyId: number;
+      currencyCode: string;
       opening: Decimal;
       collection: Decimal;
       cashOut: Decimal;
@@ -3829,10 +4603,16 @@ export class CashDepositService {
       const cashOut = toDecimal(row.cashOut);
       const closing = roundMoney(opening.plus(collection).minus(cashOut));
       const transfer = toDecimal(row.transferAmount);
+      if (transfer.gt(closing) && closing.gte(0)) {
+        throw new BadRequestException(
+          `Transfer amount (${toNumber(transfer)} ${cur.code}) exceeds computed Closing Balance (${toNumber(closing)} ${cur.code}).`,
+        );
+      }
       const { rate, baseAmount } = await this.fxResolver.convertToBase(transfer, cur.code);
       totalTransferBase = totalTransferBase.plus(baseAmount);
       preparedLines.push({
         currencyId: cur.id,
+        currencyCode: cur.code,
         opening,
         collection,
         cashOut,
@@ -3844,23 +4624,48 @@ export class CashDepositService {
       });
     }
 
-    const finalStatus = dto.status === 'Draft' ? 'Draft' : dto.status || 'Submitted';
+    if (!isDraft && totalTransferBase.lte(0)) {
+      throw new BadRequestException('Main Cashier Settlement transfer amount must be greater than zero.');
+    }
+
+    let resolvedFromCashierId: number | null = dto.fromCashierId || null;
+    if (!resolvedFromCashierId && dto.fromCashier?.trim() && this.prisma.employee?.findFirst) {
+      const emp = await this.prisma.employee.findFirst({
+        where: { name: { equals: dto.fromCashier.trim(), mode: 'insensitive' } },
+        select: { id: true },
+      });
+      resolvedFromCashierId = emp?.id ?? user.employeeId ?? null;
+    }
 
     const savedId = await this.prisma.$transaction(async (tx) => {
       let settlementId = editId;
       let docNo = dto.docNo || '';
+      const postingDate = parseDateOnly(dto.docDate);
 
       if (editId) {
         const oldMainSet = await tx.mainCashierSettlement.findUnique({ where: { id: editId } });
+        if (!oldMainSet) {
+          throw new NotFoundException(`Main Cashier Settlement #${editId} not found.`);
+        }
+        await assertEntityScope(this.prisma, user, oldMainSet);
+        if (
+          oldMainSet.isReconciled ||
+          ['Approved', 'Posted', 'Completed', 'Locked'].includes(oldMainSet.status)
+        ) {
+          throw new ForbiddenException(
+            `Cannot modify Main Cashier Settlement ${oldMainSet.docNo} once status is "${oldMainSet.isReconciled ? 'Reconciled' : oldMainSet.status}".`,
+          );
+        }
         const updated = await tx.mainCashierSettlement.update({
           where: { id: editId },
           data: {
-            docDate: parseDateOnly(dto.docDate),
-            fromDate: parseDateOnly(dto.fromDate),
-            toDate: parseDateOnly(dto.toDate),
+            docDate: postingDate,
+            fromDate,
+            toDate,
             companyId: scope.companyId,
             branchId: scope.branchId,
             outletId: scope.outletId,
+            fromCashierId: resolvedFromCashierId ?? oldMainSet.fromCashierId,
             fromCashierName: dto.fromCashier,
             toBankAccountId: dto.toBankAccountId || null,
             toBankName: dto.toBank,
@@ -3874,6 +4679,18 @@ export class CashDepositService {
         });
         docNo = updated.docNo;
         await tx.mainCashierSettlementLine.deleteMany({ where: { settlementId: editId } });
+        if (this.glAccounting) {
+          await this.glAccounting.reverseBySource(
+            {
+              sourceEntityType: 'main_cashier_settlement',
+              sourceEntityId: editId,
+              reason: 'Updated Main Cashier Settlement',
+              userId: user.id,
+              postingDate,
+            },
+            tx,
+          );
+        }
         if (this.changeLogService && oldMainSet) {
           await this.changeLogService.logUpdate({
             tableName: 'MainCashierSettlement',
@@ -3897,12 +4714,13 @@ export class CashDepositService {
         const created = await tx.mainCashierSettlement.create({
           data: {
             docNo,
-            docDate: parseDateOnly(dto.docDate),
-            fromDate: parseDateOnly(dto.fromDate),
-            toDate: parseDateOnly(dto.toDate),
+            docDate: postingDate,
+            fromDate,
+            toDate,
             companyId: scope.companyId,
             branchId: scope.branchId,
             outletId: scope.outletId,
+            fromCashierId: resolvedFromCashierId,
             fromCashierName: dto.fromCashier,
             toBankAccountId: dto.toBankAccountId || null,
             toBankName: dto.toBank,
@@ -3943,6 +4761,47 @@ export class CashDepositService {
           denominations: l.denominations,
         })),
       });
+
+      // Standard Accounting Double-Entry GL Posting: Dr Deposit Control Clearing (1030) / Cr Main Cashier Cash (MCASH)
+      if (!isDraft && this.glAccounting) {
+        const glLines = preparedLines
+          .filter((l) => l.transfer.gt(0))
+          .flatMap((l) => [
+            {
+              mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+              currencyCode: l.currencyCode,
+              exRate: l.rate,
+              debitAmount: l.transfer,
+              cashierId: resolvedFromCashierId,
+              bankAccountId: dto.toBankAccountId ?? null,
+              description: `Main Cashier Bank Deposit Clearing (${docNo} -> ${dto.toBank})`,
+            },
+            {
+              mappingKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
+              currencyCode: l.currencyCode,
+              exRate: l.rate,
+              creditAmount: l.transfer,
+              cashierId: resolvedFromCashierId,
+              description: `Main Vault Cash Settled to Bank (${docNo})`,
+            },
+          ]);
+        if (glLines.length >= 2) {
+          await this.glAccounting.postJournalEntry({
+            postingDate,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            sourceEntityType: 'main_cashier_settlement',
+            sourceEntityId: settlementId!,
+            sourceDocNo: docNo,
+            memo: `Main Cashier Settlement ${docNo} (${dto.fromCashier} -> ${dto.toBank})`,
+            userId: user.id,
+            enforceCashGlBalance: true,
+            lines: glLines,
+            tx,
+          });
+        }
+      }
 
       let effectiveSettlementStatus = finalStatus;
       if (finalStatus !== 'Draft' && typeof this.approvalsService?.initiateApproval === 'function') {
@@ -4021,7 +4880,9 @@ export class CashDepositService {
       include: {
         outlet: true,
         cashier: true,
-        bankDepositItems: true,
+        bankDepositItems: {
+          where: { bankDeposit: { status: { notIn: ['Draft', 'Rejected', 'Cancelled'] } } },
+        },
       },
       orderBy: [{ collectionDate: 'asc' }, { id: 'asc' }],
     });
@@ -4143,7 +5004,11 @@ export class CashDepositService {
             branchId: scope.branchId,
             ...(scope.outletId ? { outletId: scope.outletId } : {}),
           },
-          include: { bankDepositItems: true },
+          include: {
+            bankDepositItems: {
+              where: { bankDeposit: { status: { notIn: ['Draft', 'Rejected', 'Cancelled'] } } },
+            },
+          },
         })
         : [];
 
@@ -4258,7 +5123,10 @@ export class CashDepositService {
     const createdId = await this.prisma.$transaction(async (tx) => {
       if (linkedDeposits.length > 0 && typeof tx.outletBankDepositItem?.findMany === 'function') {
         const existingTxItems = await tx.outletBankDepositItem.findMany({
-          where: { cashDepositId: { in: linkedDeposits.map((d) => d.id) } },
+          where: {
+            cashDepositId: { in: linkedDeposits.map((d) => d.id) },
+            bankDeposit: { status: { notIn: ['Draft', 'Rejected', 'Cancelled'] } },
+          },
           select: { cashDepositId: true, settledAmount: true },
         });
         const settledByDep = new Map<number, Decimal>();
@@ -4329,7 +5197,7 @@ export class CashDepositService {
       }
 
       let bankDepTriggeredApproval = false;
-      if (typeof this.approvalsService?.initiateApproval === 'function') {
+      if (!isDraft && typeof this.approvalsService?.initiateApproval === 'function') {
         const { baseCurrency: bdBaseCur, baseAmount: bdBaseAmt } = await this.fxResolver.convertToBase(
           toNumber(totalSettledAmt),
           cur.code,
@@ -4380,7 +5248,7 @@ export class CashDepositService {
             };
           }),
         });
-        if (isBank && !bankDepTriggeredApproval && fullySettledIds.length > 0) {
+        if (!isDraft && isBank && !bankDepTriggeredApproval && fullySettledIds.length > 0) {
           const postedResult = await tx.cashDeposit.updateMany({
             where: {
               id: { in: fullySettledIds },
@@ -4411,7 +5279,73 @@ export class CashDepositService {
         }
       }
 
-      if (isBank && scope.outletId) {
+      // Standard Accounting Double-Entry GL Posting for Bank Deposit or Carry Forward (skip Draft)
+      if (!isDraft && this.glAccounting) {
+        const bankAccRec = dto.bankAccountId && tx.bankAccount?.findUnique
+          ? await tx.bankAccount.findUnique({ where: { id: dto.bankAccountId } })
+          : null;
+        const postedJe = await this.glAccounting.postJournalEntry({
+          postingDate: bankDep.depositDate,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          sourceEntityType: 'outlet_bank_deposit',
+          sourceEntityId: bankDep.id,
+          sourceDocNo: bankDep.docNo,
+          memo: `${status} ${bankDep.docNo} (${depositAccountName})`,
+          userId: user.id,
+          enforceCashGlBalance: !isBank,
+          lines: isBank
+            ? [
+                {
+                  glAccountId: bankAccRec?.glAccountId ?? null,
+                  mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+                  currencyCode: cur.code,
+                  debitAmount: totalAmount,
+                  bankAccountId: dto.bankAccountId ?? null,
+                  description: `Bank Deposit to ${depositAccountName} (Ref: ${bankRefNo})`,
+                },
+                {
+                  mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+                  currencyCode: cur.code,
+                  creditAmount: totalAmount,
+                  bankAccountId: dto.bankAccountId ?? null,
+                  description: `Clear Deposit Control for Bank Settlement ${bankDep.docNo}`,
+                },
+              ]
+            : [
+                {
+                  mappingKey: GL_MAPPING_KEYS.NEXT_DAY_VAULT_FLOAT,
+                  currencyCode: cur.code,
+                  debitAmount: totalAmount,
+                  description: `Carry Forward Next Day Opening Vault (${bankDep.docNo})`,
+                },
+                {
+                  mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+                  currencyCode: cur.code,
+                  creditAmount: totalAmount,
+                  description: `Outlet Cash Carried Forward (${bankDep.docNo})`,
+                },
+              ],
+          tx,
+        });
+        if (postedJe?.lines?.length) {
+          await tx.outletBankDeposit.update({
+            where: { id: bankDep.id },
+            data: {
+              glAccounting: postedJe.lines.map((l) => ({
+                account: l.account,
+                type: l.type,
+                amount: l.amount,
+                currency: l.currency,
+                entryNo: postedJe.entry.entryNo,
+              })) as Prisma.InputJsonValue,
+            },
+          });
+        }
+      }
+
+      if (!isDraft && isBank && scope.outletId) {
         const brecSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
         const brec = await tx.bankReconciliation.create({
           data: {
@@ -4449,9 +5383,9 @@ export class CashDepositService {
         entityType: 'outlet_bank_deposit',
         entityId: bankDep.id,
         docNo: bankDep.docNo,
-        action: isBank ? 'BANK_DEPOSIT' : 'CARRY_FORWARD',
-        step: `Posted ${status} (${cur.code} ${toNumber(totalAmount)})`,
-        toStatus: status,
+        action: isDraft ? 'SAVE_DRAFT' : isBank ? 'BANK_DEPOSIT' : 'CARRY_FORWARD',
+        step: `${isDraft ? 'Saved Draft' : 'Posted'} ${status} (${cur.code} ${toNumber(totalAmount)})`,
+        toStatus: bankDepTriggeredApproval ? 'Pending Approval' : status,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -4819,7 +5753,7 @@ export class CashDepositService {
       where as Record<string, unknown>,
       scope,
       { companyId: query?.companyId },
-      { includeBranch: true },
+      { includeBranch: true, includeOutlet: false },
     );
     if (query?.search) {
       where.OR = [
@@ -5164,49 +6098,147 @@ export class CashDepositService {
         })),
       });
 
-      // Atomically mark source payments reimbursed & replenish float account when finalized (skip when saved as Draft)
+      // Atomically mark source payments reimbursed, replenish float account, & post Double-Entry GL (skip when saved as Draft)
       if (!isDraft) {
-      for (const i of preparedItems) {
-        if (i.sourceTable === 'cashier_payment') {
-          const upd = await tx.cashierPayment.updateMany({
-            where: { id: i.sourcePaymentId, isReimbursed: false },
-            data: {
-              isReimbursed: true,
-              reimbursedAmount: toPrismaDecimal(i.settleAmount),
-              reimbursementId: reimb.id,
-              approvalStatus: 'Reimbursed',
-              updateUserId: user.id,
-            },
-          });
-          if (upd.count === 0) {
-            throw new BadRequestException(`Duplicate reimbursement blocked for ${i.paymentDocNo}.`);
+        const glLines: Array<{
+          glAccountId?: number | null;
+          mappingKey?: GlMappingKey;
+          currencyCode: string;
+          debitAmount?: Decimal;
+          creditAmount?: Decimal;
+          floatAccountId?: number | null;
+          bankAccountId?: number | null;
+          description: string;
+        }> = [];
+        for (const i of preparedItems) {
+          if (i.sourceTable === 'cashier_payment') {
+            const upd = await tx.cashierPayment.updateMany({
+              where: { id: i.sourcePaymentId, isReimbursed: false },
+              data: {
+                isReimbursed: true,
+                reimbursedAmount: toPrismaDecimal(i.settleAmount),
+                reimbursementId: reimb.id,
+                approvalStatus: 'Reimbursed',
+                updateUserId: user.id,
+              },
+            });
+            if (upd.count === 0) {
+              throw new BadRequestException(`Duplicate reimbursement blocked for ${i.paymentDocNo}.`);
+            }
+          } else if (i.sourceTable === 'main_cashier_payment') {
+            const upd = await tx.mainCashierPayment.updateMany({
+              where: { id: i.sourcePaymentId, isReimbursed: false },
+              data: {
+                isReimbursed: true,
+                reimbursedAmount: toPrismaDecimal(i.settleAmount),
+                reimbursementId: reimb.id,
+                approvalStatus: 'Reimbursed',
+                updateUserId: user.id,
+              },
+            });
+            if (upd.count === 0) {
+              throw new BadRequestException(`Duplicate reimbursement blocked for ${i.paymentDocNo}.`);
+            }
           }
-        } else if (i.sourceTable === 'main_cashier_payment') {
-          const upd = await tx.mainCashierPayment.updateMany({
-            where: { id: i.sourcePaymentId, isReimbursed: false },
-            data: {
-              isReimbursed: true,
-              reimbursedAmount: toPrismaDecimal(i.settleAmount),
-              reimbursementId: reimb.id,
-              approvalStatus: 'Reimbursed',
-              updateUserId: user.id,
-            },
-          });
-          if (upd.count === 0) {
-            throw new BadRequestException(`Duplicate reimbursement blocked for ${i.paymentDocNo}.`);
+
+          let floatGlAccountId: number | null = null;
+          if (i.floatAccountId) {
+            const existingFloat = tx.floatAccount?.findUnique
+              ? await tx.floatAccount.findUnique({ where: { id: i.floatAccountId } })
+              : null;
+            floatGlAccountId = existingFloat?.glAccountId ?? null;
+            if (existingFloat) {
+              const baseLim = toDecimal(existingFloat.baseLimit ?? 0);
+              const curBal = toDecimal(existingFloat.currentBalance ?? 0);
+              // Only replenish imprest float capacity up to baseLimit; zero-limit cash drawers track cash via live balance & GL
+              const maxReplenish = baseLim.gt(0) ? Decimal.max(0, baseLim.minus(curBal)) : new Decimal(0);
+              const actualReplenish = Decimal.min(i.settleAmount, maxReplenish);
+              if (actualReplenish.gt(0)) {
+                await tx.floatAccount.update({
+                  where: { id: i.floatAccountId },
+                  data: {
+                    currentBalance: { increment: toPrismaDecimal(actualReplenish) },
+                    updateUserId: user.id,
+                  },
+                });
+              }
+            }
+          }
+
+          if (this.glAccounting && i.settleAmount.gt(0)) {
+            if (i.sourceTable === 'cashier_payment' || i.sourceTable === 'main_cashier_payment') {
+              const targetCashMapping =
+                i.sourceTable === 'main_cashier_payment'
+                  ? GL_MAPPING_KEYS.MAIN_CASHIER_CASH
+                  : GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH;
+              glLines.push(
+                {
+                  glAccountId: floatGlAccountId,
+                  mappingKey: targetCashMapping,
+                  currencyCode: i.currencyCode,
+                  debitAmount: i.settleAmount,
+                  floatAccountId: i.floatAccountId,
+                  description: `Payout Reimbursement Replenishment (${i.paymentDocNo})`,
+                },
+                {
+                  mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+                  currencyCode: i.currencyCode,
+                  creditAmount: i.settleAmount,
+                  bankAccountId: dto.bankAccountId ?? null,
+                  description: `Payout Reimbursement Funded via ${dto.bankAccountName} (${i.paymentDocNo})`,
+                },
+              );
+            } else if (i.sourceTable === 'cashier_settlement') {
+              glLines.push(
+                {
+                  mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+                  currencyCode: i.currencyCode,
+                  debitAmount: i.settleAmount,
+                  bankAccountId: dto.bankAccountId ?? null,
+                  description: `Cashier Settlement Reimbursement (${i.paymentDocNo})`,
+                },
+                {
+                  mappingKey: GL_MAPPING_KEYS.CASH_IN_TRANSIT,
+                  currencyCode: i.currencyCode,
+                  creditAmount: i.settleAmount,
+                  description: `Clear Cash in Transit via Reimbursement (${i.paymentDocNo})`,
+                },
+              );
+            } else {
+              glLines.push(
+                {
+                  mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+                  currencyCode: i.currencyCode,
+                  debitAmount: i.settleAmount,
+                  bankAccountId: dto.bankAccountId ?? null,
+                  description: `Main Settlement Reimbursement (${i.paymentDocNo})`,
+                },
+                {
+                  mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+                  currencyCode: i.currencyCode,
+                  creditAmount: i.settleAmount,
+                  description: `Clear Deposit Control via Reimbursement (${i.paymentDocNo})`,
+                },
+              );
+            }
           }
         }
 
-        if (i.floatAccountId) {
-          await tx.floatAccount.update({
-            where: { id: i.floatAccountId },
-            data: {
-              currentBalance: { increment: toPrismaDecimal(i.settleAmount) },
-              updateUserId: user.id,
-            },
+        if (this.glAccounting && glLines.length >= 2) {
+          await this.glAccounting.postJournalEntry({
+            postingDate: reimb.docDate,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            sourceEntityType: 'cashier_payout_reimbursement',
+            sourceEntityId: reimb.id,
+            sourceDocNo: reimb.docNo,
+            memo: `Cashier Payout Reimbursement ${reimb.docNo} (${preparedItems.length} item(s) via ${dto.bankAccountName})`,
+            userId: user.id,
+            enforceCashGlBalance: false,
+            lines: glLines,
+            tx,
           });
         }
-      }
       }
 
       if (this.changeLogService) {
@@ -5224,9 +6256,9 @@ export class CashDepositService {
         entityType: 'cashier_payout_reimbursement',
         entityId: reimb.id,
         docNo: reimb.docNo,
-        action: 'REIMBURSE',
-        step: `Reimbursed ${preparedItems.length} document(s) to ${dto.bankAccountName} (${baseInfo.code} ${toNumber(totalSettledBase)})`,
-        toStatus: 'Completed',
+        action: isDraft ? 'SAVE_DRAFT' : 'REIMBURSE',
+        step: `${isDraft ? 'Saved Draft' : 'Reimbursed'} ${preparedItems.length} document(s) to ${dto.bankAccountName} (${baseInfo.code} ${toNumber(totalSettledBase)})`,
+        toStatus: isDraft ? 'Draft' : 'Completed',
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -5260,22 +6292,24 @@ export class CashDepositService {
     };
     const prWhere: Prisma.CashierPayoutReimbursementWhereInput = {
       isReconciled: false,
+      status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
       ...(hasDate ? { docDate: dateFilter } : {}),
     };
     const srWhere: Prisma.SalesReconciliationWhereInput = {
       isDepositReconciled: false,
-      status: { notIn: ['Cancelled', 'Reversed'] },
+      status: { notIn: ['Draft', 'Cancelled', 'Reversed'] },
       totalCollectionBase: { gt: 0 },
       ...(hasDate ? { docDate: dateFilter } : {}),
     };
     const obdWhere: Prisma.OutletBankDepositWhereInput = {
       isReconciled: false,
       processFlowDecision: 'bank',
+      status: { notIn: ['Draft', 'Pending Approval', 'Rejected', 'Cancelled'] },
       ...(hasDate ? { depositDate: dateFilter } : {}),
     };
 
     applyEntityScopeToWhere(mcsWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeOutlet: true });
-    applyEntityScopeToWhere(prWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeBranch: true });
+    applyEntityScopeToWhere(prWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeBranch: true, includeOutlet: false });
     applyEntityScopeToWhere(srWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeOutlet: true });
     applyEntityScopeToWhere(obdWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeBranch: true, allowNullOutlet: true });
 
@@ -5302,8 +6336,18 @@ export class CashDepositService {
     ]);
 
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+    const baseCodeUpper = String(baseInfo.code || '').toUpperCase();
 
-    const receive = [
+    const toBaseNum = async (amount: number, currencyCode: string) => {
+      const code = String(currencyCode || baseCodeUpper).toUpperCase();
+      if (code === baseCodeUpper || typeof this.fxResolver?.convertToBase !== 'function') {
+        return toNumber(roundMoney(toDecimal(amount)));
+      }
+      const conv = await this.fxResolver.convertToBase(amount, code);
+      return toNumber(roundMoney(conv.baseAmount));
+    };
+
+    const receiveRaw = [
       ...mainSettlements.map((s) => ({
         key: `cashier_deposit:${s.id}`,
         side: 'receive' as const,
@@ -5345,7 +6389,14 @@ export class CashDepositService {
       })),
     ].sort((a, b) => String(b.documentDate || '').localeCompare(String(a.documentDate || '')));
 
-    const pay = outletBankDeps
+    const receive = await Promise.all(
+      receiveRaw.map(async (item) => ({
+        ...item,
+        amountBase: await toBaseNum(item.amount, item.currencyCode),
+      })),
+    );
+
+    const payRaw = outletBankDeps
       .map((d) => ({
         key: `outlet_bank_settlement:${d.id}`,
         side: 'pay' as const,
@@ -5361,6 +6412,13 @@ export class CashDepositService {
       }))
       .sort((a, b) => String(b.documentDate || '').localeCompare(String(a.documentDate || '')));
 
+    const pay = await Promise.all(
+      payRaw.map(async (item) => ({
+        ...item,
+        amountBase: await toBaseNum(item.amount, item.currencyCode),
+      })),
+    );
+
     return {
       accountName: query?.accountName || 'Deposit Control Account',
       fromDate: query?.fromDate || '',
@@ -5368,8 +6426,8 @@ export class CashDepositService {
       baseCurrency: baseInfo.code,
       receive,
       pay,
-      totalReceiveAmount: toNumber(receive.reduce((s, x) => s + x.amount, 0)),
-      totalPayAmount: toNumber(pay.reduce((s, x) => s + x.amount, 0)),
+      totalReceiveAmount: toNumber(roundMoney(receive.reduce((s, x) => s.plus(x.amountBase), new Decimal(0)))),
+      totalPayAmount: toNumber(roundMoney(pay.reduce((s, x) => s.plus(x.amountBase), new Decimal(0)))),
     };
   }
 
@@ -5529,12 +6587,21 @@ export class CashDepositService {
         }
       }
 
-      const authTotalReceive = verifiedItems
-        .filter((i) => i.side === 'receive')
-        .reduce((sum, i) => sum.plus(i.amount), new Decimal(0));
-      const authTotalPay = verifiedItems
-        .filter((i) => i.side === 'pay')
-        .reduce((sum, i) => sum.plus(i.amount), new Decimal(0));
+      // Normalize all selected Receive & Pay items to System Base Currency before computing Reconciliation Balance
+      let authTotalReceive = new Decimal(0);
+      let authTotalPay = new Decimal(0);
+      for (const item of verifiedItems) {
+        const curCode = String(item.currencyCode || baseInfo.code).toUpperCase();
+        let amtInBase = item.amount;
+        if (curCode !== String(baseInfo.code || '').toUpperCase() && typeof this.fxResolver?.convertToBase === 'function') {
+          const conv = await this.fxResolver.convertToBase(item.amount, curCode);
+          amtInBase = conv.baseAmount;
+        }
+        if (item.side === 'receive') authTotalReceive = authTotalReceive.plus(amtInBase);
+        else authTotalPay = authTotalPay.plus(amtInBase);
+      }
+      authTotalReceive = roundMoney(authTotalReceive);
+      authTotalPay = roundMoney(authTotalPay);
       const authBalance = roundMoney(authTotalReceive.minus(authTotalPay));
 
       const docNo = await this.numberSeries.allocateNextNumber('FRM-CCD-DCR', {
@@ -5593,9 +6660,9 @@ export class CashDepositService {
         entityType: 'deposit_control_reconciliation',
         entityId: recon.id,
         docNo: recon.docNo,
-        action: 'RECONCILE',
-        step: `Reconciled ${verifiedItems.length} transaction(s) in ${recon.reconciliationAccountName} (Receive: ${toNumber(authTotalReceive)}, Pay: ${toNumber(authTotalPay)}, Balance: ${toNumber(authBalance)})`,
-        toStatus: 'Reconciled',
+        action: isDraft ? 'SAVE_DRAFT' : 'RECONCILE',
+        step: `${isDraft ? 'Saved Draft Reconciliation for' : 'Reconciled'} ${verifiedItems.length} transaction(s) in ${recon.reconciliationAccountName} (Receive: ${toNumber(authTotalReceive)}, Pay: ${toNumber(authTotalPay)}, Balance: ${toNumber(authBalance)})`,
+        toStatus: isDraft ? 'Draft' : 'Reconciled',
         performedById: user.id,
         performedByName: user.fullName,
         remarks: dto.remarks || null,
@@ -5656,5 +6723,94 @@ export class CashDepositService {
         amount: toNumber(i.amount),
       })),
     }));
+  }
+
+  // ============================================================================
+  // STANDARD ACCOUNTING: GL TRIAL BALANCE, JOURNALS & ACCOUNT DETERMINATION
+  // ============================================================================
+
+  async getGlTrialBalance(
+    user: AuthenticatedUser,
+    query?: { companyId?: number; fromDate?: string; toDate?: string },
+  ) {
+    if (!this.glAccounting) {
+      throw new BadRequestException('GL Accounting service is not initialized.');
+    }
+    const scope = await getEffectiveScope(this.prisma, user);
+    const companyId =
+      query?.companyId && (scope.unrestricted || scope.companyIds.includes(query.companyId))
+        ? query.companyId
+        : !scope.unrestricted && scope.companyIds.length === 1
+          ? scope.companyIds[0]
+          : query?.companyId;
+    return this.glAccounting.getTrialBalance({
+      companyId,
+      fromDate: query?.fromDate,
+      toDate: query?.toDate,
+    });
+  }
+
+  async listGlJournalEntries(
+    user: AuthenticatedUser,
+    query?: { companyId?: number; sourceEntityType?: string; sourceEntityId?: number; limit?: number },
+  ) {
+    if (!this.glAccounting) return [];
+    const scope = await getEffectiveScope(this.prisma, user);
+    const companyId =
+      query?.companyId && (scope.unrestricted || scope.companyIds.includes(query.companyId))
+        ? query.companyId
+        : !scope.unrestricted && scope.companyIds.length === 1
+          ? scope.companyIds[0]
+          : query?.companyId;
+    return this.glAccounting.listJournalEntries({
+      companyId,
+      sourceEntityType: query?.sourceEntityType,
+      sourceEntityId: query?.sourceEntityId,
+      limit: query?.limit,
+    });
+  }
+
+  async getGlBalance(
+    user: AuthenticatedUser,
+    query?: { companyId?: number; glAccountId?: number; mappingKey?: string; currency?: string },
+  ) {
+    if (!this.glAccounting) {
+      throw new BadRequestException('GL Accounting service is not initialized.');
+    }
+    const scope = await getEffectiveScope(this.prisma, user);
+    const companyId =
+      query?.companyId && (scope.unrestricted || scope.companyIds.includes(query.companyId))
+        ? query.companyId
+        : !scope.unrestricted && scope.companyIds.length === 1
+          ? scope.companyIds[0]
+          : query?.companyId;
+    const account = await this.glAccounting.resolveGlAccount({
+      companyId,
+      explicitGlAccountId: query?.glAccountId ?? null,
+      mappingKey: (query?.mappingKey as GlMappingKey | undefined) || undefined,
+    });
+    return this.glAccounting.getAccountBalance({
+      glAccountId: account.id,
+      companyId,
+      currencyCode: query?.currency,
+    });
+  }
+
+  async listGlMappings(companyId?: number) {
+    if (!this.glAccounting) return [];
+    return this.glAccounting.listMappings(companyId);
+  }
+
+  async upsertGlMapping(user: AuthenticatedUser, dto: UpsertGlMappingDto) {
+    if (!this.glAccounting) {
+      throw new BadRequestException('GL Accounting service is not initialized.');
+    }
+    return this.glAccounting.upsertMapping({
+      companyId: dto.companyId ?? null,
+      mappingKey: dto.mappingKey,
+      glAccountId: dto.glAccountId,
+      description: dto.description,
+      userId: user.id,
+    });
   }
 }
