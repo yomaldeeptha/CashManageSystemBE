@@ -81,7 +81,7 @@ describe('DashboardService', () => {
     const today = new Date('2026-12-01T00:00:00.000Z');
     const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
 
-    // First call = activeCashDeposits, second call = periodDeposits
+    // First call = activeCashDeposits, second call = periodDeposits      
     (prisma.cashDeposit.findMany as jest.Mock)
       .mockResolvedValueOnce([
         {
