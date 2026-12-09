@@ -84,6 +84,13 @@ export class UsersController {
     });
   }
 
+  @Get('users/assignable-entities')
+  @RequirePermission('userManagement', 'read')
+  @ApiOperation({ summary: 'List all companies, branches, outlets, and departments assignable to users' })
+  listAssignableEntities() {
+    return this.usersService.listAssignableEntities();
+  }
+
   @Get('users/:id')
   @RequirePermission('userManagement', 'read')
   @ApiOperation({ summary: 'Get a single user by ID' })

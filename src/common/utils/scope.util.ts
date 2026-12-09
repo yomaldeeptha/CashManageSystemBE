@@ -85,9 +85,12 @@ export async function getEffectiveScope(
     select: { id: true, branchId: true },
   });
 
+  const hasCompanyWideAccess =
+    companySet.size > 0 && directOutletSet.size === 0 && directBranchSet.size === 0;
+
   const allowedOutlets = allOutlets.filter((o) => {
     if (directOutletSet.size === 0 && directBranchSet.size === 0) {
-      return user.roleCode === 'ADM';
+      return hasCompanyWideAccess;
     }
     if (directOutletSet.size > 0) {
       return directOutletSet.has(o.id);
@@ -99,7 +102,12 @@ export async function getEffectiveScope(
   const outletBranchSet = new Set(allowedOutlets.map((o) => o.branchId));
 
   const allowedBranchIds = allBranches
-    .filter((b) => directBranchSet.has(b.id) || outletBranchSet.has(b.id) || (user.roleCode === 'ADM' && directBranchSet.size === 0 && directOutletSet.size === 0))
+    .filter(
+      (b) =>
+        directBranchSet.has(b.id) ||
+        outletBranchSet.has(b.id) ||
+        hasCompanyWideAccess,
+    )
     .map((b) => b.id);
 
   return {

@@ -118,6 +118,62 @@ describe('scope.util', () => {
       expect(scope.outletIds).toEqual([102]);
       expect(scope.branchIds).toEqual([11]);
     });
+
+    it('grants all branches and outlets of permitted companies when non-admin user has company-only permission', async () => {
+      const prisma = {
+        branch: {
+          findMany: jest.fn().mockResolvedValue([
+            { id: 10, companyId: 1 },
+            { id: 11, companyId: 1 },
+          ]),
+        },
+        outlet: {
+          findMany: jest.fn().mockResolvedValue([
+            { id: 101, branchId: 10 },
+            { id: 102, branchId: 11 },
+          ]),
+        },
+      } as unknown as PrismaService;
+
+      const companyUser = makeUser({
+        roleCode: 'CSH',
+        roleName: 'Outlet Cashier',
+        companyIds: [1],
+        branchIds: [],
+        outletIds: [],
+      });
+
+      const scope = await getEffectiveScope(prisma, companyUser);
+      expect(scope).toEqual({
+        unrestricted: false,
+        companyIds: [1],
+        branchIds: [10, 11],
+        outletIds: [101, 102],
+      });
+    });
+
+    it('returns empty scope for non-admin user with no company/branch/outlet permissions', async () => {
+      const prisma = {
+        branch: { findMany: jest.fn().mockResolvedValue([{ id: 10, companyId: 1 }]) },
+        outlet: { findMany: jest.fn().mockResolvedValue([{ id: 101, branchId: 10 }]) },
+      } as unknown as PrismaService;
+
+      const noAccess = makeUser({
+        roleCode: 'CSH',
+        roleName: 'Outlet Cashier',
+        companyIds: [],
+        branchIds: [],
+        outletIds: [],
+      });
+
+      const scope = await getEffectiveScope(prisma, noAccess);
+      expect(scope).toEqual({
+        unrestricted: false,
+        companyIds: [],
+        branchIds: [],
+        outletIds: [],
+      });
+    });
   });
 
   describe('assertEntityScope', () => {

@@ -131,6 +131,49 @@ export class UsersService {
     };
   }
 
+  async listAssignableEntities() {
+    const [companies, branches, outlets, departments] = await Promise.all([
+      this.prisma.company.findMany({ orderBy: { id: 'asc' } }),
+      this.prisma.branch.findMany({ orderBy: { id: 'asc' } }),
+      this.prisma.outlet.findMany({ include: { branch: true }, orderBy: { id: 'asc' } }),
+      this.prisma.department.findMany({ orderBy: { id: 'asc' } }),
+    ]);
+
+    return {
+      companies: companies.map((c) => ({
+        id: c.id,
+        code: c.code,
+        name: c.name,
+        country: c.country,
+        baseCurrency: c.baseCurrencyCode,
+        status: c.isActive ? 'Active' : 'Inactive',
+      })),
+      branches: branches.map((b) => ({
+        id: b.id,
+        companyId: b.companyId,
+        code: b.code,
+        name: b.name,
+        city: b.city,
+        status: b.isActive ? 'Active' : 'Inactive',
+      })),
+      outlets: outlets.map((o) => ({
+        id: o.id,
+        branchId: o.branchId,
+        companyId: o.branch.companyId,
+        code: o.code,
+        name: o.name,
+        branch: o.branch.name,
+        status: o.isActive ? 'Active' : 'Inactive',
+      })),
+      departments: departments.map((d) => ({
+        id: d.id,
+        code: d.code,
+        name: d.name,
+        status: d.isActive ? 'Active' : 'Inactive',
+      })),
+    };
+  }
+
   async findAll(query?: {
     search?: string;
     roleId?: number;
@@ -464,6 +507,42 @@ export class UsersService {
             data: ids.map((companyId) => ({ userId: id, companyId, createUserId: actor.id, updateUserId: actor.id })),
             skipDuplicates: true,
           });
+        }
+        // When company permissions change without explicit branch/outlet arrays, prune any stale branches/outlets
+        // belonging to companies that are no longer permitted.
+        if (dto.selectedBranch === undefined && dto.selectedOutlet === undefined && tx.branch?.findMany) {
+          if (ids.length === 0) {
+            await tx.userBranchAccess.deleteMany({ where: { userId: id } });
+            await tx.userOutletAccess.deleteMany({ where: { userId: id } });
+          } else {
+            const validBranches = await tx.branch.findMany({
+              where: { companyId: { in: ids } },
+              select: { id: true },
+            });
+            const validBranchIds = validBranches.map((b) => b.id);
+            await tx.userBranchAccess.deleteMany({
+              where: {
+                userId: id,
+                ...(validBranchIds.length > 0 ? { branchId: { notIn: validBranchIds } } : {}),
+              },
+            });
+            if (tx.outlet?.findMany) {
+              const validOutlets =
+                validBranchIds.length > 0
+                  ? await tx.outlet.findMany({
+                      where: { branchId: { in: validBranchIds } },
+                      select: { id: true },
+                    })
+                  : [];
+              const validOutletIds = validOutlets.map((o) => o.id);
+              await tx.userOutletAccess.deleteMany({
+                where: {
+                  userId: id,
+                  ...(validOutletIds.length > 0 ? { outletId: { notIn: validOutletIds } } : {}),
+                },
+              });
+            }
+          }
         }
       }
       if (dto.selectedBranch !== undefined) {

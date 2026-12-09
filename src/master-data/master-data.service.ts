@@ -288,6 +288,7 @@ export class MasterDataService {
           empNo: e.empNo,
           name: e.name,
           jobRole: e.jobRole?.name || '',
+          jobRoleCode: e.jobRole?.code || '',
           department: e.department.name,
           designation: e.designation,
           email: e.email || '',
