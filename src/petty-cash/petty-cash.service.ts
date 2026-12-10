@@ -11,6 +11,11 @@ import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { ApprovalsService } from '../approvals/approvals.service';
+import {
+  resolveApprovalStatusMap,
+  resolveSingleApprovalStatus,
+  ResolvedApprovalMeta,
+} from '../approvals/approval-status.util';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ExchangeRateResolverService } from '../common/services/exchange-rate-resolver.service';
 import { NumberSeriesGeneratorService } from '../common/services/number-series-generator.service';
@@ -125,10 +130,15 @@ export class PettyCashService {
     preloaded?: {
       attachments?: Array<{ id: number; fileName: string; fileSizeLabel: string; docType: string; remark: string | null; createdAt: Date }>;
       logs?: Array<{ step: string; performedByName: string; createdAt: Date; toStatus: string | null; action: string }>;
+      approvalMeta?: ResolvedApprovalMeta;
     },
   ) {
-    const [attachments, logs] = preloaded
-      ? [preloaded.attachments || [], preloaded.logs || []]
+    const [attachments, logs, approvalMeta] = preloaded
+      ? [
+        preloaded.attachments || [],
+        preloaded.logs || [],
+        preloaded.approvalMeta || (await resolveSingleApprovalStatus(this.prisma, 'petty_cash_request', r.id)),
+      ]
       : await Promise.all([
         this.prisma.documentAttachment.findMany({
           where: { entityType: 'petty_cash_request', entityId: r.id },
@@ -138,6 +148,7 @@ export class PettyCashService {
           where: { entityType: 'petty_cash_request', entityId: r.id },
           orderBy: { createdAt: 'asc' },
         }),
+        resolveSingleApprovalStatus(this.prisma, 'petty_cash_request', r.id),
       ]);
 
     const existingBudget = budgetMap.get(r.departmentId);
@@ -205,6 +216,9 @@ export class PettyCashService {
       purpose: r.purpose,
       remark: r.remark || '',
       status: r.status,
+      approvalStatus: approvalMeta.approvalStatus,
+      approvalInstanceId: approvalMeta.approvalInstanceId,
+      approvalStageName: approvalMeta.approvalStageName,
       budget: {
         configured: Boolean(existingBudget),
         total: deptBudget.monthlyLimit,
@@ -302,7 +316,7 @@ export class PettyCashService {
     );
 
     const ids = rows.map((r) => r.id);
-    const [allAttachments, allLogs] =
+    const [allAttachments, allLogs, approvalMap] =
       ids.length > 0
         ? await Promise.all([
           this.prisma.documentAttachment.findMany({
@@ -313,8 +327,9 @@ export class PettyCashService {
             where: { entityType: 'petty_cash_request', entityId: { in: ids } },
             orderBy: { createdAt: 'asc' },
           }),
+          resolveApprovalStatusMap(this.prisma, 'petty_cash_request', ids),
         ])
-        : [[], []];
+        : [[], [], new Map<number, ResolvedApprovalMeta>()];
 
     const attById = new Map<number, typeof allAttachments>();
     for (const a of allAttachments) {
@@ -334,6 +349,7 @@ export class PettyCashService {
         this.serializeRequest(r, budgetMap, {
           attachments: attById.get(r.id) || [],
           logs: logById.get(r.id) || [],
+          approvalMeta: approvalMap.get(r.id),
         }),
       ),
     );
@@ -851,8 +867,15 @@ export class PettyCashService {
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'petty_cash_advance_payment',
+      rows.map((a) => a.id),
+    );
+
     const mapped = rows.map((a) => {
       const settlementCategory = this.computeAdvanceSettlementCategory(a);
+      const meta = approvalMap.get(a.id);
       return {
         id: a.id,
         docNo: a.docNo,
@@ -891,6 +914,9 @@ export class PettyCashService {
         settledStatus: a.settledStatus,
         settlementCategory,
         status: a.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
       };
     });
 
@@ -1205,7 +1231,14 @@ export class PettyCashService {
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'petty_cash_bill',
+      rows.map((b) => b.id),
+    );
+
     return rows.map((b) => {
+      const meta = approvalMap.get(b.id);
       const linkedRet = b.returns?.[0] || null;
       const totalBillAmount = toNumber(b.totalBillAmount);
       const totalAdvanceBalance = toNumber(b.totalAdvanceBalance);
@@ -1257,6 +1290,9 @@ export class PettyCashService {
         approverAction: b.approverAction,
         approverRemark: b.approverRemark || '',
         status: b.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
         linkedReturn: linkedRet
           ? {
             id: linkedRet.id,
@@ -2065,38 +2101,50 @@ export class PettyCashService {
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((r) => ({
-      id: r.id,
-      docNo: r.docNo,
-      docDate: formatIsoDate(r.docDate),
-      requestId: r.requestId ?? null,
-      advanceId: r.advanceId ?? null,
-      billSubmissionId: r.billSubmissionId ?? null,
-      pettyCashRequestNo: r.request?.requestId || '-',
-      pettyCashVoucherNo: r.advance?.docNo || '-',
-      billSubmissionNo: r.billSubmission?.docNo || '-',
-      companyId: r.companyId,
-      company: r.company.name,
-      branchId: r.branchId,
-      branch: r.branch.name,
-      outletId: r.outletId ?? null,
-      outlet: r.outlet?.name || '',
-      departmentId: r.departmentId ?? null,
-      department: r.departmentName,
-      requester: r.requesterName,
-      employeeNo: r.employeeNo,
-      receivedBy: r.receivedByName,
-      advanceAmount: toNumber(r.advanceAmount),
-      settledAmount: toNumber(r.settledAmount),
-      balance: toNumber(r.balance),
-      receiptType: r.receiptType,
-      bankOrCash: r.bankOrCashAccount,
-      returnAmount: toNumber(r.returnAmount),
-      currency: r.currency.code,
-      amountInWords: r.amountInWords || '',
-      narration: r.narration || '',
-      status: r.status,
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'petty_cash_return',
+      rows.map((r) => r.id),
+    );
+
+    return rows.map((r) => {
+      const meta = approvalMap.get(r.id);
+      return {
+        id: r.id,
+        docNo: r.docNo,
+        docDate: formatIsoDate(r.docDate),
+        requestId: r.requestId ?? null,
+        advanceId: r.advanceId ?? null,
+        billSubmissionId: r.billSubmissionId ?? null,
+        pettyCashRequestNo: r.request?.requestId || '-',
+        pettyCashVoucherNo: r.advance?.docNo || '-',
+        billSubmissionNo: r.billSubmission?.docNo || '-',
+        companyId: r.companyId,
+        company: r.company.name,
+        branchId: r.branchId,
+        branch: r.branch.name,
+        outletId: r.outletId ?? null,
+        outlet: r.outlet?.name || '',
+        departmentId: r.departmentId ?? null,
+        department: r.departmentName,
+        requester: r.requesterName,
+        employeeNo: r.employeeNo,
+        receivedBy: r.receivedByName,
+        advanceAmount: toNumber(r.advanceAmount),
+        settledAmount: toNumber(r.settledAmount),
+        balance: toNumber(r.balance),
+        receiptType: r.receiptType,
+        bankOrCash: r.bankOrCashAccount,
+        returnAmount: toNumber(r.returnAmount),
+        currency: r.currency.code,
+        amountInWords: r.amountInWords || '',
+        narration: r.narration || '',
+        status: r.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+      };
+    });
   }
 
   async createReturn(user: AuthenticatedUser, dto: CreatePettyCashReturnDto) {
@@ -2365,40 +2413,52 @@ export class PettyCashService {
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((r) => ({
-      id: r.id,
-      docNo: r.docNo,
-      docDate: formatIsoDate(r.docDate),
-      fromDate: formatIsoDate(r.fromDate),
-      toDate: formatIsoDate(r.toDate),
-      companyId: r.companyId,
-      company: r.company.name,
-      branchId: r.branchId,
-      branch: r.branch.name,
-      outletId: r.outletId,
-      outlet: r.outlet?.name || '',
-      location: r.locationName || '',
-      floatAccountName: r.floatAccountName,
-      baseCurrency: r.baseCurrencyCode,
-      floatAmount: toNumber(r.floatAmount),
-      reimburseAmount: toNumber(r.reimburseAmount),
-      settledAmount: toNumber(r.settledAmount),
-      balanceCashInHand: toNumber(r.balanceCashInHand),
-      narration: r.narration || '',
-      formula: `Float Amount (${toNumber(r.floatAmount).toFixed(2)}) = Reimbursement (${toNumber(r.reimburseAmount).toFixed(2)}) + Settlement (${toNumber(r.settledAmount).toFixed(2)}) + Cash in Hand (${toNumber(r.balanceCashInHand).toFixed(2)})`,
-      status: r.status,
-      vouchers: r.vouchers.map((v) => ({
-        id: v.id,
-        voucherNo: v.voucherNo,
-        pcrNo: v.requestRef || '',
-        date: v.voucherDate,
-        expense: v.expenseCategoryName,
-        emp: v.employeeName,
-        remark: v.remark || '',
-        amount: toNumber(v.amount),
-        runningTotal: toNumber(v.runningTotal),
-      })),
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'float_reimbursement',
+      rows.map((r) => r.id),
+    );
+
+    return rows.map((r) => {
+      const meta = approvalMap.get(r.id);
+      return {
+        id: r.id,
+        docNo: r.docNo,
+        docDate: formatIsoDate(r.docDate),
+        fromDate: formatIsoDate(r.fromDate),
+        toDate: formatIsoDate(r.toDate),
+        companyId: r.companyId,
+        company: r.company.name,
+        branchId: r.branchId,
+        branch: r.branch.name,
+        outletId: r.outletId,
+        outlet: r.outlet?.name || '',
+        location: r.locationName || '',
+        floatAccountName: r.floatAccountName,
+        baseCurrency: r.baseCurrencyCode,
+        floatAmount: toNumber(r.floatAmount),
+        reimburseAmount: toNumber(r.reimburseAmount),
+        settledAmount: toNumber(r.settledAmount),
+        balanceCashInHand: toNumber(r.balanceCashInHand),
+        narration: r.narration || '',
+        formula: `Float Amount (${toNumber(r.floatAmount).toFixed(2)}) = Reimbursement (${toNumber(r.reimburseAmount).toFixed(2)}) + Settlement (${toNumber(r.settledAmount).toFixed(2)}) + Cash in Hand (${toNumber(r.balanceCashInHand).toFixed(2)})`,
+        status: r.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        vouchers: r.vouchers.map((v) => ({
+          id: v.id,
+          voucherNo: v.voucherNo,
+          pcrNo: v.requestRef || '',
+          date: v.voucherDate,
+          expense: v.expenseCategoryName,
+          emp: v.employeeName,
+          remark: v.remark || '',
+          amount: toNumber(v.amount),
+          runningTotal: toNumber(v.runningTotal),
+        })),
+      };
+    });
   }
 
   async createReimbursement(user: AuthenticatedUser, dto: CreateFloatReimbursementDto) {

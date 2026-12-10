@@ -97,6 +97,15 @@ export class ApprovalsController {
     return this.service.simulateApproval(user, dto);
   }
 
+  @Get(':id/document-preview')
+  @ApiOperation({ summary: 'Rich live source-document preview for any governed approval instance (all 16 transaction types + master data)' })
+  getDocumentPreview(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.getDocumentPreview(user, id);
+  }
+
   @Post(':id/decide')
   @ApiOperation({ summary: 'Approve, return for clarification, or reject an approval workflow instance' })
   decide(

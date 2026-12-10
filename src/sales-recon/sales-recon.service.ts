@@ -12,6 +12,11 @@ import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { ApprovalsService } from '../approvals/approvals.service';
+import {
+  resolveApprovalStatusMap,
+  resolveSingleApprovalStatus,
+  ResolvedApprovalMeta,
+} from '../approvals/approval-status.util';
 import { ExchangeRateResolverService } from '../common/services/exchange-rate-resolver.service';
 import { NumberSeriesGeneratorService } from '../common/services/number-series-generator.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
@@ -70,13 +75,19 @@ export class SalesReconService {
       };
     }>,
     preloadedLogs?: Array<{ step: string; performedByName: string; createdAt: Date; toStatus: string | null; action: string }>,
+    preloadedApproval?: ResolvedApprovalMeta,
   ) {
-    const logs =
-      preloadedLogs ??
-      (await this.prisma.auditLog.findMany({
-        where: { entityType: 'sales_reconciliation', entityId: r.id },
-        orderBy: { createdAt: 'asc' },
-      }));
+    const [logs, approvalMeta] = await Promise.all([
+      preloadedLogs
+        ? Promise.resolve(preloadedLogs)
+        : this.prisma.auditLog.findMany({
+            where: { entityType: 'sales_reconciliation', entityId: r.id },
+            orderBy: { createdAt: 'asc' },
+          }),
+      preloadedApproval
+        ? Promise.resolve(preloadedApproval)
+        : resolveSingleApprovalStatus(this.prisma, ['sales_reconciliation', 'sales_day_end'], r.id),
+    ]);
 
     return {
       id: r.id,
@@ -107,6 +118,9 @@ export class SalesReconService {
       lockedAt: r.lockedAt?.toISOString() || null,
       unblockReason: r.unblockReason || null,
       status: r.status,
+      approvalStatus: approvalMeta.approvalStatus,
+      approvalInstanceId: approvalMeta.approvalInstanceId,
+      approvalStageName: approvalMeta.approvalStageName,
       remark: r.remark || '',
       approverName: r.approverName || '',
       approverRemarks: r.approverRemarks || '',
@@ -185,13 +199,16 @@ export class SalesReconService {
     });
 
     const ids = rows.map((r) => r.id);
-    const allLogs =
+    const [allLogs, approvalMap] =
       ids.length > 0
-        ? await this.prisma.auditLog.findMany({
-            where: { entityType: 'sales_reconciliation', entityId: { in: ids } },
-            orderBy: { createdAt: 'asc' },
-          })
-        : [];
+        ? await Promise.all([
+            this.prisma.auditLog.findMany({
+              where: { entityType: 'sales_reconciliation', entityId: { in: ids } },
+              orderBy: { createdAt: 'asc' },
+            }),
+            resolveApprovalStatusMap(this.prisma, ['sales_reconciliation', 'sales_day_end'], ids),
+          ])
+        : [[], new Map<number, ResolvedApprovalMeta>()];
     const logsById = new Map<number, typeof allLogs>();
     for (const log of allLogs) {
       const bucket = logsById.get(log.entityId) || [];
@@ -199,7 +216,9 @@ export class SalesReconService {
       logsById.set(log.entityId, bucket);
     }
 
-    return Promise.all(rows.map((r) => this.serialize(r, logsById.get(r.id) || [])));
+    return Promise.all(
+      rows.map((r) => this.serialize(r, logsById.get(r.id) || [], approvalMap.get(r.id))),
+    );
   }
 
   async listVarianceIncidents(

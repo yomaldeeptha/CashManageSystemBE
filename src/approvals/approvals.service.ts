@@ -13,7 +13,8 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { GlAccountingService } from '../common/services/gl-accounting.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { applyEntityScopeToWhere, getEffectiveScope, isUnrestrictedAdmin } from '../common/utils/scope.util';
-import { parseDateOnly, toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
+import { formatIsoDate, parseDateOnly, toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
+import { mapInstanceStatusToCanonical } from './approval-status.util';
 import {
   ApprovalDecisionDto,
   BatchApprovalDecisionDto,
@@ -841,7 +842,7 @@ export class ApprovalsService {
           approvers: ts.stage.approvers.map((a) => {
             const limit = toNumber(a.maxLimitBase);
             const isOriginator = a.userId === originatorId;
-            const withinLimit = limit >= ctx.amountBase;
+            const withinLimit = limit <= 0 || limit >= ctx.amountBase;
             return {
               userId: a.userId,
               name: a.user.fullName,
@@ -1243,7 +1244,7 @@ export class ApprovalsService {
       const assigned = activeStage.approvers.find((a) => a.userId === user.id);
       if (!assigned) {
         cannotApproveReason = `Not assigned to "${activeStage.name}"`;
-      } else if (toDecimal(assigned.maxLimit).lt(toDecimal(inst.amountBase))) {
+      } else if (toDecimal(assigned.maxLimit).gt(0) && toDecimal(assigned.maxLimit).lt(toDecimal(inst.amountBase))) {
         cannotApproveReason = `Exceeds signing limit (${inst.baseCurrencyCode} ${assigned.maxLimit.toFixed(2)})`;
       } else {
         canCurrentUserApprove = true;
@@ -1295,6 +1296,7 @@ export class ApprovalsService {
       stageRejectsRequired,
       stages,
       status: inst.status,
+      approvalStatus: mapInstanceStatusToCanonical(inst.status),
       isSelfMaker,
       canCurrentUserApprove,
       cannotApproveReason,
@@ -1385,8 +1387,17 @@ export class ApprovalsService {
     const entityFilter = this.buildEntityTypeFilter(query?.type);
     if (entityFilter) where.entityType = entityFilter;
     const hasGlobalStatusRead = user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.read);
-    if (query?.mineOriginated || !hasGlobalStatusRead) {
+    const andClauses: Prisma.ApprovalInstanceWhereInput[] = [];
+    if (query?.mineOriginated) {
       where.submittedById = user.id;
+    } else if (!hasGlobalStatusRead) {
+      andClauses.push({
+        OR: [
+          { submittedById: user.id },
+          { decisions: { some: { decidedById: user.id } } },
+          { template: { stages: { some: { stage: { approvers: { some: { userId: user.id } } } } } } },
+        ],
+      });
     } else if (query?.originatorId) {
       where.submittedById = query.originatorId;
     }
@@ -1404,12 +1415,17 @@ export class ApprovalsService {
     }
     if (query?.search?.trim()) {
       const q = query.search.trim();
-      where.OR = [
-        { docNo: { contains: q, mode: 'insensitive' } },
-        { title: { contains: q, mode: 'insensitive' } },
-        { submittedBy: { fullName: { contains: q, mode: 'insensitive' } } },
-        { triggerSummary: { contains: q, mode: 'insensitive' } },
-      ];
+      andClauses.push({
+        OR: [
+          { docNo: { contains: q, mode: 'insensitive' } },
+          { title: { contains: q, mode: 'insensitive' } },
+          { submittedBy: { fullName: { contains: q, mode: 'insensitive' } } },
+          { triggerSummary: { contains: q, mode: 'insensitive' } },
+        ],
+      });
+    }
+    if (andClauses.length > 0) {
+      where.AND = andClauses;
     }
 
     const { instances, outletNameMap } = await this.fetchEnrichedInstances(where, 250);
@@ -1873,9 +1889,16 @@ export class ApprovalsService {
       }
     }
 
-    if ((dto.decision === 'reject' || dto.decision === 'clarify') && !dto.comment?.trim()) {
+    const normalizedDecision: 'approve' | 'clarify' | 'reject' =
+      dto.decision === 'hold' ? 'clarify' : dto.decision;
+    const effectiveDto: ApprovalDecisionDto = {
+      ...dto,
+      decision: normalizedDecision,
+    };
+
+    if ((effectiveDto.decision === 'reject' || effectiveDto.decision === 'clarify') && !effectiveDto.comment?.trim()) {
       throw new BadRequestException(
-        'A clear operational reason/comment is required when rejecting or returning a document for clarification.',
+        'A clear operational reason/comment is required when rejecting or putting a document on hold / clarification.',
       );
     }
 
@@ -1893,7 +1916,11 @@ export class ApprovalsService {
             `You are not an authorized approver for Stage ${instance.currentStageOrder} ("${activeStage.name}").`,
           );
         }
-        if (dto.decision === 'approve' && toDecimal(assigned.maxLimitBase).lt(toDecimal(instance.amountBase))) {
+        if (
+          effectiveDto.decision === 'approve' &&
+          toDecimal(assigned.maxLimitBase).gt(0) &&
+          toDecimal(assigned.maxLimitBase).lt(toDecimal(instance.amountBase))
+        ) {
           throw new ForbiddenException(
             `Document amount (${instance.baseCurrencyCode} ${toNumber(instance.amountBase).toFixed(2)}) exceeds your signing limit (${instance.baseCurrencyCode} ${toNumber(assigned.maxLimitBase).toFixed(2)}) for stage "${activeStage.name}".`,
           );
@@ -1933,8 +1960,8 @@ export class ApprovalsService {
           stageId: activeStage?.id || null,
           stageOrder: instance.currentStageOrder,
           decidedById: actor.id,
-          decision: dto.decision,
-          comment: dto.comment?.trim() || null,
+          decision: effectiveDto.decision,
+          comment: effectiveDto.comment?.trim() || null,
           createUserId: actor.id,
           updateUserId: actor.id,
         },
@@ -1949,7 +1976,7 @@ export class ApprovalsService {
       let auditStep: string;
       let advancedToStage = false;
 
-      if (dto.decision === 'approve') {
+      if (effectiveDto.decision === 'approve') {
         const approvalsInStage =
           priorStageDecisions.filter((d) => d.decision === 'approve').length + 1;
         const requiredInStage = activeStage?.noOfApproval || 1;
@@ -1969,7 +1996,7 @@ export class ApprovalsService {
           nextDocStatus = 'Approved';
           auditStep = `Final Stage ${instance.currentStageOrder}/${instance.totalStages} Approved by ${actor.roleName}`;
         }
-      } else if (dto.decision === 'clarify') {
+      } else if (effectiveDto.decision === 'clarify') {
         nextInstanceStatus = 'Clarification';
         nextDocStatus = 'Rejected';
         auditStep = `Returned for Clarification at Stage ${instance.currentStageOrder}: ${dto.comment}`;
@@ -2016,10 +2043,10 @@ export class ApprovalsService {
         },
       });
 
-      const remarkNote = dto.comment?.trim()
-        ? `${dto.decision === 'approve' ? 'Approver' : 'Returned'}: ${dto.comment.trim()}`
+      const remarkNote = effectiveDto.comment?.trim()
+        ? `${effectiveDto.decision === 'approve' ? 'Approver' : effectiveDto.decision === 'clarify' ? 'Hold / Clarification' : 'Returned'}: ${effectiveDto.comment.trim()}`
         : undefined;
-      const changeAction = dto.decision === 'approve' ? 'APPROVE' : 'REJECT';
+      const changeAction = effectiveDto.decision === 'approve' ? 'APPROVE' : 'REJECT';
 
       await this.syncParentDocumentStatus(
         tx,
@@ -2036,7 +2063,7 @@ export class ApprovalsService {
         entityType: instance.entityType,
         entityId: instance.entityId,
         docNo: instance.docNo,
-        action: dto.decision.toUpperCase(),
+        action: effectiveDto.decision.toUpperCase(),
         step: auditStep,
         fromStatus: instance.status,
         toStatus: nextDocStatus,
@@ -2066,9 +2093,9 @@ export class ApprovalsService {
         title: submitterTitle,
         message: `${actor.fullName}: ${result.auditStep}`,
         severity:
-          dto.decision === 'approve'
+          effectiveDto.decision === 'approve'
             ? 'info'
-            : dto.decision === 'reject'
+            : effectiveDto.decision === 'reject'
               ? 'error'
               : 'warning',
         entityType: instance.entityType,
@@ -2312,5 +2339,851 @@ export class ApprovalsService {
     throw new BadRequestException(
       `No active pending approval instance found for ${entityType} #${entityId}. Submit the document for review first.`,
     );
+  }
+
+  // ==========================================================================
+  // 8. LIVE SOURCE-DOCUMENT PREVIEW FOR APPROVAL CENTER (ALL 16+ DOC TYPES)
+  // ==========================================================================
+
+  private normalizePreviewDenominations(
+    raw: unknown,
+    fallbackCurrency: string,
+  ): Array<{ currency: string; breakdown: Array<{ denom: string; count: number; total: number }>; grandTotal: number }> {
+    if (!raw || typeof raw !== 'object') return [];
+    const results: Array<{ currency: string; breakdown: Array<{ denom: string; count: number; total: number }>; grandTotal: number }> = [];
+    const entries = Object.entries(raw as Record<string, unknown>);
+    if (entries.length === 0) return [];
+
+    // Check if flat { "100": 5, "50": 2 } vs nested { "MVR": { "100": 5 } }
+    const isFlat = entries.every(([, val]) => typeof val === 'number' || typeof val === 'string');
+    const grouped: Record<string, Record<string, number>> = isFlat
+      ? { [fallbackCurrency]: raw as Record<string, number> }
+      : (raw as Record<string, Record<string, number>>);
+
+    for (const [cur, map] of Object.entries(grouped)) {
+      if (!map || typeof map !== 'object') continue;
+      const breakdown = Object.entries(map)
+        .map(([denom, qty]) => {
+          const dNum = Number(denom);
+          const count = Number(qty) || 0;
+          return {
+            denom,
+            count,
+            total: Number.isFinite(dNum) ? Number((dNum * count).toFixed(2)) : 0,
+          };
+        })
+        .filter((item) => item.count > 0)
+        .sort((a, b) => Number(b.denom) - Number(a.denom));
+      if (breakdown.length > 0) {
+        const grandTotal = Number(breakdown.reduce((acc, x) => acc + x.total, 0).toFixed(2));
+        results.push({ currency: cur, breakdown, grandTotal });
+      }
+    }
+    return results;
+  }
+
+  async getDocumentPreview(user: AuthenticatedUser, instanceId: number) {
+    const { instances, outletNameMap } = await this.fetchEnrichedInstances({ id: instanceId }, 1);
+    const inst = instances[0];
+    if (!inst) {
+      throw new NotFoundException(`Approval request #${instanceId} not found.`);
+    }
+
+    const scope = await getEffectiveScope(this.prisma, user);
+    if (!scope.unrestricted) {
+      if (inst.companyId && scope.companyIds.length > 0 && !scope.companyIds.includes(inst.companyId)) {
+        throw new ForbiddenException('You do not have access to preview documents outside your assigned Company scope.');
+      }
+      if (inst.outletId && scope.outletIds.length > 0 && !scope.outletIds.includes(inst.outletId)) {
+        throw new ForbiddenException('You do not have access to preview documents outside your assigned Outlet scope.');
+      }
+    }
+
+    const serializedInstance = this.serializeInstance(inst, user, outletNameMap);
+    const hasGlobalRead = user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.read);
+    const isApproverOnAnyStage = (inst.template?.stages || []).some((ts) =>
+      (ts.stage?.approvers || []).some((a) => a.userId === user.id),
+    );
+    const hasDecided = inst.decisions.some((d) => d.decidedById === user.id);
+    if (!hasGlobalRead && !serializedInstance.canCurrentUserApprove && inst.submittedById !== user.id && !isApproverOnAnyStage && !hasDecided) {
+      throw new ForbiddenException('You do not have permission to preview this approval document.');
+    }
+
+    const canonicalApprovalStatus = mapInstanceStatusToCanonical(inst.status);
+
+    const [rawAttachments, rawGlEntries] = await Promise.all([
+      typeof this.prisma.documentAttachment?.findMany === 'function'
+        ? this.prisma.documentAttachment
+            .findMany({
+              where: { entityType: inst.entityType, entityId: inst.entityId },
+              orderBy: { createdAt: 'desc' },
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+      typeof (this.prisma as unknown as { glJournalEntry?: { findMany?: Function } }).glJournalEntry?.findMany === 'function'
+        ? this.prisma.glJournalEntry
+            .findMany({
+              where: {
+                sourceEntityType: inst.entityType,
+                sourceEntityId: inst.entityId,
+                status: { not: 'Reversed' },
+              },
+              include: {
+                lines: {
+                  include: { glAccount: true },
+                  orderBy: { lineNo: 'asc' },
+                },
+              },
+              orderBy: { id: 'asc' },
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const attachments = (rawAttachments || []).map((a) => ({
+      id: a.id,
+      fileName: a.fileName,
+      fileSize: a.fileSizeLabel,
+      mimeType: a.mimeType,
+      docType: a.docType,
+      remark: a.remark || '',
+      uploadedBy: a.uploadedByName || '',
+      uploadedAt: formatIsoDate(a.createdAt),
+      downloadUrl: `/api/v1/attachments/${a.id}/download`,
+    }));
+
+    const glJournals = (rawGlEntries || []).map((je) => ({
+      id: je.id,
+      journalNo: je.entryNo,
+      postingDate: formatIsoDate(je.postingDate),
+      memo: je.memo || '',
+      baseCurrency: je.baseCurrencyCode,
+      totalDebit: toNumber(je.totalDebitBase),
+      totalCredit: toNumber(je.totalCreditBase),
+      lines: (je.lines || []).map((l) => ({
+        accountCode: l.glAccount?.code || '',
+        accountName: l.glAccount?.name || '',
+        currency: l.currencyCode,
+        debit: toNumber(l.debitBase),
+        credit: toNumber(l.creditBase),
+        description: l.description || '',
+      })),
+    }));
+
+    type PreviewField = { label: string; value: string; highlight?: boolean };
+    type PreviewSection = {
+      title: string;
+      columns: Array<{ key: string; label: string; align?: 'left' | 'right' | 'center'; format?: 'currency' | 'number' | 'text' }>;
+      rows: Array<Record<string, unknown>>;
+      footer?: Record<string, unknown>;
+    };
+
+    let found = false;
+    let documentStatus = inst.status;
+    let docDate = formatIsoDate(inst.createdAt) || '';
+    let currency = inst.baseCurrencyCode;
+    let totalAmount = toNumber(inst.amountBase);
+    let totalBaseAmount = toNumber(inst.amountBase);
+    let remarks = '';
+    const summaryFields: PreviewField[] = [];
+    const sections: PreviewSection[] = [];
+    let denominations: Array<{ currency: string; breakdown: Array<{ denom: string; count: number; total: number }>; grandTotal: number }> = [];
+
+    const et = inst.entityType;
+    const eid = inst.entityId;
+
+    if (et === 'cash_deposit') {
+      const doc = await this.prisma.cashDeposit.findUnique({
+        where: { id: eid },
+        include: {
+          company: true,
+          branch: true,
+          outlet: true,
+          cashier: true,
+          cashCollector: true,
+          paymentType: true,
+          currencies: { include: { currency: true } },
+          denominations: { include: { currency: true } },
+        },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.collectionDate || doc.docDate) || '';
+        currency = doc.baseCurrencyCode;
+        totalAmount = toNumber(doc.totalBaseAmount);
+        totalBaseAmount = toNumber(doc.totalBaseAmount);
+        remarks = [doc.remark, doc.differenceNarration ? `Variance Note: ${doc.differenceNarration}` : ''].filter(Boolean).join(' | ');
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet.name },
+          { label: 'Collection Date / Time', value: `${formatIsoDate(doc.collectionDate)} ${doc.collectionTime || ''}`.trim() },
+          { label: 'Envelope Reference', value: doc.envelopeNo || '-', highlight: true },
+          { label: 'Collection Mode', value: doc.collectionMode === 'envelope' ? 'POS Envelope Handover' : 'Manual Collection' },
+          { label: 'Assistant Cashier', value: `${doc.cashier.name} (${doc.cashier.empNo})` },
+          { label: 'Cash Collector', value: `${doc.cashCollector.name} (${doc.cashCollector.empNo})` },
+          { label: 'Payment Type', value: doc.paymentType.name },
+          { label: 'Received From', value: doc.receiveFrom || '-' },
+          { label: 'Total Difference', value: `${doc.baseCurrencyCode} ${toNumber(doc.totalDifferenceBase).toFixed(2)}`, highlight: Math.abs(toNumber(doc.totalDifferenceBase)) > 0.005 },
+        );
+        sections.push({
+          title: 'Currency Collection Breakdown',
+          columns: [
+            { key: 'currency', label: 'Currency', align: 'left' },
+            { key: 'submittedAmount', label: 'Submitted', align: 'right', format: 'number' },
+            { key: 'amount', label: 'Collected', align: 'right', format: 'number' },
+            { key: 'difference', label: 'Difference', align: 'right', format: 'number' },
+            { key: 'exRate', label: 'Ex. Rate', align: 'right', format: 'number' },
+            { key: 'baseAmount', label: 'Base Equivalent', align: 'right', format: 'currency' },
+          ],
+          rows: doc.currencies.map((c) => ({
+            currency: c.currency.code,
+            submittedAmount: toNumber(c.submittedAmount),
+            amount: toNumber(c.amount),
+            difference: toNumber(c.difference),
+            exRate: toNumber(c.exRate, 4),
+            baseAmount: toNumber(c.baseAmount),
+          })),
+          footer: {
+            currency: 'Total',
+            baseAmount: toNumber(doc.totalBaseAmount),
+          },
+        });
+        const denomObj: Record<string, Record<string, number>> = {};
+        for (const dn of doc.denominations) {
+          const code = dn.currency.code;
+          if (!denomObj[code]) denomObj[code] = {};
+          const val = toNumber(dn.denominationValue, 2);
+          denomObj[code][String(val)] = dn.noteCount;
+        }
+        denominations = this.normalizePreviewDenominations(denomObj, doc.baseCurrencyCode);
+      }
+    } else if (et === 'cashier_payment') {
+      const doc = await this.prisma.cashierPayment.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, currency: true },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.isReimbursed ? 'Reimbursed' : doc.approvalStatus;
+        docDate = formatIsoDate(doc.paymentDate || doc.docDate) || '';
+        currency = doc.currency.code;
+        totalAmount = toNumber(doc.amount);
+        totalBaseAmount = toNumber(doc.baseAmount);
+        remarks = doc.narration || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet.name },
+          { label: 'Payment Voucher No', value: doc.paymentVoucherNo, highlight: true },
+          { label: 'Payment Date', value: formatIsoDate(doc.paymentDate) || '-' },
+          { label: 'Cashier Level', value: doc.cashierLevel || 'Assistant Cashier' },
+          { label: 'Cashier', value: doc.cashierName },
+          { label: 'Float Account', value: doc.floatAccountName },
+          { label: 'Cash Advance Type', value: doc.cashAdvanceType },
+          { label: 'Payee / Supplier', value: `${doc.vendorName} (${doc.payeeType || 'Vendor'})`, highlight: true },
+          { label: 'Requester', value: doc.requesterName },
+          { label: 'Department', value: doc.departmentName },
+          { label: 'Receipt Reference', value: doc.receiptNumber || '-' },
+          { label: 'Balance After Payment', value: `${doc.currency.code} ${toNumber(doc.totalBalanceInHand).toFixed(2)}` },
+        );
+        denominations = this.normalizePreviewDenominations(doc.denominations, doc.currency.code);
+      }
+    } else if (et === 'main_cashier_payment') {
+      const doc = await this.prisma.mainCashierPayment.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, currency: true, floatAccount: { include: { assignedEmployee: true } } },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.isReimbursed ? 'Reimbursed' : doc.approvalStatus;
+        docDate = formatIsoDate(doc.paymentDate || doc.docDate) || '';
+        currency = doc.currency.code;
+        totalAmount = toNumber(doc.amount);
+        totalBaseAmount = toNumber(doc.baseAmount);
+        remarks = doc.narration || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet.name },
+          { label: 'Payment Voucher No', value: doc.paymentVoucherNo, highlight: true },
+          { label: 'Payment Date', value: formatIsoDate(doc.paymentDate) || '-' },
+          { label: 'Cashier Level', value: doc.cashierLevel || 'Main Cashier' },
+          { label: 'Cashier', value: doc.floatAccount?.assignedEmployee?.name || 'Main Cashier' },
+          { label: 'Float Account', value: doc.floatAccountName },
+          { label: 'Cash Advance Type', value: doc.cashAdvanceType },
+          { label: 'Payee / Supplier', value: `${doc.vendorName} (${doc.payeeType || 'Vendor'})`, highlight: true },
+          { label: 'Requester', value: doc.requesterName },
+          { label: 'Department', value: doc.departmentName },
+          { label: 'Receipt Reference', value: doc.receiptNumber || '-' },
+          { label: 'Balance After Payment', value: `${doc.balanceCurrency || doc.currency.code} ${toNumber(doc.totalBalanceInHand).toFixed(2)}` },
+        );
+        denominations = this.normalizePreviewDenominations(doc.denominations, doc.currency.code);
+      }
+    } else if (et === 'cashier_settlement') {
+      const doc = await this.prisma.cashierSettlement.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, lines: { include: { currency: true } } },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.docDate) || '';
+        currency = doc.baseCurrencyCode;
+        totalAmount = toNumber(doc.totalTransferBase);
+        totalBaseAmount = toNumber(doc.totalTransferBase);
+        remarks = doc.narration || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet.name },
+          { label: 'Settlement Period', value: `${formatIsoDate(doc.fromDate)} to ${formatIsoDate(doc.toDate)}` },
+          { label: 'From Cashier', value: doc.fromCashierName, highlight: true },
+          { label: 'To Cashier', value: doc.toCashierName, highlight: true },
+          { label: 'Float Account', value: doc.floatAccountName || '-' },
+        );
+        sections.push({
+          title: 'Currency Handover Breakdown',
+          columns: [
+            { key: 'currency', label: 'Currency', align: 'left' },
+            { key: 'openingBalance', label: 'Opening', align: 'right', format: 'number' },
+            { key: 'collection', label: 'Collected', align: 'right', format: 'number' },
+            { key: 'cashOut', label: 'Cash Out', align: 'right', format: 'number' },
+            { key: 'closingBalance', label: 'Closing', align: 'right', format: 'number' },
+            { key: 'transferAmount', label: 'Handover', align: 'right', format: 'number' },
+            { key: 'baseTransferAmt', label: 'Base Equivalent', align: 'right', format: 'currency' },
+          ],
+          rows: doc.lines.map((l) => ({
+            currency: l.currency.code,
+            openingBalance: toNumber(l.openingBalance),
+            collection: toNumber(l.collection),
+            cashOut: toNumber(l.cashOut),
+            closingBalance: toNumber(l.closingBalance),
+            transferAmount: toNumber(l.transferAmount),
+            baseTransferAmt: toNumber(l.baseTransferAmt),
+          })),
+          footer: { currency: 'Total', baseTransferAmt: toNumber(doc.totalTransferBase) },
+        });
+        const denomObj: Record<string, Record<string, number>> = {};
+        for (const l of doc.lines) {
+          if (l.denominations && typeof l.denominations === 'object') {
+            denomObj[l.currency.code] = l.denominations as Record<string, number>;
+          }
+        }
+        denominations = this.normalizePreviewDenominations(denomObj, doc.baseCurrencyCode);
+      }
+    } else if (et === 'main_cash_collection') {
+      const doc = await this.prisma.cashCollectionReceipt.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, lines: { include: { currency: true } } },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.postedStatus;
+        docDate = formatIsoDate(doc.receiptDate || doc.docDate) || '';
+        currency = doc.baseCurrencyCode;
+        totalAmount = toNumber(doc.receiptBaseAmt);
+        totalBaseAmount = toNumber(doc.receiptBaseAmt);
+        remarks = doc.narration || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet.name },
+          { label: 'Receipt Voucher No', value: doc.receiptVoucherNo, highlight: true },
+          { label: 'Linked Settlement Doc', value: doc.settledDocNo || '-' },
+          { label: 'Received From', value: doc.receivedFromName },
+          { label: 'Receipt Type', value: doc.receiptType },
+          { label: 'Cash / Bank Account', value: doc.cashAccountName || doc.bankAccountName || '-' },
+          { label: 'Difference', value: `${doc.baseCurrencyCode} ${toNumber(doc.differenceBaseAmt).toFixed(2)}` },
+        );
+        sections.push({
+          title: 'Receipt Currency Lines',
+          columns: [
+            { key: 'currency', label: 'Currency', align: 'left' },
+            { key: 'settlementAmount', label: 'Expected', align: 'right', format: 'number' },
+            { key: 'receiptAmount', label: 'Received', align: 'right', format: 'number' },
+            { key: 'difference', label: 'Difference', align: 'right', format: 'number' },
+            { key: 'remark', label: 'Remark', align: 'left' },
+          ],
+          rows: doc.lines.map((l) => ({
+            currency: l.currency.code,
+            settlementAmount: toNumber(l.settlementAmount),
+            receiptAmount: toNumber(l.receiptAmount),
+            difference: toNumber(l.difference),
+            remark: l.remark || '-',
+          })),
+        });
+      }
+    } else if (et === 'main_cashier_settlement') {
+      const doc = await this.prisma.mainCashierSettlement.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, lines: { include: { currency: true } } },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.docDate) || '';
+        currency = doc.baseCurrencyCode;
+        totalAmount = toNumber(doc.totalTransferBase);
+        totalBaseAmount = toNumber(doc.totalTransferBase);
+        remarks = doc.narration || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet.name },
+          { label: 'Settlement Period', value: `${formatIsoDate(doc.fromDate)} to ${formatIsoDate(doc.toDate)}` },
+          { label: 'From Main Cashier', value: doc.fromCashierName, highlight: true },
+          { label: 'Destination Bank', value: doc.toBankName, highlight: true },
+        );
+        sections.push({
+          title: 'Bank Transfer Currency Lines',
+          columns: [
+            { key: 'currency', label: 'Currency', align: 'left' },
+            { key: 'openingBalance', label: 'Opening', align: 'right', format: 'number' },
+            { key: 'collection', label: 'Collected', align: 'right', format: 'number' },
+            { key: 'cashOut', label: 'Cash Out', align: 'right', format: 'number' },
+            { key: 'closingBalance', label: 'Closing', align: 'right', format: 'number' },
+            { key: 'transferAmount', label: 'Bank Transfer', align: 'right', format: 'number' },
+            { key: 'baseTransferAmt', label: 'Base Equivalent', align: 'right', format: 'currency' },
+          ],
+          rows: doc.lines.map((l) => ({
+            currency: l.currency.code,
+            openingBalance: toNumber(l.openingBalance),
+            collection: toNumber(l.collection),
+            cashOut: toNumber(l.cashOut),
+            closingBalance: toNumber(l.closingBalance),
+            transferAmount: toNumber(l.transferAmount),
+            baseTransferAmt: toNumber(l.baseTransferAmt),
+          })),
+          footer: { currency: 'Total', baseTransferAmt: toNumber(doc.totalTransferBase) },
+        });
+      }
+    } else if (et === 'payout_reimbursement') {
+      const doc = await this.prisma.cashierPayoutReimbursement.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, items: true },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.docDate) || '';
+        currency = doc.baseCurrencyCode;
+        totalAmount = toNumber(doc.totalSettledAmount);
+        totalBaseAmount = toNumber(doc.totalSettledAmount);
+        remarks = doc.remark || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Period', value: `${formatIsoDate(doc.fromDate)} to ${formatIsoDate(doc.toDate)}` },
+          { label: 'Reimbursement Bank / Cash Account', value: doc.bankAccountName, highlight: true },
+          { label: 'Included Vouchers', value: `${doc.items.length} item(s)` },
+        );
+        sections.push({
+          title: 'Reimbursed Payout Vouchers',
+          columns: [
+            { key: 'paymentDocNo', label: 'Voucher No', align: 'left' },
+            { key: 'paymentDate', label: 'Date', align: 'left' },
+            { key: 'cashierName', label: 'Cashier', align: 'left' },
+            { key: 'cashAdvanceType', label: 'Type', align: 'left' },
+            { key: 'currencyCode', label: 'Currency', align: 'left' },
+            { key: 'settleAmount', label: 'Settled Amount', align: 'right', format: 'number' },
+          ],
+          rows: doc.items.map((i) => ({
+            paymentDocNo: i.paymentDocNo,
+            paymentDate: formatIsoDate(i.paymentDate),
+            cashierName: i.cashierName,
+            cashAdvanceType: i.cashAdvanceType,
+            currencyCode: i.currencyCode,
+            settleAmount: toNumber(i.settleAmount),
+          })),
+          footer: { paymentDocNo: 'Total', settleAmount: toNumber(doc.totalSettledAmount) },
+        });
+      }
+    } else if (et === 'outlet_bank_deposit') {
+      const doc = await this.prisma.outletBankDeposit.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, currency: true, collectionItems: true },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.depositDate || doc.docDate) || '';
+        currency = doc.currency.code;
+        totalAmount = toNumber(doc.settledAmount);
+        totalBaseAmount = toNumber(doc.settledAmount);
+        remarks = doc.remark || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet?.name || 'All Outlets' },
+          { label: 'Bank Deposit Ref / Slip No', value: doc.depositBankRefNo, highlight: true },
+          { label: 'Deposit Account', value: doc.depositAccountName, highlight: true },
+          { label: 'Deposit Date', value: formatIsoDate(doc.depositDate) || '-' },
+          { label: 'Process Decision', value: doc.processFlowDecision || '-' },
+          { label: 'Total Collection', value: `${doc.currency.code} ${toNumber(doc.totalCollectionAmount).toFixed(2)}` },
+          { label: 'Remaining Balance', value: `${doc.currency.code} ${toNumber(doc.balance).toFixed(2)}` },
+        );
+        if (doc.collectionItems.length > 0) {
+          sections.push({
+            title: 'Included Collection Documents',
+            columns: [
+              { key: 'docNo', label: 'Collection Doc No', align: 'left' },
+              { key: 'date', label: 'Date', align: 'left' },
+              { key: 'collectionAmount', label: 'Collected', align: 'right', format: 'number' },
+              { key: 'settledAmount', label: 'Deposited', align: 'right', format: 'number' },
+              { key: 'balance', label: 'Balance', align: 'right', format: 'number' },
+            ],
+            rows: doc.collectionItems.map((i) => ({
+              docNo: i.collectionDocNo,
+              date: formatIsoDate(i.collectionDate),
+              collectionAmount: toNumber(i.collectionAmount),
+              settledAmount: toNumber(i.settledAmount),
+              balance: toNumber(i.balance),
+            })),
+          });
+        }
+      }
+    } else if (et === 'bank_reconciliation') {
+      const dcr = await this.prisma.depositControlReconciliation.findUnique({
+        where: { id: eid },
+        include: { company: true, items: true },
+      });
+      if (dcr) {
+        found = true;
+        documentStatus = dcr.status;
+        docDate = formatIsoDate(dcr.reconciliationDate) || '';
+        currency = dcr.currencyCode;
+        totalAmount = toNumber(dcr.totalReceiveAmount);
+        totalBaseAmount = toNumber(dcr.totalReceiveAmount);
+        remarks = dcr.remarks || '';
+        summaryFields.push(
+          { label: 'Company', value: dcr.company.name },
+          { label: 'Reconciliation Account', value: dcr.reconciliationAccountName, highlight: true },
+          { label: 'Period', value: `${formatIsoDate(dcr.fromDate)} to ${formatIsoDate(dcr.toDate)}` },
+          { label: 'Total Receipts', value: `${dcr.currencyCode} ${toNumber(dcr.totalReceiveAmount).toFixed(2)}` },
+          { label: 'Total Payments', value: `${dcr.currencyCode} ${toNumber(dcr.totalPayAmount).toFixed(2)}` },
+          { label: 'Net Balance', value: `${dcr.currencyCode} ${toNumber(dcr.balanceAmount).toFixed(2)}` },
+        );
+        sections.push({
+          title: 'Reconciled Control Lines',
+          columns: [
+            { key: 'side', label: 'Side', align: 'left' },
+            { key: 'documentType', label: 'Document Type', align: 'left' },
+            { key: 'documentNo', label: 'Doc No', align: 'left' },
+            { key: 'documentDate', label: 'Date', align: 'left' },
+            { key: 'amount', label: 'Amount', align: 'right', format: 'number' },
+          ],
+          rows: dcr.items.map((i) => ({
+            side: i.side,
+            documentType: i.documentType,
+            documentNo: i.documentNo,
+            documentDate: formatIsoDate(i.documentDate),
+            amount: toNumber(i.amount),
+          })),
+        });
+      } else {
+        const brec = await this.prisma.bankReconciliation.findUnique({
+          where: { id: eid },
+          include: { branch: true, outlet: true, currency: true },
+        });
+        if (brec) {
+          found = true;
+          documentStatus = brec.status;
+          docDate = formatIsoDate(brec.depositDate) || '';
+          currency = brec.currency.code;
+          totalAmount = toNumber(brec.settledAmount);
+          totalBaseAmount = toNumber(brec.settledAmount);
+          summaryFields.push(
+            { label: 'Branch', value: brec.branch.name },
+            { label: 'Outlet', value: brec.outlet.name },
+            { label: 'Deposit Bank', value: brec.depositBankName },
+            { label: 'Bank Ref No', value: brec.depositBankRefNo, highlight: true },
+            { label: 'Statement Ref', value: brec.statementRef || '-' },
+            { label: 'Statement Amount', value: `${brec.currency.code} ${toNumber(brec.statementAmount).toFixed(2)}` },
+            { label: 'Variance', value: `${brec.currency.code} ${toNumber(brec.variance).toFixed(2)}`, highlight: Math.abs(toNumber(brec.variance)) > 0.005 },
+          );
+        }
+      }
+    } else if (et === 'petty_cash_request') {
+      const doc = await this.prisma.pettyCashRequest.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, department: true, segment: true, requestedBy: true, expenseCategory: true, currency: true },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.requestDate) || '';
+        currency = doc.currency.code;
+        totalAmount = toNumber(doc.requestAmount);
+        totalBaseAmount = toNumber(doc.baseAmount);
+        remarks = [doc.purpose, doc.remark].filter(Boolean).join(' — ');
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet?.name || 'Head Office' },
+          { label: 'Department', value: doc.department.name },
+          { label: 'Segment', value: doc.segment?.name || doc.segmentName || '-' },
+          { label: 'Requested By', value: `${doc.requestedBy.name} (${doc.requestedBy.empNo})`, highlight: true },
+          { label: 'Expense Category', value: doc.expenseCategory.name, highlight: true },
+          { label: 'Purpose', value: doc.purpose },
+          { label: 'Requested Amount', value: `${doc.currency.code} ${toNumber(doc.requestAmount).toFixed(2)}` },
+          { label: 'Approved Amount', value: doc.approvedAmount !== null ? `${doc.currency.code} ${toNumber(doc.approvedAmount).toFixed(2)}` : 'Pending' },
+          { label: 'Paid Amount', value: `${doc.currency.code} ${toNumber(doc.paidAmount).toFixed(2)}` },
+        );
+      }
+    } else if (et === 'petty_cash_advance_payment') {
+      const doc = await this.prisma.pettyCashAdvance.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, currency: true, request: true },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.docDate) || '';
+        currency = doc.currency.code;
+        totalAmount = toNumber(doc.amountPaid);
+        totalBaseAmount = toNumber(doc.baseAmountPaid);
+        remarks = doc.narration || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet?.name || 'Head Office' },
+          { label: 'Linked Request', value: doc.request?.requestId || doc.requestRefLabel || '-' },
+          { label: 'Requester', value: `${doc.requesterName} (${doc.employeeNo})`, highlight: true },
+          { label: 'Department', value: doc.departmentName },
+          { label: 'Expense Category', value: doc.expenseCategory },
+          { label: 'Payment Mode / Account', value: `${doc.paymentType} — ${doc.bankOrCashAccount}` },
+          { label: 'Settled Amount', value: `${doc.currency.code} ${toNumber(doc.settledAmount).toFixed(2)}` },
+          { label: 'Balance Due', value: `${doc.currency.code} ${toNumber(doc.balanceDue).toFixed(2)}` },
+        );
+      }
+    } else if (et === 'petty_cash_bill') {
+      const doc = await this.prisma.pettyCashBillSubmission.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, request: true, advance: true, lines: { include: { currency: true } } },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.docDate) || '';
+        currency = doc.baseCurrencyCode || inst.baseCurrencyCode;
+        totalAmount = toNumber(doc.totalBillAmount);
+        totalBaseAmount = toNumber(doc.totalBillAmount);
+        remarks = doc.approverRemark || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet?.name || 'Head Office' },
+          { label: 'Employee', value: `${doc.employeeName} (${doc.employeeNo})`, highlight: true },
+          { label: 'Department', value: doc.departmentName },
+          { label: 'Submission Type', value: doc.submissionType },
+          { label: 'Linked Request / Advance', value: `${doc.request?.requestId || '-'} / ${doc.advance?.docNo || '-'}` },
+          { label: 'Total Advance Balance', value: `${currency} ${toNumber(doc.totalAdvanceBalance).toFixed(2)}` },
+          { label: 'Total Bill Amount', value: `${currency} ${toNumber(doc.totalBillAmount).toFixed(2)}`, highlight: true },
+          { label: 'Return / Balance', value: `${currency} ${toNumber(doc.balanceToReturn).toFixed(2)}` },
+        );
+        sections.push({
+          title: 'Itemized Expense Bills',
+          columns: [
+            { key: 'billDate', label: 'Bill Date', align: 'left' },
+            { key: 'billNo', label: 'Bill No', align: 'left' },
+            { key: 'supplier', label: 'Supplier', align: 'left' },
+            { key: 'category', label: 'Category', align: 'left' },
+            { key: 'description', label: 'Description', align: 'left' },
+            { key: 'baseAmount', label: 'Base Amount', align: 'right', format: 'currency' },
+          ],
+          rows: doc.lines.map((l) => ({
+            billDate: formatIsoDate(l.billDate),
+            billNo: l.billNo,
+            supplier: l.supplierName,
+            category: l.expenseCategoryName,
+            description: l.description,
+            baseAmount: toNumber(l.baseAmount),
+          })),
+          footer: { billDate: 'Total', baseAmount: toNumber(doc.totalBillAmount) },
+        });
+      }
+    } else if (et === 'petty_cash_return') {
+      const doc = await this.prisma.pettyCashReturn.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, request: true, advance: true, billSubmission: true, currency: true },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.docDate) || '';
+        currency = doc.currency.code;
+        totalAmount = toNumber(doc.returnAmount);
+        totalBaseAmount = toNumber(doc.returnAmount);
+        remarks = doc.narration || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet?.name || 'Head Office' },
+          { label: 'Employee', value: `${doc.requesterName} (${doc.employeeNo})`, highlight: true },
+          { label: 'Received By', value: doc.receivedByName },
+          { label: 'Linked Advance / Bill', value: `${doc.advance?.docNo || '-'} / ${doc.billSubmission?.docNo || '-'}` },
+          { label: 'Receipt Account', value: `${doc.receiptType} — ${doc.bankOrCashAccount}` },
+          { label: 'Advance / Settled', value: `${doc.currency.code} ${toNumber(doc.advanceAmount).toFixed(2)} / ${toNumber(doc.settledAmount).toFixed(2)}` },
+        );
+      }
+    } else if (et === 'float_reimbursement') {
+      const doc = await this.prisma.floatReimbursement.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, vouchers: { orderBy: { id: 'asc' } } },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.docDate) || '';
+        currency = doc.baseCurrencyCode;
+        totalAmount = toNumber(doc.reimburseAmount);
+        totalBaseAmount = toNumber(doc.reimburseAmount);
+        remarks = doc.narration || '';
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet?.name || 'Head Office' },
+          { label: 'Float Account', value: doc.floatAccountName, highlight: true },
+          { label: 'Claim Period', value: `${formatIsoDate(doc.fromDate)} to ${formatIsoDate(doc.toDate)}` },
+          { label: 'Float Limit', value: `${doc.baseCurrencyCode} ${toNumber(doc.floatAmount).toFixed(2)}` },
+          { label: 'Cash in Hand', value: `${doc.baseCurrencyCode} ${toNumber(doc.balanceCashInHand).toFixed(2)}` },
+        );
+        sections.push({
+          title: 'Reimbursement Claim Vouchers',
+          columns: [
+            { key: 'voucherNo', label: 'Voucher No', align: 'left' },
+            { key: 'date', label: 'Date', align: 'left' },
+            { key: 'expense', label: 'Expense Category', align: 'left' },
+            { key: 'emp', label: 'Employee', align: 'left' },
+            { key: 'amount', label: 'Amount', align: 'right', format: 'currency' },
+          ],
+          rows: doc.vouchers.map((v) => ({
+            voucherNo: v.voucherNo,
+            date: v.voucherDate,
+            expense: v.expenseCategoryName,
+            emp: v.employeeName,
+            amount: toNumber(v.amount),
+          })),
+          footer: { voucherNo: 'Total', amount: toNumber(doc.reimburseAmount) },
+        });
+      }
+    } else if (et === 'sales_reconciliation' || et === 'sales_day_end') {
+      const doc = await this.prisma.salesReconciliation.findUnique({
+        where: { id: eid },
+        include: { company: true, branch: true, outlet: true, shift: true, cashier: true, linkedCashDeposit: true, lines: { include: { currency: true } } },
+      });
+      if (doc) {
+        found = true;
+        documentStatus = doc.status;
+        docDate = formatIsoDate(doc.docDate) || '';
+        currency = doc.baseCurrencyCode;
+        totalAmount = toNumber(doc.netSales);
+        totalBaseAmount = toNumber(doc.netSales);
+        remarks = [doc.remark, doc.overrideReason ? `Override: ${doc.overrideReason}` : ''].filter(Boolean).join(' | ');
+        summaryFields.push(
+          { label: 'Company', value: doc.company.name },
+          { label: 'Branch', value: doc.branch.name },
+          { label: 'Outlet', value: doc.outlet.name },
+          { label: 'Shift', value: doc.shift?.name || '-' },
+          { label: 'Cashier', value: doc.cashier?.name || '-' },
+          { label: 'POS Gross Sales', value: `${doc.baseCurrencyCode} ${toNumber(doc.posGrossSales).toFixed(2)}` },
+          { label: 'Returns / Deductions', value: `${doc.baseCurrencyCode} ${toNumber(doc.returnsAmount).toFixed(2)}` },
+          { label: 'Net Sales', value: `${doc.baseCurrencyCode} ${toNumber(doc.netSales).toFixed(2)}`, highlight: true },
+          { label: 'Total Collection', value: `${doc.baseCurrencyCode} ${toNumber(doc.totalCollectionBase).toFixed(2)}` },
+          { label: 'Variance', value: `${doc.baseCurrencyCode} ${toNumber(doc.varianceAmount).toFixed(2)} (${doc.varianceStatus})`, highlight: Math.abs(toNumber(doc.varianceAmount)) > 0.005 },
+          { label: 'Linked Envelope', value: doc.linkedCashDeposit?.envelopeNo || '-' },
+        );
+        sections.push({
+          title: 'Payment Mode Settlement Lines',
+          columns: [
+            { key: 'mode', label: 'Payment Mode', align: 'left' },
+            { key: 'subType', label: 'Sub-Type', align: 'left' },
+            { key: 'bank', label: 'Bank / Safe', align: 'left' },
+            { key: 'currency', label: 'Currency', align: 'left' },
+            { key: 'amount', label: 'Amount', align: 'right', format: 'number' },
+            { key: 'baseAmount', label: 'Base Equivalent', align: 'right', format: 'currency' },
+          ],
+          rows: doc.lines.map((l) => ({
+            mode: l.paymentTypeName,
+            subType: l.subTypeName || '-',
+            bank: l.bankOrSafe || '-',
+            currency: l.currency.code,
+            amount: toNumber(l.amount),
+            baseAmount: toNumber(l.baseAmount),
+          })),
+          footer: { mode: 'Total Collection', baseAmount: toNumber(doc.totalCollectionBase) },
+        });
+      }
+    } else if (et.startsWith('master_data:')) {
+      const entityKey = et.replace('master_data:', '');
+      const latestLog = await this.prisma.changeLog.findFirst({
+        where: { recordId: String(eid) },
+        orderBy: { createdAt: 'desc' },
+      }).catch(() => null);
+      found = true;
+      summaryFields.push(
+        { label: 'Master Catalog', value: resolveGovernedLabel(et), highlight: true },
+        { label: 'Master Key', value: entityKey },
+        { label: 'Record ID', value: String(eid) },
+        { label: 'Document Code', value: inst.docNo },
+        { label: 'Submitted By', value: serializedInstance.requester },
+      );
+      if (latestLog?.newValues && typeof latestLog.newValues === 'object') {
+        const oldMap = (latestLog.oldValues && typeof latestLog.oldValues === 'object' ? latestLog.oldValues : {}) as Record<string, unknown>;
+        const newMap = latestLog.newValues as Record<string, unknown>;
+        const keys = Array.from(new Set([...Object.keys(oldMap), ...Object.keys(newMap)])).filter(
+          (k) => !['passwordHash', 'createdAt', 'updatedAt', 'createUserId', 'updateUserId'].includes(k),
+        );
+        sections.push({
+          title: 'Master Record Details / Changes',
+          columns: [
+            { key: 'field', label: 'Field', align: 'left' },
+            { key: 'oldVal', label: 'Previous Value', align: 'left' },
+            { key: 'newVal', label: 'Current / Proposed Value', align: 'left' },
+          ],
+          rows: keys.slice(0, 25).map((k) => ({
+            field: k,
+            oldVal: oldMap[k] !== undefined && oldMap[k] !== null ? String(oldMap[k]) : '-',
+            newVal: newMap[k] !== undefined && newMap[k] !== null ? String(newMap[k]) : '-',
+          })),
+        });
+      }
+    }
+
+    if (!found) {
+      summaryFields.push(
+        { label: 'Document Reference', value: inst.docNo, highlight: true },
+        { label: 'Document Type', value: serializedInstance.documentLabel },
+        { label: 'Outlet / Unit', value: serializedInstance.outlet },
+        { label: 'Originator', value: serializedInstance.requester },
+        { label: 'Summary', value: inst.title },
+      );
+    }
+
+    return {
+      instance: serializedInstance,
+      document: {
+        found,
+        entityType: inst.entityType,
+        entityId: inst.entityId,
+        docNo: inst.docNo,
+        documentLabel: serializedInstance.documentLabel,
+        documentStatus,
+        approvalStatus: canonicalApprovalStatus,
+        docDate,
+        currency,
+        baseCurrency: inst.baseCurrencyCode,
+        totalAmount,
+        totalBaseAmount,
+        remarks,
+        summaryFields,
+        sections,
+        denominations,
+        attachments,
+        glJournals,
+      },
+    };
   }
 }

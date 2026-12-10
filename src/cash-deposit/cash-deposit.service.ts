@@ -12,6 +12,11 @@ import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { ApprovalsService } from '../approvals/approvals.service';
+import {
+  resolveApprovalStatusMap,
+  resolveSingleApprovalStatus,
+  ResolvedApprovalMeta,
+} from '../approvals/approval-status.util';
 import { ExchangeRateResolverService } from '../common/services/exchange-rate-resolver.service';
 import { NumberSeriesGeneratorService } from '../common/services/number-series-generator.service';
 import {
@@ -645,10 +650,15 @@ export class CashDepositService {
     preloaded?: {
       attachments?: Array<{ id: number; fileName: string; fileSizeLabel: string; docType: string; remark: string | null; createdAt: Date; uploadedByName: string }>;
       auditLogs?: Array<{ step: string; performedByName: string; createdAt: Date; toStatus: string | null; action: string }>;
+      approvalMeta?: ResolvedApprovalMeta;
     },
   ) {
-    const [attachments, auditLogs] = preloaded
-      ? [preloaded.attachments || [], preloaded.auditLogs || []]
+    const [attachments, auditLogs, approvalMeta] = preloaded
+      ? [
+        preloaded.attachments || [],
+        preloaded.auditLogs || [],
+        preloaded.approvalMeta || (await resolveSingleApprovalStatus(this.prisma, 'cash_deposit', d.id)),
+      ]
       : await Promise.all([
         this.prisma.documentAttachment.findMany({
           where: { entityType: 'cash_deposit', entityId: d.id },
@@ -658,6 +668,7 @@ export class CashDepositService {
           where: { entityType: 'cash_deposit', entityId: d.id },
           orderBy: { createdAt: 'asc' },
         }),
+        resolveSingleApprovalStatus(this.prisma, 'cash_deposit', d.id),
       ]);
 
     const denomMap: Record<string, Record<string, number>> = {};
@@ -701,6 +712,9 @@ export class CashDepositService {
       differenceNarration: d.differenceNarration || '',
       isReconciled: d.isReconciled || false,
       status: d.status,
+      approvalStatus: approvalMeta.approvalStatus,
+      approvalInstanceId: approvalMeta.approvalInstanceId,
+      approvalStageName: approvalMeta.approvalStageName,
       remark: d.remark || '',
       currencies: d.currencies.map((c) => ({
         id: c.id,
@@ -789,7 +803,7 @@ export class CashDepositService {
     ]);
 
     const ids = rows.map((r) => r.id);
-    const [allAttachments, allLogs] =
+    const [allAttachments, allLogs, approvalMap] =
       ids.length > 0
         ? await Promise.all([
           this.prisma.documentAttachment.findMany({
@@ -800,8 +814,9 @@ export class CashDepositService {
             where: { entityType: 'cash_deposit', entityId: { in: ids } },
             orderBy: { createdAt: 'asc' },
           }),
+          resolveApprovalStatusMap(this.prisma, 'cash_deposit', ids),
         ])
-        : [[], []];
+        : [[], [], new Map<number, ResolvedApprovalMeta>()];
 
     const attById = new Map<number, typeof allAttachments>();
     for (const a of allAttachments) {
@@ -821,6 +836,7 @@ export class CashDepositService {
         this.serializeDeposit(r, {
           attachments: attById.get(r.id) || [],
           auditLogs: logById.get(r.id) || [],
+          approvalMeta: approvalMap.get(r.id),
         }),
       ),
     );
@@ -1800,13 +1816,20 @@ export class CashDepositService {
     }
     if (query?.status && query.status !== 'all') {
       const targetStatus = query.status.toLowerCase();
-      merged = merged.filter((p) => String(p.approvalStatus || '').toLowerCase() === targetStatus);
+      merged = merged.filter(
+        (p) =>
+          String(p.approvalStatus || '').toLowerCase() === targetStatus ||
+          String(p.documentStatus || '').toLowerCase() === targetStatus,
+      );
     }
     if (query?.pendingOnly) {
       merged = merged.filter(
         (p) =>
           !p.isReimbursed &&
-          ['draft', 'submitted', 'pending', 'in review'].includes(String(p.approvalStatus || '').toLowerCase()),
+          (['draft', 'submitted', 'pending', 'in review'].includes(
+            String(p.documentStatus || '').toLowerCase(),
+          ) ||
+            ['pending', 'hold'].includes(String(p.approvalStatus || '').toLowerCase())),
       );
     }
 
@@ -1853,44 +1876,58 @@ export class CashDepositService {
       orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((p) => ({
-      id: p.id,
-      sourceTable: 'cashier_payment' as const,
-      docNo: p.docNo,
-      docDate: formatIsoDate(p.docDate),
-      paymentVoucherNo: p.paymentVoucherNo,
-      paymentDate: formatIsoDate(p.paymentDate),
-      companyId: p.companyId,
-      company: p.company.name,
-      branchId: p.branchId,
-      branch: p.branch.name,
-      outletId: p.outletId,
-      outlet: p.outlet.name,
-      cashierLevel: p.cashierLevel || 'Assistant Cashier',
-      payeeType: p.payeeType || 'Vendor',
-      payeeEmployeeId: p.payeeEmployeeId || null,
-      isReimbursed: p.isReimbursed || false,
-      reimbursedAmount: toNumber(p.reimbursedAmount),
-      cashierId: p.cashierId || null,
-      cashier: p.cashierName,
-      requester: p.requesterName,
-      vendor: p.vendorName,
-      department: p.departmentName,
-      floatAccountId: p.floatAccountId || null,
-      floatAccount: p.floatAccountName,
-      transactionCurrency: p.currency.code,
-      cashAdvanceType: p.cashAdvanceType,
-      amount: toNumber(p.amount),
-      baseCurrency: p.baseCurrencyCode,
-      baseAmount: toNumber(p.baseAmount),
-      totalBalanceInHand: toNumber(p.totalBalanceInHand),
-      balanceCurrency: p.currency.code,
-      receiptNumber: p.receiptNumber || '',
-      narration: p.narration || '',
-      denominations: p.denominations || {},
-      approvalStatus: p.approvalStatus,
-      approvedBy: p.approvedByName || 'Pending Checker Audit',
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'cashier_payment',
+      rows.map((p) => p.id),
+    );
+
+    return rows.map((p) => {
+      const meta = approvalMap.get(p.id);
+      const docStatus = p.isReimbursed ? 'Reimbursed' : p.approvalStatus;
+      return {
+        id: p.id,
+        sourceTable: 'cashier_payment' as const,
+        docNo: p.docNo,
+        docDate: formatIsoDate(p.docDate),
+        paymentVoucherNo: p.paymentVoucherNo,
+        paymentDate: formatIsoDate(p.paymentDate),
+        companyId: p.companyId,
+        company: p.company.name,
+        branchId: p.branchId,
+        branch: p.branch.name,
+        outletId: p.outletId,
+        outlet: p.outlet.name,
+        cashierLevel: p.cashierLevel || 'Assistant Cashier',
+        payeeType: p.payeeType || 'Vendor',
+        payeeEmployeeId: p.payeeEmployeeId || null,
+        isReimbursed: p.isReimbursed || false,
+        reimbursedAmount: toNumber(p.reimbursedAmount),
+        cashierId: p.cashierId || null,
+        cashier: p.cashierName,
+        requester: p.requesterName,
+        vendor: p.vendorName,
+        department: p.departmentName,
+        floatAccountId: p.floatAccountId || null,
+        floatAccount: p.floatAccountName,
+        transactionCurrency: p.currency.code,
+        cashAdvanceType: p.cashAdvanceType,
+        amount: toNumber(p.amount),
+        baseCurrency: p.baseCurrencyCode,
+        baseAmount: toNumber(p.baseAmount),
+        totalBalanceInHand: toNumber(p.totalBalanceInHand),
+        balanceCurrency: p.currency.code,
+        receiptNumber: p.receiptNumber || '',
+        narration: p.narration || '',
+        denominations: p.denominations || {},
+        status: docStatus,
+        documentStatus: docStatus,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        approvedBy: p.approvedByName || 'Pending Checker Audit',
+      };
+    });
   }
 
   async createCashierPayment(user: AuthenticatedUser, dto: CreateCashierPaymentDto) {
@@ -2168,6 +2205,7 @@ export class CashDepositService {
       return payment;
     });
 
+    const approvalMeta = await resolveSingleApprovalStatus(this.prisma, 'cashier_payment', created.id);
     return {
       id: created.id,
       docNo: created.docNo,
@@ -2185,7 +2223,11 @@ export class CashDepositService {
       transactionCurrency: created.currency.code,
       amount: toNumber(created.amount),
       totalBalanceInHand: toNumber(created.totalBalanceInHand),
-      approvalStatus: created.approvalStatus,
+      status: created.approvalStatus,
+      documentStatus: created.approvalStatus,
+      approvalStatus: approvalMeta.approvalStatus,
+      approvalInstanceId: approvalMeta.approvalInstanceId,
+      approvalStageName: approvalMeta.approvalStageName,
       approvedBy: created.approvedByName,
       receiptNumber: created.receiptNumber || '',
       narration: created.narration,
@@ -2459,6 +2501,7 @@ export class CashDepositService {
       return saved;
     });
 
+    const approvalMeta = await resolveSingleApprovalStatus(this.prisma, 'cashier_payment', updated.id);
     return {
       id: updated.id,
       sourceTable: 'cashier_payment' as const,
@@ -2481,7 +2524,11 @@ export class CashDepositService {
       baseCurrency: updated.baseCurrencyCode,
       baseAmount: toNumber(updated.baseAmount),
       totalBalanceInHand: toNumber(updated.totalBalanceInHand),
-      approvalStatus: updated.approvalStatus,
+      status: updated.approvalStatus,
+      documentStatus: updated.approvalStatus,
+      approvalStatus: approvalMeta.approvalStatus,
+      approvalInstanceId: approvalMeta.approvalInstanceId,
+      approvalStageName: approvalMeta.approvalStageName,
       approvedBy: updated.approvedByName,
       receiptNumber: updated.receiptNumber || '',
       narration: updated.narration,
@@ -2520,6 +2567,7 @@ export class CashDepositService {
       };
     }>,
     todayMs: number,
+    approvalMeta?: ResolvedApprovalMeta,
   ) {
     const primary = s.lines[0];
     const daysPending = Math.max(
@@ -2593,6 +2641,9 @@ export class CashDepositService {
       narration: s.narration || '',
       remark: s.narration || '',
       status: s.status,
+      approvalStatus: approvalMeta?.approvalStatus || 'Approved',
+      approvalInstanceId: approvalMeta?.approvalInstanceId ?? null,
+      approvalStageName: approvalMeta?.approvalStageName ?? null,
       createdById: s.createdById ?? s.createUserId ?? null,
       lines: normalizedLines,
     };
@@ -2613,7 +2664,8 @@ export class CashDepositService {
       throw new NotFoundException(`Cashier Settlement #${id} not found.`);
     }
     await assertEntityScope(this.prisma, user, row);
-    return this.serializeSettlement(row, Date.now());
+    const approvalMeta = await resolveSingleApprovalStatus(this.prisma, 'cashier_settlement', row.id);
+    return this.serializeSettlement(row, Date.now(), approvalMeta);
   }
 
   /**
@@ -3344,7 +3396,12 @@ export class CashDepositService {
     });
 
     const todayMs = Date.now();
-    return rows.map((s) => this.serializeSettlement(s, todayMs));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'cashier_settlement',
+      rows.map((s) => s.id),
+    );
+    return rows.map((s) => this.serializeSettlement(s, todayMs, approvalMap.get(s.id)));
   }
 
   async createSettlement(user: AuthenticatedUser, dto: CreateCashierSettlementDto) {
@@ -3636,45 +3693,57 @@ export class CashDepositService {
       orderBy: [{ receiptDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((r) => ({
-      id: r.id,
-      docNo: r.docNo,
-      docDate: formatIsoDate(r.docDate),
-      receiptVoucherNo: r.receiptVoucherNo,
-      receiptDate: formatIsoDate(r.receiptDate),
-      companyId: r.companyId,
-      company: r.company.name,
-      branchId: r.branchId,
-      branch: r.branch.name,
-      outletId: r.outletId,
-      outlet: r.outlet.name,
-      settledDocNo: r.settledDocNo || '',
-      settledDocDate: formatIsoDate(r.settledDocDate),
-      cashier: r.receivedFromName,
-      receiptType: r.receiptType,
-      collectionAccount: r.collectionAccount || '',
-      bankAccount: r.bankAccountName,
-      cashAccount: r.cashAccountName,
-      baseCurrency: r.baseCurrencyCode,
-      settlementAmount: toNumber(r.settlementBaseAmt),
-      receiptAmount: toNumber(r.receiptBaseAmt),
-      difference: toNumber(r.differenceBaseAmt),
-      postedStatus: r.postedStatus,
-      postedBy: r.postedByName || '',
-      narration: r.narration || '',
-      lines: r.lines.map((l) => ({
-        id: l.id,
-        currency: l.currency.code,
-        currencyName: l.currency.name,
-        symbol: l.currency.symbol,
-        settlementAmount: toNumber(l.settlementAmount),
-        receiptAmount: toNumber(l.receiptAmount),
-        difference: toNumber(l.difference),
-        exRate: toNumber(l.exRate, 6),
-        remark: l.remark || '',
-        denominations: this.normalizeDenominationCounts(l.denominations),
-      })),
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'main_cash_collection',
+      rows.map((r) => r.id),
+    );
+
+    return rows.map((r) => {
+      const meta = approvalMap.get(r.id);
+      return {
+        id: r.id,
+        docNo: r.docNo,
+        docDate: formatIsoDate(r.docDate),
+        receiptVoucherNo: r.receiptVoucherNo,
+        receiptDate: formatIsoDate(r.receiptDate),
+        companyId: r.companyId,
+        company: r.company.name,
+        branchId: r.branchId,
+        branch: r.branch.name,
+        outletId: r.outletId,
+        outlet: r.outlet.name,
+        settledDocNo: r.settledDocNo || '',
+        settledDocDate: formatIsoDate(r.settledDocDate),
+        cashier: r.receivedFromName,
+        receiptType: r.receiptType,
+        collectionAccount: r.collectionAccount || '',
+        bankAccount: r.bankAccountName,
+        cashAccount: r.cashAccountName,
+        baseCurrency: r.baseCurrencyCode,
+        settlementAmount: toNumber(r.settlementBaseAmt),
+        receiptAmount: toNumber(r.receiptBaseAmt),
+        difference: toNumber(r.differenceBaseAmt),
+        postedStatus: r.postedStatus,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        postedBy: r.postedByName || '',
+        narration: r.narration || '',
+        lines: r.lines.map((l) => ({
+          id: l.id,
+          currency: l.currency.code,
+          currencyName: l.currency.name,
+          symbol: l.currency.symbol,
+          settlementAmount: toNumber(l.settlementAmount),
+          receiptAmount: toNumber(l.receiptAmount),
+          difference: toNumber(l.difference),
+          exRate: toNumber(l.exRate, 6),
+          remark: l.remark || '',
+          denominations: this.normalizeDenominationCounts(l.denominations),
+        })),
+      };
+    });
   }
 
   async createReceipt(user: AuthenticatedUser, dto: CreateCollectionReceiptDto) {
@@ -4003,44 +4072,58 @@ export class CashDepositService {
       orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((p) => ({
-      id: p.id,
-      sourceTable: 'main_cashier_payment' as const,
-      docNo: p.docNo,
-      docDate: formatIsoDate(p.docDate),
-      paymentVoucherNo: p.paymentVoucherNo,
-      paymentDate: formatIsoDate(p.paymentDate),
-      companyId: p.companyId,
-      company: p.company.name,
-      branchId: p.branchId,
-      branch: p.branch.name,
-      outletId: p.outletId,
-      outlet: p.outlet.name,
-      cashierLevel: p.cashierLevel || 'Main Cashier',
-      cashierId: p.floatAccount?.assignedEmployeeId || null,
-      cashier: p.floatAccount?.assignedEmployee?.name || 'Main Cashier',
-      payeeType: p.payeeType || 'Vendor',
-      payeeEmployeeId: p.payeeEmployeeId || null,
-      isReimbursed: p.isReimbursed || false,
-      reimbursedAmount: toNumber(p.reimbursedAmount),
-      transactionCurrency: p.currency.code,
-      vendor: p.vendorName,
-      cashAdvanceType: p.cashAdvanceType,
-      amount: toNumber(p.amount),
-      baseCurrency: p.baseCurrencyCode,
-      baseAmount: toNumber(p.baseAmount),
-      department: p.departmentName,
-      requester: p.requesterName,
-      floatAccountId: p.floatAccountId || null,
-      floatAccount: p.floatAccountName,
-      totalBalanceInHand: toNumber(p.totalBalanceInHand),
-      balanceCurrency: p.balanceCurrency,
-      approvalStatus: p.approvalStatus,
-      approvedBy: p.approvedByName || '',
-      receiptNumber: p.receiptNumber || '',
-      narration: p.narration || '',
-      denominations: p.denominations || {},
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'main_cashier_payment',
+      rows.map((p) => p.id),
+    );
+
+    return rows.map((p) => {
+      const meta = approvalMap.get(p.id);
+      const docStatus = p.isReimbursed ? 'Reimbursed' : p.approvalStatus;
+      return {
+        id: p.id,
+        sourceTable: 'main_cashier_payment' as const,
+        docNo: p.docNo,
+        docDate: formatIsoDate(p.docDate),
+        paymentVoucherNo: p.paymentVoucherNo,
+        paymentDate: formatIsoDate(p.paymentDate),
+        companyId: p.companyId,
+        company: p.company.name,
+        branchId: p.branchId,
+        branch: p.branch.name,
+        outletId: p.outletId,
+        outlet: p.outlet.name,
+        cashierLevel: p.cashierLevel || 'Main Cashier',
+        cashierId: p.floatAccount?.assignedEmployeeId || null,
+        cashier: p.floatAccount?.assignedEmployee?.name || 'Main Cashier',
+        payeeType: p.payeeType || 'Vendor',
+        payeeEmployeeId: p.payeeEmployeeId || null,
+        isReimbursed: p.isReimbursed || false,
+        reimbursedAmount: toNumber(p.reimbursedAmount),
+        transactionCurrency: p.currency.code,
+        vendor: p.vendorName,
+        cashAdvanceType: p.cashAdvanceType,
+        amount: toNumber(p.amount),
+        baseCurrency: p.baseCurrencyCode,
+        baseAmount: toNumber(p.baseAmount),
+        department: p.departmentName,
+        requester: p.requesterName,
+        floatAccountId: p.floatAccountId || null,
+        floatAccount: p.floatAccountName,
+        totalBalanceInHand: toNumber(p.totalBalanceInHand),
+        balanceCurrency: p.balanceCurrency,
+        status: docStatus,
+        documentStatus: docStatus,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        approvedBy: p.approvedByName || '',
+        receiptNumber: p.receiptNumber || '',
+        narration: p.narration || '',
+        denominations: p.denominations || {},
+      };
+    });
   }
 
   async saveMainCashierPayment(
@@ -4564,39 +4647,51 @@ export class CashDepositService {
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((s) => ({
-      id: s.id,
-      docNo: s.docNo,
-      docDate: formatIsoDate(s.docDate),
-      fromDate: formatIsoDate(s.fromDate),
-      toDate: formatIsoDate(s.toDate),
-      companyId: s.companyId,
-      company: s.company.name,
-      branchId: s.branchId,
-      branch: s.branch.name,
-      outletId: s.outletId,
-      outlet: s.outlet.name,
-      fromCashier: s.fromCashierName,
-      toBank: s.toBankName,
-      currency: s.primaryCurrencyCode,
-      baseCurrency: s.baseCurrencyCode,
-      totalTransferBase: toNumber(s.totalTransferBase),
-      narration: s.narration || '',
-      status: s.status,
-      isReconciled: s.isReconciled || false,
-      rows: s.lines.map((l) => ({
-        id: l.id,
-        currency: l.currency.code,
-        openingBalance: toNumber(l.openingBalance),
-        collection: toNumber(l.collection),
-        cashOut: toNumber(l.cashOut),
-        closingBalance: toNumber(l.closingBalance),
-        transferAmount: toNumber(l.transferAmount),
-        exRate: toNumber(l.exRate, 6),
-        baseTransferAmt: toNumber(l.baseTransferAmt),
-        denominations: l.denominations || {},
-      })),
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'main_cashier_settlement',
+      rows.map((s) => s.id),
+    );
+
+    return rows.map((s) => {
+      const meta = approvalMap.get(s.id);
+      return {
+        id: s.id,
+        docNo: s.docNo,
+        docDate: formatIsoDate(s.docDate),
+        fromDate: formatIsoDate(s.fromDate),
+        toDate: formatIsoDate(s.toDate),
+        companyId: s.companyId,
+        company: s.company.name,
+        branchId: s.branchId,
+        branch: s.branch.name,
+        outletId: s.outletId,
+        outlet: s.outlet.name,
+        fromCashier: s.fromCashierName,
+        toBank: s.toBankName,
+        currency: s.primaryCurrencyCode,
+        baseCurrency: s.baseCurrencyCode,
+        totalTransferBase: toNumber(s.totalTransferBase),
+        narration: s.narration || '',
+        status: s.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        isReconciled: s.isReconciled || false,
+        rows: s.lines.map((l) => ({
+          id: l.id,
+          currency: l.currency.code,
+          openingBalance: toNumber(l.openingBalance),
+          collection: toNumber(l.collection),
+          cashOut: toNumber(l.cashOut),
+          closingBalance: toNumber(l.closingBalance),
+          transferAmount: toNumber(l.transferAmount),
+          exRate: toNumber(l.exRate, 6),
+          baseTransferAmt: toNumber(l.baseTransferAmt),
+          denominations: l.denominations || {},
+        })),
+      };
+    });
   }
 
   async saveMainCashierSettlement(
@@ -4982,37 +5077,49 @@ export class CashDepositService {
       orderBy: [{ depositDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((d) => ({
-      id: d.id,
-      docNo: d.docNo,
-      docDate: formatIsoDate(d.docDate),
-      fromDate: formatIsoDate(d.fromDate),
-      toDate: formatIsoDate(d.toDate),
-      depositDate: formatIsoDate(d.depositDate),
-      companyId: d.companyId,
-      company: d.company.name,
-      branchId: d.branchId,
-      branch: d.branch.name,
-      outletId: d.outletId,
-      outlet: d.outlet?.name || '',
-      depositBankRefNo: d.depositBankRefNo,
-      currency: d.currency.code,
-      depositAccount: d.depositAccountName,
-      processFlowDecision: d.processFlowDecision,
-      totalCollectionAmount: toNumber(d.totalCollectionAmount),
-      settledAmount: toNumber(d.settledAmount),
-      balance: toNumber(d.balance),
-      glAccounting: d.glAccounting || [],
-      status: d.status,
-      remark: d.remark || '',
-      collectionDocs: d.collectionItems.map((i) => ({
-        docNo: i.collectionDocNo,
-        date: formatIsoDate(i.collectionDate),
-        collectionAmount: toNumber(i.collectionAmount),
-        settledAmount: toNumber(i.settledAmount),
-        balance: toNumber(i.balance),
-      })),
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'outlet_bank_deposit',
+      rows.map((d) => d.id),
+    );
+
+    return rows.map((d) => {
+      const meta = approvalMap.get(d.id);
+      return {
+        id: d.id,
+        docNo: d.docNo,
+        docDate: formatIsoDate(d.docDate),
+        fromDate: formatIsoDate(d.fromDate),
+        toDate: formatIsoDate(d.toDate),
+        depositDate: formatIsoDate(d.depositDate),
+        companyId: d.companyId,
+        company: d.company.name,
+        branchId: d.branchId,
+        branch: d.branch.name,
+        outletId: d.outletId,
+        outlet: d.outlet?.name || '',
+        depositBankRefNo: d.depositBankRefNo,
+        currency: d.currency.code,
+        depositAccount: d.depositAccountName,
+        processFlowDecision: d.processFlowDecision,
+        totalCollectionAmount: toNumber(d.totalCollectionAmount),
+        settledAmount: toNumber(d.settledAmount),
+        balance: toNumber(d.balance),
+        glAccounting: d.glAccounting || [],
+        status: d.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        remark: d.remark || '',
+        collectionDocs: d.collectionItems.map((i) => ({
+          docNo: i.collectionDocNo,
+          date: formatIsoDate(i.collectionDate),
+          collectionAmount: toNumber(i.collectionAmount),
+          settledAmount: toNumber(i.settledAmount),
+          balance: toNumber(i.balance),
+        })),
+      };
+    });
   }
 
   async createBankDeposit(user: AuthenticatedUser, dto: CreateOutletBankDepositDto) {
@@ -5472,23 +5579,35 @@ export class CashDepositService {
       orderBy: [{ depositDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((r) => ({
-      id: r.id,
-      docCode: r.docCode,
-      outlet: r.outlet.name,
-      branch: r.branch.name,
-      depositBankRefNo: r.depositBankRefNo,
-      date: formatIsoDate(r.depositDate),
-      settledAmount: toNumber(r.settledAmount),
-      currency: r.currency.code,
-      depositBank: r.depositBankName,
-      statementDate: formatIsoDate(r.statementDate),
-      statementRef: r.statementRef || '-',
-      statementAmount: toNumber(r.statementAmount),
-      variance: toNumber(r.variance),
-      status: r.status,
-      method: r.matchingMethod,
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'bank_reconciliation',
+      rows.map((r) => r.id),
+    );
+
+    return rows.map((r) => {
+      const meta = approvalMap.get(r.id);
+      return {
+        id: r.id,
+        docCode: r.docCode,
+        outlet: r.outlet.name,
+        branch: r.branch.name,
+        depositBankRefNo: r.depositBankRefNo,
+        date: formatIsoDate(r.depositDate),
+        settledAmount: toNumber(r.settledAmount),
+        currency: r.currency.code,
+        depositBank: r.depositBankName,
+        statementDate: formatIsoDate(r.statementDate),
+        statementRef: r.statementRef || '-',
+        statementAmount: toNumber(r.statementAmount),
+        variance: toNumber(r.variance),
+        status: r.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        method: r.matchingMethod,
+      };
+    });
   }
 
   async importBankStatements(user: AuthenticatedUser, dto: ImportBankStatementDto) {
@@ -5810,47 +5929,59 @@ export class CashDepositService {
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((r) => ({
-      id: r.id,
-      docNo: r.docNo,
-      docDate: formatIsoDate(r.docDate),
-      fromDate: formatIsoDate(r.fromDate),
-      toDate: formatIsoDate(r.toDate),
-      companyId: r.companyId,
-      company: r.company.name,
-      branchId: r.branchId,
-      branch: r.branch.name,
-      bankAccountId: r.bankAccountId,
-      bankAccountName: r.bankAccountName,
-      baseCurrency: r.baseCurrencyCode,
-      totalAmount: toNumber(r.totalAmount),
-      totalSettledAmount: toNumber(r.totalSettledAmount),
-      status: r.status,
-      isReconciled: r.isReconciled,
-      remark: r.remark || '',
-      items: r.items.map((i) => ({
-        id: i.id,
-        sourceTable: i.sourceTable,
-        sourcePaymentId: i.sourcePaymentId,
-        documentType:
-          i.sourceTable === 'cashier_settlement'
-            ? 'Cashier Settlement'
-            : i.sourceTable === 'main_cashier_settlement'
-              ? 'Main Cashier Settlement'
-              : i.sourceTable === 'main_cashier_payment'
-                ? 'Main Cashier Payment'
-                : 'Cashier Payment',
-        cashierName: i.cashierName,
-        cashierAccount: i.cashierAccount,
-        currencyCode: i.currencyCode,
-        paymentDocNo: i.paymentDocNo,
-        paymentDate: formatIsoDate(i.paymentDate),
-        cashAdvanceType: i.cashAdvanceType,
-        amount: toNumber(i.amount),
-        settleAmount: toNumber(i.settleAmount),
-        remark: i.remark || '',
-      })),
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'payout_reimbursement',
+      rows.map((r) => r.id),
+    );
+
+    return rows.map((r) => {
+      const meta = approvalMap.get(r.id);
+      return {
+        id: r.id,
+        docNo: r.docNo,
+        docDate: formatIsoDate(r.docDate),
+        fromDate: formatIsoDate(r.fromDate),
+        toDate: formatIsoDate(r.toDate),
+        companyId: r.companyId,
+        company: r.company.name,
+        branchId: r.branchId,
+        branch: r.branch.name,
+        bankAccountId: r.bankAccountId,
+        bankAccountName: r.bankAccountName,
+        baseCurrency: r.baseCurrencyCode,
+        totalAmount: toNumber(r.totalAmount),
+        totalSettledAmount: toNumber(r.totalSettledAmount),
+        status: r.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        isReconciled: r.isReconciled,
+        remark: r.remark || '',
+        items: r.items.map((i) => ({
+          id: i.id,
+          sourceTable: i.sourceTable,
+          sourcePaymentId: i.sourcePaymentId,
+          documentType:
+            i.sourceTable === 'cashier_settlement'
+              ? 'Cashier Settlement'
+              : i.sourceTable === 'main_cashier_settlement'
+                ? 'Main Cashier Settlement'
+                : i.sourceTable === 'main_cashier_payment'
+                  ? 'Main Cashier Payment'
+                  : 'Cashier Payment',
+          cashierName: i.cashierName,
+          cashierAccount: i.cashierAccount,
+          currencyCode: i.currencyCode,
+          paymentDocNo: i.paymentDocNo,
+          paymentDate: formatIsoDate(i.paymentDate),
+          cashAdvanceType: i.cashAdvanceType,
+          amount: toNumber(i.amount),
+          settleAmount: toNumber(i.settleAmount),
+          remark: i.remark || '',
+        })),
+      };
+    });
   }
 
   async createPayoutReimbursement(
@@ -6761,35 +6892,47 @@ export class CashDepositService {
       orderBy: [{ reconciliationDate: 'desc' }, { id: 'desc' }],
     });
 
-    return rows.map((r) => ({
-      id: r.id,
-      docNo: r.docNo,
-      reconciliationDate: formatIsoDate(r.reconciliationDate),
-      fromDate: formatIsoDate(r.fromDate),
-      toDate: formatIsoDate(r.toDate),
-      companyId: r.companyId,
-      company: r.company.name,
-      reconciliationAccountName: r.reconciliationAccountName,
-      currencyCode: r.currencyCode,
-      totalReceiveAmount: toNumber(r.totalReceiveAmount),
-      totalPayAmount: toNumber(r.totalPayAmount),
-      balanceAmount: toNumber(r.balanceAmount),
-      remarks: r.remarks || '',
-      status: r.status,
-      reconciledByName: r.reconciledByName || '',
-      items: r.items.map((i) => ({
-        id: i.id,
-        side: i.side,
-        sourceType: i.sourceType,
-        sourceId: i.sourceId,
-        documentType: i.documentType,
-        documentNo: i.documentNo,
-        documentDate: formatIsoDate(i.documentDate),
-        description: i.description || '',
-        currencyCode: i.currencyCode,
-        amount: toNumber(i.amount),
-      })),
-    }));
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'bank_reconciliation',
+      rows.map((r) => r.id),
+    );
+
+    return rows.map((r) => {
+      const meta = approvalMap.get(r.id);
+      return {
+        id: r.id,
+        docNo: r.docNo,
+        reconciliationDate: formatIsoDate(r.reconciliationDate),
+        fromDate: formatIsoDate(r.fromDate),
+        toDate: formatIsoDate(r.toDate),
+        companyId: r.companyId,
+        company: r.company.name,
+        reconciliationAccountName: r.reconciliationAccountName,
+        currencyCode: r.currencyCode,
+        totalReceiveAmount: toNumber(r.totalReceiveAmount),
+        totalPayAmount: toNumber(r.totalPayAmount),
+        balanceAmount: toNumber(r.balanceAmount),
+        remarks: r.remarks || '',
+        status: r.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        approvalInstanceId: meta?.approvalInstanceId ?? null,
+        approvalStageName: meta?.approvalStageName ?? null,
+        reconciledByName: r.reconciledByName || '',
+        items: r.items.map((i) => ({
+          id: i.id,
+          side: i.side,
+          sourceType: i.sourceType,
+          sourceId: i.sourceId,
+          documentType: i.documentType,
+          documentNo: i.documentNo,
+          documentDate: formatIsoDate(i.documentDate),
+          description: i.description || '',
+          currencyCode: i.currencyCode,
+          amount: toNumber(i.amount),
+        })),
+      };
+    });
   }
 
   // ============================================================================

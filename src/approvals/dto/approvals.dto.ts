@@ -146,8 +146,8 @@ export class SaveApprovalTemplateDto {
 }
 
 export class ApprovalDecisionDto {
-  @IsIn(['approve', 'clarify', 'reject'])
-  decision!: 'approve' | 'clarify' | 'reject';
+  @IsIn(['approve', 'clarify', 'hold', 'reject'])
+  decision!: 'approve' | 'clarify' | 'hold' | 'reject';
 
   @IsOptional()
   @IsString()
@@ -159,8 +159,8 @@ export class BatchDecisionItemDto {
   @IsInt()
   instanceId!: number;
 
-  @IsIn(['approve', 'clarify', 'reject'])
-  decision!: 'approve' | 'clarify' | 'reject';
+  @IsIn(['approve', 'clarify', 'hold', 'reject'])
+  decision!: 'approve' | 'clarify' | 'hold' | 'reject';
 
   @IsOptional()
   @IsString()

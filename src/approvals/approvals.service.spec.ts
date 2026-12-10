@@ -1140,4 +1140,67 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
       data: { currentBalance: { increment: new Prisma.Decimal(1000) }, updateUserId: checkerUser.id },
     });
   });
+
+  it('treats maxLimitBase = 0 as unlimited signing authority and lets stage approvers read their lifecycle in getStatusReport', async () => {
+    const unlimitedStage = {
+      id: 2,
+      name: 'Executive Sign-Off',
+      noOfApproval: 1,
+      noOfReject: 1,
+      approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(0), user: { fullName: 'Hassan Shareef', empNo: 'FIN-091' } }],
+    };
+    const instanceMock = {
+      id: 88,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0088',
+      title: 'High Value Deposit',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      submittedById: makerUser.id,
+      submittedBy: { id: makerUser.id, fullName: makerUser.fullName, empNo: makerUser.empNo },
+      amountBase: new Prisma.Decimal(250000),
+      baseCurrencyCode: 'MVR',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      createdAt: new Date('2026-12-10T00:00:00Z'),
+      completedAt: null,
+      decisions: [],
+      templateId: 1,
+      template: {
+        id: 1,
+        code: 'TPL-1',
+        name: 'Cash Collection Approval',
+        governedDocuments: ['cashCollectionDeposit', '__mode:always'],
+        terms: [],
+        stages: [{ stageId: 2, stageOrder: 1, stage: unlimitedStage }],
+      },
+    };
+
+    const { service } = createService(instanceMock, {
+      approvalInstance: {
+        findUnique: jest.fn().mockResolvedValue(instanceMock),
+        findMany: jest.fn().mockResolvedValue([instanceMock]),
+      },
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1, name: 'Outlet 1' }]) },
+    });
+
+    const stageApproverWithoutGlobalRead: AuthenticatedUser = {
+      ...checkerUser,
+      permissions: { approvals: { read: false, create: false, update: false, delete: false, approve: true, unblock: false } },
+    };
+
+    const report = await service.getStatusReport(stageApproverWithoutGlobalRead, {});
+    expect(report.items).toHaveLength(1);
+    expect(report.items[0].canCurrentUserApprove).toBe(true);
+
+    const decision = await service.decide(stageApproverWithoutGlobalRead, 88, {
+      decision: 'approve',
+      comment: 'Unlimited executive sign-off verified',
+    });
+    expect(decision.status).toBe('Approved');
+  });
 });
