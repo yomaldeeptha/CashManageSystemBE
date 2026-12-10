@@ -1947,14 +1947,27 @@ describe('CashDepositService', () => {
     expect(mvrRow?.closingBalance).toBe(2000);
   });
 
-  it('TC-CC-05: Step 4 Payout Reimbursement replenishes cashier closing balance in auto-load', async () => {
+  it('TC-CC-05: Step 4 Payout Reimbursement replenishes funded imprest float (baseLimit > 0) while leaving zero-limit sales cash drawers untouched', async () => {
     const mvr = { id: 1, code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf', isBase: true };
     const prisma = {
       ...makeScopeMocks(),
       employee: { findUnique: jest.fn().mockResolvedValue({ id: 2, name: 'Assistant Cashier', empNo: 'EMP-02' }) },
       user: { findMany: jest.fn().mockResolvedValue([{ id: 2 }]) },
       currency: { findMany: jest.fn().mockResolvedValue([mvr]) },
-      floatAccount: { findMany: jest.fn().mockResolvedValue([]) },
+      // Funded imprest float (baseLimit = 1500, currentBalance restored to 1500 after reimbursement)
+      floatAccount: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 1,
+            currencyId: 1,
+            assignedEmployeeId: 2,
+            baseLimit: new Prisma.Decimal(1500),
+            currentBalance: new Prisma.Decimal(1500),
+            currency: mvr,
+            outlet: null,
+          },
+        ]),
+      },
       cashierSettlement: { findMany: jest.fn().mockResolvedValue([]) },
       cashDeposit: {
         findMany: jest.fn().mockResolvedValue([
@@ -1966,7 +1979,7 @@ describe('CashDepositService', () => {
           },
         ]),
       },
-      // Paid 1500 MVR out of collected cash, and 1500 MVR was already reimbursed back to the cashier!
+      // Paid 1500 MVR from imprest float, and 1500 MVR was reimbursed back into the imprest float
       cashierPayment: {
         findMany: jest.fn().mockResolvedValue([
           {
@@ -2004,10 +2017,11 @@ describe('CashDepositService', () => {
       cashierLevel: 'Assistant Cashier',
     });
     const mvrRow = autoLoad.rows.find((r) => r.currency === 'MVR');
-    // Collection (5000) + Reimbursed replenishment (1500) - Payment cashOut (1500) = 5000 closing balance!
+    // Imprest opening (1500) + Collection (5000) + Imprest Reimb (1500) - CashOut (1500) = 6500 (1500 imprest + 5000 sales cash)
+    expect(mvrRow?.openingBalance).toBe(1500);
     expect(mvrRow?.collection).toBe(6500);
     expect(mvrRow?.cashOut).toBe(1500);
-    expect(mvrRow?.closingBalance).toBe(5000);
+    expect(mvrRow?.closingBalance).toBe(6500);
   });
 
   it('TC-CC-06: Step 5 Main Cash Collection Receipt clears 1015 Cash in Transit and books overage variance to 5190', async () => {
@@ -2497,5 +2511,163 @@ describe('CashDepositService', () => {
     expect(mvrRow?.collection).toBe(9950);
     expect(mvrRow?.cashOut).toBe(1950);
     expect(mvrRow?.closingBalance).toBe(8000);
+  });
+
+  it('TC-CC-12: Main Cashier collects 20,000 and pays out 8,000 (even after Payout Reimbursement on prior day) -> next-day & range Balance in Hand MUST be 12,000 (never 28,000)', async () => {
+    const mvr = { id: 1, code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf', isBase: true };
+    const prisma = {
+      ...makeScopeMocks(),
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 3, name: 'Main Cashier', empNo: 'EMP-03' }) },
+      user: { findMany: jest.fn().mockResolvedValue([{ id: 6 }]) },
+      currency: { findMany: jest.fn().mockResolvedValue([mvr]) },
+      // Zero-limit Main Cashier cash drawer (baseLimit=0, currentBalance=0)
+      floatAccount: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 2,
+            currencyId: 1,
+            assignedEmployeeId: 3,
+            baseLimit: new Prisma.Decimal(0),
+            currentBalance: new Prisma.Decimal(0),
+            currency: mvr,
+            outlet: null,
+          },
+        ]),
+      },
+      mainCashierSettlement: { findMany: jest.fn().mockResolvedValue([]) },
+      cashCollectionReceipt: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 7,
+            receiptDate: new Date('2026-12-09T00:00:00Z'),
+            lines: [{ currency: mvr, receiptAmount: new Prisma.Decimal(20000), denominations: {} }],
+          },
+        ]),
+      },
+      mainCashierPayment: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 6,
+            paymentDate: new Date('2026-12-09T00:00:00Z'),
+            floatAccountId: 2,
+            isReimbursed: true,
+            reimbursedAmount: new Prisma.Decimal(8000),
+            currency: mvr,
+            amount: new Prisma.Decimal(8000),
+          },
+        ]),
+      },
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+      resolveRate: jest.fn().mockResolvedValue(new Decimal(1)),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    // 1. Next day (2026-12-10 -> Balance in Hand call): Opening MUST be 20000 - 8000 = 12000, Closing = 12000!
+    const nextDay = await service.getSettlementAutoLoad(outletCashier, {
+      companyId: 1,
+      fromCashierId: 3,
+      fromCashier: 'Main Cashier',
+      fromDate: '2026-12-10',
+      toDate: '2026-12-10',
+      cashierLevel: 'Main Cashier',
+    });
+    const nextRow = nextDay.rows.find((r) => r.currency === 'MVR');
+    expect(nextRow?.openingBalance).toBe(12000);
+    expect(nextRow?.collection).toBe(0);
+    expect(nextRow?.cashOut).toBe(0);
+    expect(nextRow?.closingBalance).toBe(12000);
+
+    // 2. 7-day settlement window (2026-12-03..2026-12-10): Opening 0, Collection 20000, CashOut 8000, Closing = 12000!
+    const rangeRes = await service.getSettlementAutoLoad(outletCashier, {
+      companyId: 1,
+      fromCashierId: 3,
+      fromCashier: 'Main Cashier',
+      fromDate: '2026-12-03',
+      toDate: '2026-12-10',
+      cashierLevel: 'Main Cashier',
+    });
+    const rangeRow = rangeRes.rows.find((r) => r.currency === 'MVR');
+    expect(rangeRow?.openingBalance).toBe(0);
+    expect(rangeRow?.collection).toBe(20000);
+    expect(rangeRow?.cashOut).toBe(8000);
+    expect(rangeRow?.closingBalance).toBe(12000);
+  });
+
+  it('TC-CC-13: Same-day collection occurring AFTER a morning settlement is still carried forward to next day opening balance', async () => {
+    const mvr = { id: 1, code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf', isBase: true };
+    const prisma = {
+      ...makeScopeMocks(),
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 2, name: 'Assistant Cashier', empNo: 'EMP-02' }) },
+      user: { findMany: jest.fn().mockResolvedValue([{ id: 6 }]) },
+      currency: { findMany: jest.fn().mockResolvedValue([mvr]) },
+      floatAccount: { findMany: jest.fn().mockResolvedValue([]) },
+      cashierSettlement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 8,
+            toDate: new Date('2026-12-09T00:00:00Z'),
+            createdAt: new Date('2026-12-09T10:30:00Z'),
+            lines: [{ currency: mvr, closingBalance: new Prisma.Decimal(20000), transferAmount: new Prisma.Decimal(20000) }],
+          },
+        ]),
+      },
+      cashDeposit: {
+        findMany: jest.fn().mockResolvedValue([
+          // Morning collection BEFORE settlement -> already settled (ignored)
+          {
+            id: 1,
+            collectionDate: new Date('2026-12-09T00:00:00Z'),
+            createdAt: new Date('2026-12-09T09:00:00Z'),
+            currencies: [{ currency: mvr, amount: new Prisma.Decimal(20000) }],
+            denominations: [],
+          },
+          // Afternoon collection AFTER settlement on SAME day -> MUST carry forward to Dec 10 opening!
+          {
+            id: 2,
+            collectionDate: new Date('2026-12-09T00:00:00Z'),
+            createdAt: new Date('2026-12-09T16:00:00Z'),
+            currencies: [{ currency: mvr, amount: new Prisma.Decimal(7000) }],
+            denominations: [],
+          },
+        ]),
+      },
+      cashierPayment: { findMany: jest.fn().mockResolvedValue([]) },
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+      resolveRate: jest.fn().mockResolvedValue(new Decimal(1)),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    const res = await service.getSettlementAutoLoad(outletCashier, {
+      companyId: 1,
+      fromCashierId: 2,
+      fromDate: '2026-12-10',
+      toDate: '2026-12-10',
+      cashierLevel: 'Assistant Cashier',
+    });
+    const row = res.rows.find((r) => r.currency === 'MVR');
+    expect(row?.openingBalance).toBe(7000);
+    expect(row?.closingBalance).toBe(7000);
   });
 });

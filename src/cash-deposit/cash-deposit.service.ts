@@ -1926,10 +1926,14 @@ export class CashDepositService {
           ? await tx.floatAccount.findFirst({ where: { name: { equals: dto.floatAccount, mode: 'insensitive' } } })
           : null;
 
-      // If selected float account currency differs, find an active float account matching transaction currency
+      // If selected float account currency differs, find an active float account matching transaction currency for this cashier
       if (floatAcc && floatAcc.currencyId !== cur.id) {
         const currencyFloat = await tx.floatAccount.findFirst({
-          where: { currencyId: cur.id, isActive: true },
+          where: {
+            currencyId: cur.id,
+            isActive: true,
+            ...(resolvedCashierId ? { assignedEmployeeId: resolvedCashierId } : {}),
+          },
           orderBy: { id: 'asc' },
         });
         floatAcc = currencyFloat;
@@ -2229,8 +2233,13 @@ export class CashDepositService {
             : null;
 
       if (floatAcc && floatAcc.currencyId !== cur.id) {
+        const ownerId = dto.cashierId || existing.cashierId || undefined;
         floatAcc = await tx.floatAccount.findFirst({
-          where: { currencyId: cur.id, isActive: true },
+          where: {
+            currencyId: cur.id,
+            isActive: true,
+            ...(ownerId ? { assignedEmployeeId: ownerId } : {}),
+          },
           orderBy: { id: 'asc' },
         });
       }
@@ -2695,6 +2704,7 @@ export class CashDepositService {
       floatMaxAddBack: Decimal;
       unboundedFloatAddBack: boolean;
       priorSettlementDate: Date | null;
+      priorSettlementCreatedAt: Date | null;
       priorSettlementCarryForward: Decimal;
       hasPriorSettlement: boolean;
       preCollections: Decimal;
@@ -2722,6 +2732,7 @@ export class CashDepositService {
           floatMaxAddBack: new Decimal(0),
           unboundedFloatAddBack: false,
           priorSettlementDate: null,
+          priorSettlementCreatedAt: null,
           priorSettlementCarryForward: new Decimal(0),
           hasPriorSettlement: false,
           preCollections: new Decimal(0),
@@ -2780,24 +2791,40 @@ export class CashDepositService {
     });
 
     const assignedFloatIdSet = new Set<number>();
+    const imprestFloatIdSet = new Set<number>();
     for (const f of filteredAssignedFloats) {
       const b = ensureBucket(f.currency);
       b.assignedFloatIds.push(f.id);
       assignedFloatIdSet.add(f.id);
       const curBal = toDecimal(f.currentBalance);
       b.floatCurrentBalance = b.floatCurrentBalance.plus(curBal);
-      // Track maximum amount that could have been deducted from an imprest float (baseLimit - currentBalance).
-      // Zero-limit cash drawers (baseLimit=0, currentBalance=0) never had float balance decremented, so add-back = 0.
+      // Funded imprest floats (baseLimit > 0) vs zero-limit sales cash drawers (baseLimit=0, currentBalance=0).
+      // Zero-limit cash drawers never decrement floatAccount.currentBalance, so float add-back & preFloatCashOut = 0.
       const rawLimit = (f as { baseLimit?: Prisma.Decimal | number | null }).baseLimit;
       if (rawLimit !== undefined && rawLimit !== null) {
         const limDec = toDecimal(rawLimit);
-        if (limDec.gt(curBal)) {
-          b.floatMaxAddBack = b.floatMaxAddBack.plus(limDec.minus(curBal));
+        if (limDec.gt(0)) {
+          imprestFloatIdSet.add(f.id);
+          if (limDec.gt(curBal)) {
+            b.floatMaxAddBack = b.floatMaxAddBack.plus(limDec.minus(curBal));
+          }
         }
       } else if (curBal.gt(0)) {
+        imprestFloatIdSet.add(f.id);
         b.unboundedFloatAddBack = true;
       }
     }
+
+    const isAfterPriorSettlement = (b: CurrencyBucket, txDateMs: number, txCreatedAt?: Date | null) => {
+      if (!b.hasPriorSettlement) return true;
+      if (!b.priorSettlementDate) return false;
+      const priorMs = b.priorSettlementDate.getTime();
+      if (txDateMs > priorMs) return true;
+      if (txDateMs === priorMs && b.priorSettlementCreatedAt && txCreatedAt) {
+        return txCreatedAt.getTime() > b.priorSettlementCreatedAt.getTime();
+      }
+      return false;
+    };
 
     let collectionCount = 0;
     let paymentCount = 0;
@@ -2838,6 +2865,7 @@ export class CashDepositService {
               if (!b.hasPriorSettlement) {
                 b.hasPriorSettlement = true;
                 b.priorSettlementDate = s.toDate;
+                b.priorSettlementCreatedAt = (s as { createdAt?: Date | null }).createdAt ?? null;
                 const remaining = toDecimal(line.closingBalance).minus(toDecimal(line.transferAmount));
                 b.priorSettlementCarryForward = remaining.gt(0) ? roundMoney(remaining) : new Decimal(0);
               }
@@ -2893,7 +2921,7 @@ export class CashDepositService {
           if (isInRange) {
             b.inRangeCollection = b.inRangeCollection.plus(amt);
           } else if (depMs < fromMs) {
-            if (!b.hasPriorSettlement || (b.priorSettlementDate && depMs > b.priorSettlementDate.getTime())) {
+            if (isAfterPriorSettlement(b, depMs, (dep as { createdAt?: Date | null }).createdAt)) {
               b.preCollections = b.preCollections.plus(amt);
             }
           }
@@ -2943,31 +2971,32 @@ export class CashDepositService {
           const b = ensureBucket(pay.currency);
           const amt = toDecimal(pay.amount);
           const reimbAmt = pay.isReimbursed ? toDecimal(pay.reimbursedAmount ?? 0) : new Decimal(0);
-          const deductedFromAssignedFloat =
-            pay.floatAccountId !== null && assignedFloatIdSet.has(pay.floatAccountId);
+          const deductedFromImprestFloat =
+            pay.floatAccountId !== null && imprestFloatIdSet.has(pay.floatAccountId);
 
           if (payMs >= fromMs && payMs <= toMs) {
             paymentCount += 1;
             b.inRangeCashOut = b.inRangeCashOut.plus(amt);
-            // If Finance reimbursed this payout back into the cashier's cash/float, count replenishment as inflow
-            if (reimbAmt.gt(0)) {
+            // Only count reimbursement as cashier cash inflow if it physically replenished a funded imprest float (baseLimit > 0).
+            // For zero-limit sales cash drawers, Payout Reimbursement deposits into Deposit Control / Main Bank, NOT back into cashier cash on hand.
+            if (deductedFromImprestFloat && reimbAmt.gt(0)) {
               b.inRangeCollection = b.inRangeCollection.plus(reimbAmt);
             }
           } else if (payMs < fromMs) {
-            if (!b.hasPriorSettlement || (b.priorSettlementDate && payMs > b.priorSettlementDate.getTime())) {
+            if (isAfterPriorSettlement(b, payMs, (pay as { createdAt?: Date | null }).createdAt)) {
               b.preCashOut = b.preCashOut.plus(amt);
-              if (reimbAmt.gt(0)) {
+              if (deductedFromImprestFloat && reimbAmt.gt(0)) {
                 b.preCollections = b.preCollections.plus(reimbAmt);
               }
-              if (deductedFromAssignedFloat) {
+              if (deductedFromImprestFloat && !pay.isReimbursed) {
                 b.preFloatCashOut = b.preFloatCashOut.plus(amt);
               }
             }
           }
 
-          // Any unreimbursed payment on/after fromDate already decremented floatAccount.currentBalance;
-          // add it back when deriving Opening Float Balance as of start-of-fromDate so Cash Out is never double-subtracted.
-          if (payMs >= fromMs && deductedFromAssignedFloat && !pay.isReimbursed) {
+          // Any unreimbursed payment on/after fromDate that actually decremented a funded imprest float
+          // is added back when deriving Opening Float Balance as of start-of-fromDate so Cash Out is never double-subtracted.
+          if (payMs >= fromMs && deductedFromImprestFloat && !pay.isReimbursed) {
             b.postOrInRangeUnreimbursedFloatCashOut = b.postOrInRangeUnreimbursedFloatCashOut.plus(amt);
           }
         }
@@ -3010,6 +3039,7 @@ export class CashDepositService {
               if (!b.hasPriorSettlement) {
                 b.hasPriorSettlement = true;
                 b.priorSettlementDate = s.toDate;
+                b.priorSettlementCreatedAt = (s as { createdAt?: Date | null }).createdAt ?? null;
                 const remaining = toDecimal(line.closingBalance).minus(toDecimal(line.transferAmount));
                 b.priorSettlementCarryForward = remaining.gt(0) ? roundMoney(remaining) : new Decimal(0);
               }
@@ -3080,7 +3110,7 @@ export class CashDepositService {
               b.suggestedDenominations[k] = (b.suggestedDenominations[k] || 0) + q;
             }
           } else if (recMs < fromMs) {
-            if (!b.hasPriorSettlement || (b.priorSettlementDate && recMs > b.priorSettlementDate.getTime())) {
+            if (isAfterPriorSettlement(b, recMs, (rec as { createdAt?: Date | null }).createdAt)) {
               b.preCollections = b.preCollections.plus(amt);
             }
           }
@@ -3123,27 +3153,27 @@ export class CashDepositService {
         const b = ensureBucket(pay.currency);
         const amt = toDecimal(pay.amount);
         const reimbAmt = pay.isReimbursed ? toDecimal(pay.reimbursedAmount ?? 0) : new Decimal(0);
-        const deductedFromAssignedFloat =
-          pay.floatAccountId !== null && assignedFloatIdSet.has(pay.floatAccountId);
+        const deductedFromImprestFloat =
+          pay.floatAccountId !== null && imprestFloatIdSet.has(pay.floatAccountId);
 
         if (payMs >= fromMs && payMs <= toMs) {
           paymentCount += 1;
           b.inRangeCashOut = b.inRangeCashOut.plus(amt);
-          if (reimbAmt.gt(0)) {
+          if (deductedFromImprestFloat && reimbAmt.gt(0)) {
             b.inRangeCollection = b.inRangeCollection.plus(reimbAmt);
           }
         } else if (payMs < fromMs) {
-          if (!b.hasPriorSettlement || (b.priorSettlementDate && payMs > b.priorSettlementDate.getTime())) {
+          if (isAfterPriorSettlement(b, payMs, (pay as { createdAt?: Date | null }).createdAt)) {
             b.preCashOut = b.preCashOut.plus(amt);
-            if (reimbAmt.gt(0)) {
+            if (deductedFromImprestFloat && reimbAmt.gt(0)) {
               b.preCollections = b.preCollections.plus(reimbAmt);
             }
-            if (deductedFromAssignedFloat) {
+            if (deductedFromImprestFloat && !pay.isReimbursed) {
               b.preFloatCashOut = b.preFloatCashOut.plus(amt);
             }
           }
         }
-        if (payMs >= fromMs && deductedFromAssignedFloat && !pay.isReimbursed) {
+        if (payMs >= fromMs && deductedFromImprestFloat && !pay.isReimbursed) {
           b.postOrInRangeUnreimbursedFloatCashOut = b.postOrInRangeUnreimbursedFloatCashOut.plus(amt);
         }
       }
@@ -3182,7 +3212,11 @@ export class CashDepositService {
           ? b.postOrInRangeUnreimbursedFloatCashOut
           : Decimal.min(b.postOrInRangeUnreimbursedFloatCashOut, b.floatMaxAddBack);
         const floatAtFromDate = b.floatCurrentBalance.plus(effectiveFloatAddBack);
-        const preNonFloatOut = Decimal.max(0, b.preCashOut.minus(b.preFloatCashOut));
+        const remainingImprestDepletion = Decimal.max(0, b.floatMaxAddBack.minus(effectiveFloatAddBack));
+        const effectivePreFloatOut = b.unboundedFloatAddBack
+          ? b.preFloatCashOut
+          : Decimal.min(b.preFloatCashOut, remainingImprestDepletion);
+        const preNonFloatOut = Decimal.max(0, b.preCashOut.minus(effectivePreFloatOut));
         openingDec = floatAtFromDate.plus(b.preCollections).minus(preNonFloatOut);
       } else {
         openingDec = b.preCollections.minus(b.preCashOut);
@@ -4049,7 +4083,14 @@ export class CashDepositService {
 
       if (floatAcc && floatAcc.currencyId !== cur.id) {
         const currencyFloat = await tx.floatAccount.findFirst({
-          where: { currencyId: cur.id, isActive: true },
+          where: {
+            currencyId: cur.id,
+            isActive: true,
+            OR: [
+              ...(dto.cashierId ? [{ assignedEmployeeId: dto.cashierId }] : []),
+              { assignedEmployeeId: null },
+            ],
+          },
           orderBy: { id: 'asc' },
         });
         floatAcc = currencyFloat;
@@ -6142,6 +6183,7 @@ export class CashDepositService {
           }
 
           let floatGlAccountId: number | null = null;
+          let actualFloatReplenish = new Decimal(0);
           if (i.floatAccountId) {
             const existingFloat = tx.floatAccount?.findUnique
               ? await tx.floatAccount.findUnique({ where: { id: i.floatAccountId } })
@@ -6150,14 +6192,14 @@ export class CashDepositService {
             if (existingFloat) {
               const baseLim = toDecimal(existingFloat.baseLimit ?? 0);
               const curBal = toDecimal(existingFloat.currentBalance ?? 0);
-              // Only replenish imprest float capacity up to baseLimit; zero-limit cash drawers track cash via live balance & GL
+              // Only replenish imprest float capacity up to baseLimit; zero-limit sales cash drawers do NOT receive physical cash back on payout reimbursement.
               const maxReplenish = baseLim.gt(0) ? Decimal.max(0, baseLim.minus(curBal)) : new Decimal(0);
-              const actualReplenish = Decimal.min(i.settleAmount, maxReplenish);
-              if (actualReplenish.gt(0)) {
+              actualFloatReplenish = roundMoney(Decimal.min(i.settleAmount, maxReplenish));
+              if (actualFloatReplenish.gt(0)) {
                 await tx.floatAccount.update({
                   where: { id: i.floatAccountId },
                   data: {
-                    currentBalance: { increment: toPrismaDecimal(actualReplenish) },
+                    currentBalance: { increment: toPrismaDecimal(actualFloatReplenish) },
                     updateUserId: user.id,
                   },
                 });
@@ -6171,23 +6213,48 @@ export class CashDepositService {
                 i.sourceTable === 'main_cashier_payment'
                   ? GL_MAPPING_KEYS.MAIN_CASHIER_CASH
                   : GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH;
-              glLines.push(
-                {
-                  glAccountId: floatGlAccountId,
-                  mappingKey: targetCashMapping,
-                  currencyCode: i.currencyCode,
-                  debitAmount: i.settleAmount,
-                  floatAccountId: i.floatAccountId,
-                  description: `Payout Reimbursement Replenishment (${i.paymentDocNo})`,
-                },
-                {
-                  mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
-                  currencyCode: i.currencyCode,
-                  creditAmount: i.settleAmount,
-                  bankAccountId: dto.bankAccountId ?? null,
-                  description: `Payout Reimbursement Funded via ${dto.bankAccountName} (${i.paymentDocNo})`,
-                },
-              );
+              const salesCashDepositPortion = roundMoney(i.settleAmount.minus(actualFloatReplenish));
+              // Standard Accounting:
+              // 1. Sales-cash payout reimbursement deposits into Deposit Control Clearing (Dr 1030) and clears Cashier Payout & Advance Clearing (Cr 1210),
+              //    so Cashier Cash GL (ASAC/MCASH) stays equal to actual physical cash on hand AND Deposit Control Receive matches Outlet Sales!
+              if (salesCashDepositPortion.gt(0)) {
+                glLines.push(
+                  {
+                    mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+                    currencyCode: i.currencyCode,
+                    debitAmount: salesCashDepositPortion,
+                    bankAccountId: dto.bankAccountId ?? null,
+                    description: `Payout Reimbursement Deposit via ${dto.bankAccountName} (${i.paymentDocNo})`,
+                  },
+                  {
+                    mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
+                    currencyCode: i.currencyCode,
+                    creditAmount: salesCashDepositPortion,
+                    floatAccountId: i.floatAccountId,
+                    description: `Clear Reimbursed Cashier Payout Voucher (${i.paymentDocNo})`,
+                  },
+                );
+              }
+              // 2. Funded imprest float replenishment (only when baseLimit > 0) restores Cash GL (Dr ASAC/MCASH) & clears Advance Clearing (Cr 1210).
+              if (actualFloatReplenish.gt(0)) {
+                glLines.push(
+                  {
+                    glAccountId: floatGlAccountId,
+                    mappingKey: targetCashMapping,
+                    currencyCode: i.currencyCode,
+                    debitAmount: actualFloatReplenish,
+                    floatAccountId: i.floatAccountId,
+                    description: `Imprest Float Replenishment (${i.paymentDocNo})`,
+                  },
+                  {
+                    mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
+                    currencyCode: i.currencyCode,
+                    creditAmount: actualFloatReplenish,
+                    floatAccountId: i.floatAccountId,
+                    description: `Clear Imprest Float Payout Voucher (${i.paymentDocNo})`,
+                  },
+                );
+              }
             } else if (i.sourceTable === 'cashier_settlement') {
               glLines.push(
                 {
