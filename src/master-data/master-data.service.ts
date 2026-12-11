@@ -437,6 +437,9 @@ export class MasterDataService {
         if (this.prisma.glJournalLine?.groupBy) {
           const grouped = await this.prisma.glJournalLine.groupBy({
             by: ['glAccountId'],
+            where: {
+              journalEntry: { status: { in: ['Posted', 'Reversed'] } },
+            },
             _sum: { debitBase: true, creditBase: true },
           });
           for (const g of grouped) {
@@ -452,12 +455,21 @@ export class MasterDataService {
           const netBalance = Number((isCredit ? sums.cr - sums.dr : sums.dr - sums.cr).toFixed(2));
           return {
             id: g.id,
+            companyId: g.companyId,
+            parentAccountId: g.parentAccountId,
             code: g.code,
             name: g.name,
             category: g.category,
+            accountType: g.accountType || g.category,
+            accountSubType: g.accountSubType || '',
             normalBalance: g.normalBalance || 'Debit',
+            isHeader: Boolean(g.isHeader),
+            isControlAccount: Boolean(g.isControlAccount),
             isCashBank: g.isCashBank,
+            isBankAccount: Boolean(g.isBankAccount),
+            allowManualPosting: Boolean(g.allowManualPosting),
             allowNegativeBalance: Boolean(g.allowNegativeBalance),
+            currencyCode: g.currencyCode || '',
             debitBalance: sums.dr,
             creditBalance: sums.cr,
             currentBalance: netBalance,

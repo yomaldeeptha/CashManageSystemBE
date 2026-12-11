@@ -47,8 +47,12 @@ model Company {
   varianceIncidents             VarianceIncident[]
   cashierPayoutReimbursements   CashierPayoutReimbursement[]
   depositControlReconciliations DepositControlReconciliation[]
+  glAccounts                    GlAccount[]
   glAccountMappings             GlAccountMapping[]
   glJournalEntries              GlJournalEntry[]
+  accountingPeriods             AccountingPeriod[]
+  accountingPostingEvents       AccountingPostingEvent[]
+  openingBalanceBatches         OpeningBalanceBatch[]
 
   @@index([isActive])
   @@index([createUserId])
@@ -475,46 +479,73 @@ model FloatAccount {
 }
 
 model GlAccount {
-  id                   Int      @id @default(autoincrement())
-  code                 String   @unique @db.VarChar(50)
-  name                 String   @db.VarChar(150)
-  category             String   @db.VarChar(50)
-  normalBalance        String   @default("Debit") @db.VarChar(10)
-  isCashBank           Boolean  @default(false)
-  allowNegativeBalance Boolean  @default(false)
-  isActive             Boolean  @default(true)
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
-  createUserId         Int?
-  updateUserId         Int?
+  id                      Int       @id @default(autoincrement())
+  companyId               Int?
+  code                    String    @unique @db.VarChar(50)
+  name                    String    @db.VarChar(150)
+  parentAccountId         Int?
+  isHeader                Boolean   @default(false)
+  accountType             String    @default("Asset") @db.VarChar(30)
+  accountSubType          String?   @db.VarChar(60)
+  category                String    @db.VarChar(50)
+  normalBalance           String    @default("Debit") @db.VarChar(10)
+  isControlAccount        Boolean   @default(false)
+  isCashBank              Boolean   @default(false)
+  isBankAccount           Boolean   @default(false)
+  isReconciliationAccount Boolean   @default(false)
+  allowManualPosting      Boolean   @default(true)
+  allowNegativeBalance    Boolean   @default(false)
+  currencyCode            String?   @db.VarChar(10)
+  effectiveFrom           DateTime? @db.Date
+  effectiveTo             DateTime? @db.Date
+  description             String?   @db.VarChar(500)
+  isActive                Boolean   @default(true)
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+  createUserId            Int?
+  updateUserId            Int?
 
-  expenseCategories ExpenseCategory[]
-  paymentTypes      PaymentType[]
-  floatAccounts     FloatAccount[]
-  bankAccounts      BankAccount[]
-  accountMappings   GlAccountMapping[]
-  journalLines      GlJournalLine[]
+  company            Company?             @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  parentAccount      GlAccount?           @relation("GlAccountHierarchy", fields: [parentAccountId], references: [id], onDelete: Restrict)
+  childAccounts      GlAccount[]          @relation("GlAccountHierarchy")
+  expenseCategories  ExpenseCategory[]
+  paymentTypes       PaymentType[]
+  floatAccounts      FloatAccount[]
+  bankAccounts       BankAccount[]
+  accountMappings    GlAccountMapping[]
+  journalLines       GlJournalLine[]
+  openingBalanceRows OpeningBalanceLine[]
 
+  @@index([companyId])
+  @@index([parentAccountId])
+  @@index([accountType, isActive])
   @@index([createUserId])
   @@index([updateUserId])
   @@map("gl_accounts")
 }
 
 // ============================================================================
-// STANDARD ACCOUNTING: GL ACCOUNT DETERMINATION & DOUBLE-ENTRY JOURNAL LEDGER
+// STANDARD ACCOUNTING: GL ACCOUNT DETERMINATION, PERIODS & DOUBLE-ENTRY LEDGER
 // ============================================================================
 
 model GlAccountMapping {
-  id           Int      @id @default(autoincrement())
-  companyId    Int?
-  mappingKey   String   @db.VarChar(80)
-  glAccountId  Int
-  description  String?  @db.VarChar(255)
-  isActive     Boolean  @default(true)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-  createUserId Int?
-  updateUserId Int?
+  id                  Int       @id @default(autoincrement())
+  companyId           Int?
+  branchId            Int?
+  mappingKey          String    @db.VarChar(80)
+  sourceDocType       String?   @db.VarChar(60)
+  eventType           String?   @db.VarChar(60)
+  debitOrCredit       String?   @db.VarChar(10)
+  glAccountId         Int
+  allowManualOverride Boolean   @default(false)
+  effectiveFrom       DateTime? @db.Date
+  effectiveTo         DateTime? @db.Date
+  description         String?   @db.VarChar(255)
+  isActive            Boolean   @default(true)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+  createUserId        Int?
+  updateUserId        Int?
 
   company   Company?  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   glAccount GlAccount @relation(fields: [glAccountId], references: [id], onDelete: Restrict)
@@ -522,65 +553,211 @@ model GlAccountMapping {
   @@unique([companyId, mappingKey])
   @@index([mappingKey])
   @@index([glAccountId])
+  @@index([branchId])
   @@map("gl_account_mappings")
 }
 
+model AccountingPeriod {
+  id             Int       @id @default(autoincrement())
+  companyId      Int
+  fiscalYear     Int
+  periodCode     String    @db.VarChar(30)
+  name           String    @db.VarChar(100)
+  startDate      DateTime  @db.Date
+  endDate        DateTime  @db.Date
+  status         String    @default("Open") @db.VarChar(20)
+  closedById     Int?
+  closedByName   String?   @db.VarChar(150)
+  closedAt       DateTime?
+  closeReason    String?   @db.VarChar(500)
+  reopenedById   Int?
+  reopenedByName String?   @db.VarChar(150)
+  reopenedAt     DateTime?
+  reopenReason   String?   @db.VarChar(500)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  createUserId   Int?
+  updateUserId   Int?
+
+  company        Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  journalEntries GlJournalEntry[]
+
+  @@unique([companyId, periodCode])
+  @@index([companyId, startDate, endDate])
+  @@index([companyId, status])
+  @@map("accounting_periods")
+}
+
 model GlJournalEntry {
-  id                Int      @id @default(autoincrement())
-  entryNo           String   @unique @db.VarChar(60)
-  postingDate       DateTime @db.Date
+  id                Int       @id @default(autoincrement())
+  entryNo           String    @unique @db.VarChar(60)
+  postingDate       DateTime  @db.Date
+  documentDate      DateTime? @db.Date
+  periodId          Int?
   companyId         Int
   branchId          Int?
   outletId          Int?
-  sourceEntityType  String   @db.VarChar(60)
+  sourceEntityType  String    @db.VarChar(60)
   sourceEntityId    Int
-  sourceDocNo       String   @db.VarChar(80)
-  memo              String?  @db.Text
-  baseCurrencyCode  String   @default("MVR") @db.VarChar(10)
-  totalDebitBase    Decimal  @default(0) @db.Decimal(18, 4)
-  totalCreditBase   Decimal  @default(0) @db.Decimal(18, 4)
-  status            String   @default("Posted") @db.VarChar(30)
+  sourceDocNo       String    @db.VarChar(80)
+  sourceEventKey    String?   @unique @db.VarChar(140)
+  externalRef       String?   @db.VarChar(120)
+  memo              String?   @db.Text
+  baseCurrencyCode  String    @default("MVR") @db.VarChar(10)
+  totalDebitBase    Decimal   @default(0) @db.Decimal(18, 4)
+  totalCreditBase   Decimal   @default(0) @db.Decimal(18, 4)
+  status            String    @default("Posted") @db.VarChar(30)
+  isManual          Boolean   @default(false)
+  isOpeningBalance  Boolean   @default(false)
+  isYearEndClosing  Boolean   @default(false)
   reversedByEntryId Int?
+  reversesEntryId   Int?
+  postedById        Int?
+  postedAt          DateTime?
+  approvedById      Int?
+  approvedAt        DateTime?
+  rejectionReason   String?   @db.VarChar(500)
+  version           Int       @default(1)
   createdById       Int?
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
   createUserId      Int?
   updateUserId      Int?
 
-  company Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  lines   GlJournalLine[]
+  company               Company                  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  period                AccountingPeriod?        @relation(fields: [periodId], references: [id], onDelete: SetNull)
+  lines                 GlJournalLine[]
+  postingEvents         AccountingPostingEvent[]
+  openingBalanceBatches OpeningBalanceBatch[]
 
-  @@index([companyId, postingDate])
+  @@index([companyId, postingDate, status])
   @@index([sourceEntityType, sourceEntityId])
   @@index([status])
+  @@index([periodId])
   @@map("gl_journal_entries")
 }
 
 model GlJournalLine {
-  id             Int      @id @default(autoincrement())
+  id             Int       @id @default(autoincrement())
   journalEntryId Int
-  lineNo         Int      @default(1)
+  lineNo         Int       @default(1)
   glAccountId    Int
-  currencyCode   String   @db.VarChar(10)
-  exRate         Decimal  @default(1) @db.Decimal(18, 6)
-  debitAmount    Decimal  @default(0) @db.Decimal(18, 4)
-  creditAmount   Decimal  @default(0) @db.Decimal(18, 4)
-  debitBase      Decimal  @default(0) @db.Decimal(18, 4)
-  creditBase     Decimal  @default(0) @db.Decimal(18, 4)
+  currencyCode   String    @db.VarChar(10)
+  exRate         Decimal   @default(1) @db.Decimal(18, 6)
+  rateDate       DateTime? @db.Date
+  debitAmount    Decimal   @default(0) @db.Decimal(18, 4)
+  creditAmount   Decimal   @default(0) @db.Decimal(18, 4)
+  debitBase      Decimal   @default(0) @db.Decimal(18, 4)
+  creditBase     Decimal   @default(0) @db.Decimal(18, 4)
+  branchId       Int?
+  outletId       Int?
+  departmentId   Int?
+  costCenter     String?   @db.VarChar(80)
   cashierId      Int?
   floatAccountId Int?
   bankAccountId  Int?
-  description    String?  @db.VarChar(255)
-  createdAt      DateTime @default(now())
+  sourceLineRef  String?   @db.VarChar(80)
+  reconcileRef   String?   @db.VarChar(80)
+  description    String?   @db.VarChar(255)
+  createdAt      DateTime  @default(now())
 
   journalEntry GlJournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
   glAccount    GlAccount      @relation(fields: [glAccountId], references: [id], onDelete: Restrict)
 
   @@index([journalEntryId])
   @@index([glAccountId, currencyCode])
+  @@index([glAccountId, journalEntryId])
   @@index([cashierId])
   @@index([floatAccountId])
+  @@index([branchId, outletId])
   @@map("gl_journal_lines")
+}
+
+model AccountingPostingEvent {
+  id               Int      @id @default(autoincrement())
+  eventKey         String   @unique @db.VarChar(140)
+  companyId        Int
+  sourceEntityType String   @db.VarChar(60)
+  sourceEntityId   Int
+  sourceDocNo      String   @db.VarChar(80)
+  eventType        String   @default("POST") @db.VarChar(40)
+  status           String   @default("Posted") @db.VarChar(30)
+  journalEntryId   Int?
+  errorMessage     String?  @db.Text
+  attemptCount     Int      @default(1)
+  lastAttemptAt    DateTime @default(now())
+  createdById      Int?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  company      Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  journalEntry GlJournalEntry? @relation(fields: [journalEntryId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, status])
+  @@index([sourceEntityType, sourceEntityId])
+  @@map("accounting_posting_events")
+}
+
+model OpeningBalanceBatch {
+  id                Int       @id @default(autoincrement())
+  batchCode         String    @unique @db.VarChar(60)
+  companyId         Int
+  branchId          Int?
+  asOfDate          DateTime  @db.Date
+  baseCurrencyCode  String    @default("MVR") @db.VarChar(10)
+  description       String?   @db.VarChar(500)
+  sourceFileName    String?   @db.VarChar(255)
+  status            String    @default("Draft") @db.VarChar(30)
+  totalDebitBase    Decimal   @default(0) @db.Decimal(18, 4)
+  totalCreditBase   Decimal   @default(0) @db.Decimal(18, 4)
+  isBalanced        Boolean   @default(false)
+  validationSummary Json?
+  journalEntryId    Int?
+  approvedById      Int?
+  approvedByName    String?   @db.VarChar(150)
+  approvedAt        DateTime?
+  postedById        Int?
+  postedAt          DateTime?
+  createdById       Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  createUserId      Int?
+  updateUserId      Int?
+
+  company      Company              @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  journalEntry GlJournalEntry?      @relation(fields: [journalEntryId], references: [id], onDelete: SetNull)
+  lines        OpeningBalanceLine[]
+
+  @@index([companyId, status])
+  @@index([asOfDate])
+  @@map("opening_balance_batches")
+}
+
+model OpeningBalanceLine {
+  id              Int     @id @default(autoincrement())
+  batchId         Int
+  rowNo           Int     @default(1)
+  glAccountId     Int?
+  accountCode     String  @db.VarChar(50)
+  accountName     String? @db.VarChar(150)
+  currencyCode    String  @default("MVR") @db.VarChar(10)
+  exRate          Decimal @default(1) @db.Decimal(18, 6)
+  debitAmount     Decimal @default(0) @db.Decimal(18, 4)
+  creditAmount    Decimal @default(0) @db.Decimal(18, 4)
+  debitBase       Decimal @default(0) @db.Decimal(18, 4)
+  creditBase      Decimal @default(0) @db.Decimal(18, 4)
+  branchId        Int?
+  outletId        Int?
+  departmentId    Int?
+  narration       String? @db.VarChar(255)
+  validationError String? @db.VarChar(500)
+
+  batch     OpeningBalanceBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  glAccount GlAccount?          @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
+
+  @@index([batchId])
+  @@index([glAccountId])
+  @@map("opening_balance_lines")
 }
 
 model Vendor {

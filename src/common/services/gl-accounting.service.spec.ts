@@ -391,4 +391,179 @@ describe('GlAccountingService (Standard Double-Entry Accounting Engine)', () => 
     const clearingRow = tb.accounts.find((a) => a.code === '1005');
     expect(clearingRow?.netBalanceBase).toBe(5000); // Credit-normal: Cr 5000 - Dr 0 = +5000
   });
+
+  it('enforces idempotency via sourceEventKey and replays existing journal without duplicating', async () => {
+    const existingEntry = {
+      id: 88,
+      entryNo: 'GLJ-2026-0088',
+      lines: [
+        {
+          glAccountId: 1,
+          currencyCode: 'MVR',
+          debitAmount: new Prisma.Decimal(500),
+          creditAmount: new Prisma.Decimal(0),
+          debitBase: new Prisma.Decimal(500),
+          creditBase: new Prisma.Decimal(0),
+          glAccount: asacAccount,
+        },
+        {
+          glAccountId: 3,
+          currencyCode: 'MVR',
+          debitAmount: new Prisma.Decimal(0),
+          creditAmount: new Prisma.Decimal(500),
+          debitBase: new Prisma.Decimal(0),
+          creditBase: new Prisma.Decimal(500),
+          glAccount: clearingAccount,
+        },
+      ],
+    };
+    const createEntry = jest.fn();
+    const prisma = {
+      glJournalEntry: {
+        findUnique: jest.fn().mockResolvedValue(existingEntry),
+        create: createEntry,
+      },
+      glJournalLine: { createMany: jest.fn() },
+      accountingPostingEvent: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    } as unknown as PrismaService;
+
+    const service = new GlAccountingService(prisma, makeFx(), makeNumberSeries());
+    const res = await service.postJournalEntry({
+      postingDate: '2026-12-10',
+      companyId: 1,
+      sourceEntityType: 'cash_deposit',
+      sourceEntityId: 12,
+      sourceDocNo: 'CCD-0012',
+      sourceEventKey: 'cash_deposit:12:POST',
+      lines: [
+        { glAccountId: 1, currencyCode: 'MVR', debitAmount: 500 },
+        { glAccountId: 3, currencyCode: 'MVR', creditAmount: 500 },
+      ],
+    });
+
+    expect(res?.replayed).toBe(true);
+    expect(res?.entry.id).toBe(88);
+    expect(createEntry).not.toHaveBeenCalled();
+  });
+
+  it('blocks posting into a Closed Accounting Period and rejects Header/Inactive accounts', async () => {
+    const prismaClosed = {
+      accountingPeriod: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 5,
+          periodCode: '2026-11',
+          name: 'November 2026',
+          status: 'Closed',
+        }),
+      },
+      glAccount: { findUnique: jest.fn().mockResolvedValue(asacAccount) },
+      glJournalEntry: { findUnique: jest.fn().mockResolvedValue(null), create: jest.fn() },
+      glJournalLine: { createMany: jest.fn() },
+    } as unknown as PrismaService;
+
+    const svcClosed = new GlAccountingService(prismaClosed, makeFx(), makeNumberSeries());
+    await expect(
+      svcClosed.postJournalEntry({
+        postingDate: '2026-11-15',
+        companyId: 1,
+        sourceEntityType: 'cash_deposit',
+        sourceEntityId: 1,
+        sourceDocNo: 'CCD-1',
+        lines: [
+          { glAccountId: 1, currencyCode: 'MVR', debitAmount: 100 },
+          { glAccountId: 3, currencyCode: 'MVR', creditAmount: 100 },
+        ],
+      }),
+    ).rejects.toThrow(/is Closed/);
+
+    const prismaHeader = {
+      glAccount: {
+        findUnique: jest.fn().mockResolvedValue({ ...asacAccount, isHeader: true }),
+      },
+      glJournalEntry: { findUnique: jest.fn().mockResolvedValue(null), create: jest.fn() },
+      glJournalLine: { createMany: jest.fn() },
+    } as unknown as PrismaService;
+
+    const svcHeader = new GlAccountingService(prismaHeader, makeFx(), makeNumberSeries());
+    await expect(
+      svcHeader.postJournalEntry({
+        postingDate: '2026-12-10',
+        companyId: 1,
+        sourceEntityType: 'manual_journal',
+        sourceEntityId: 1,
+        sourceDocNo: 'MJE-1',
+        lines: [
+          { glAccountId: 1, currencyCode: 'MVR', debitAmount: 100 },
+          { glAccountId: 3, currencyCode: 'MVR', creditAmount: 100 },
+        ],
+      }),
+    ).rejects.toThrow(/header\/parent account/);
+  });
+
+  it('computes 6-column SAP B1 Trial Balance (Opening, Period, Closing Dr/Cr) with exact balance proofs', async () => {
+    const prisma = {
+      glAccount: {
+        findMany: jest.fn().mockResolvedValue([asacAccount, clearingAccount]),
+      },
+      glJournalLine: {
+        findMany: jest.fn().mockResolvedValue([
+          // Opening balance posted on 2026-01-01 (isOpeningBalance = true): Dr ASAC 2000 / Cr 1005 2000
+          {
+            glAccountId: 1,
+            currencyCode: 'MVR',
+            debitAmount: new Prisma.Decimal(2000),
+            creditAmount: new Prisma.Decimal(0),
+            debitBase: new Prisma.Decimal(2000),
+            creditBase: new Prisma.Decimal(0),
+            journalEntry: { postingDate: new Date('2026-01-01T00:00:00Z'), isOpeningBalance: true, isYearEndClosing: false },
+          },
+          {
+            glAccountId: 3,
+            currencyCode: 'MVR',
+            debitAmount: new Prisma.Decimal(0),
+            creditAmount: new Prisma.Decimal(2000),
+            debitBase: new Prisma.Decimal(0),
+            creditBase: new Prisma.Decimal(2000),
+            journalEntry: { postingDate: new Date('2026-01-01T00:00:00Z'), isOpeningBalance: true, isYearEndClosing: false },
+          },
+          // Period transaction posted on 2026-06-15: Dr ASAC 500 / Cr 1005 500
+          {
+            glAccountId: 1,
+            currencyCode: 'MVR',
+            debitAmount: new Prisma.Decimal(500),
+            creditAmount: new Prisma.Decimal(0),
+            debitBase: new Prisma.Decimal(500),
+            creditBase: new Prisma.Decimal(0),
+            journalEntry: { postingDate: new Date('2026-06-15T00:00:00Z'), isOpeningBalance: false, isYearEndClosing: false },
+          },
+          {
+            glAccountId: 3,
+            currencyCode: 'MVR',
+            debitAmount: new Prisma.Decimal(0),
+            creditAmount: new Prisma.Decimal(500),
+            debitBase: new Prisma.Decimal(0),
+            creditBase: new Prisma.Decimal(500),
+            journalEntry: { postingDate: new Date('2026-06-15T00:00:00Z'), isOpeningBalance: false, isYearEndClosing: false },
+          },
+        ]),
+      },
+    } as unknown as PrismaService;
+
+    const service = new GlAccountingService(prisma, makeFx(), makeNumberSeries());
+    const tb = await service.getTrialBalance({
+      companyId: 1,
+      fromDate: '2026-01-01',
+      toDate: '2026-12-31',
+    });
+
+    expect(tb.openingBalanced).toBe(true);
+    expect(tb.periodBalanced).toBe(true);
+    expect(tb.closingBalanced).toBe(true);
+    expect(tb.totalOpeningDebit).toBe(2000);
+    expect(tb.totalOpeningCredit).toBe(2000);
+    expect(tb.totalPeriodDebit).toBe(500);
+    expect(tb.totalPeriodCredit).toBe(500);
+    expect(tb.totalClosingDebit).toBe(2500);
+    expect(tb.totalClosingCredit).toBe(2500);
+  });
 });

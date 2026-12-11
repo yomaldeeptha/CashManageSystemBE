@@ -5,15 +5,20 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import Decimal from 'decimal.js';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { GlAccountingService } from '../common/services/gl-accounting.service';
+import {
+  GL_MAPPING_KEYS,
+  GlAccountingService,
+  GlPostingLineInput,
+} from '../common/services/gl-accounting.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { applyEntityScopeToWhere, getEffectiveScope, isUnrestrictedAdmin } from '../common/utils/scope.util';
-import { formatIsoDate, parseDateOnly, toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
+import { formatIsoDate, parseDateOnly, roundMoney, toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
 import { mapInstanceStatusToCanonical } from './approval-status.util';
 import {
   ApprovalDecisionDto,
@@ -47,6 +52,7 @@ export type ApprovalEntityType =
   | 'float_reimbursement'
   | 'sales_day_end'
   | 'sales_reconciliation'
+  | 'manual_journal'
   | `master_data:${string}`;
 
 export interface InitiateApprovalParams {
@@ -106,6 +112,7 @@ const ENTITY_TO_GROUP: Record<string, { itemType: string; label: string }> = {
   float_reimbursement: { itemType: 'bank_deposit', label: 'Float Reimbursement Claim' },
   sales_day_end: { itemType: 'recon', label: 'Daily Sales Day-End Summary' },
   sales_reconciliation: { itemType: 'recon', label: 'Sales Day-End Reconciliation' },
+  manual_journal: { itemType: 'accounting', label: 'Manual Journal Entry' },
 };
 
 @Injectable()
@@ -1526,7 +1533,10 @@ export class ApprovalsService {
         });
       }
     } else if (instance.entityType === 'petty_cash_bill') {
-      const bill = await tx.pettyCashBillSubmission.findUnique({ where: { id: instance.entityId } });
+      const bill = await tx.pettyCashBillSubmission.findUnique({
+        where: { id: instance.entityId },
+        include: { lines: true },
+      });
       if (!bill) return;
       const mappedStatus =
         nextDocStatus === 'Approved'
@@ -1542,6 +1552,107 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
+      if (this.glAccounting && nextDocStatus === 'Approved' && bill.lines && bill.lines.length > 0) {
+        const catIds = Array.from(
+          new Set(
+            bill.lines
+              .map((l) => l.expenseCategoryId)
+              .filter((cid): cid is number => typeof cid === 'number' && cid > 0),
+          ),
+        );
+        const categories =
+          catIds.length > 0 && tx.expenseCategory?.findMany
+            ? await tx.expenseCategory.findMany({ where: { id: { in: catIds } } })
+            : [];
+        const catGlMap = new Map<number, number>(categories.map((c) => [c.id, c.glAccountId]));
+        const lines: GlPostingLineInput[] = [];
+        for (const l of bill.lines) {
+          const amt = roundMoney(toDecimal(l.baseAmount));
+          if (amt.lte(0)) continue;
+          const explicitGl = l.expenseCategoryId ? catGlMap.get(l.expenseCategoryId) : undefined;
+          lines.push({
+            ...(explicitGl ? { glAccountId: explicitGl } : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_EXPENSE_DEFAULT }),
+            currencyCode: bill.baseCurrencyCode || 'MVR',
+            exRate: new Decimal(1),
+            debitAmount: amt,
+            branchId: bill.branchId,
+            outletId: bill.outletId,
+            departmentId: bill.departmentId,
+            sourceLineRef: l.billNo,
+            description: `Petty Cash Expense (${l.billNo} - ${l.supplierName}): ${l.description}`,
+          });
+        }
+        const totalDr = lines.reduce((sum, ln) => sum.plus(toDecimal(ln.debitAmount || 0)), new Decimal(0));
+        if (totalDr.gt(0)) {
+          if (bill.submissionType === 'Advance Settlement Direct') {
+            const configuredSettle = toDecimal(bill.totalAdvanceSettlement);
+            const advCap = configuredSettle.gt(0) ? configuredSettle : toDecimal(bill.totalAdvanceBalance);
+            const settleAgainstAdv = roundMoney(Decimal.min(totalDr, Decimal.max(0, advCap)));
+            const excessPayable = roundMoney(totalDr.minus(settleAgainstAdv));
+            if (settleAgainstAdv.gt(0)) {
+              lines.push({
+                mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
+                currencyCode: bill.baseCurrencyCode || 'MVR',
+                exRate: new Decimal(1),
+                creditAmount: settleAgainstAdv,
+                branchId: bill.branchId,
+                outletId: bill.outletId,
+                departmentId: bill.departmentId,
+                description: `Clear Employee Petty Cash Advance (${bill.employeeName}) for ${bill.docNo}`,
+              });
+            }
+            if (excessPayable.gt(0)) {
+              lines.push({
+                mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PAYABLE_CLEARING,
+                currencyCode: bill.baseCurrencyCode || 'MVR',
+                exRate: new Decimal(1),
+                creditAmount: excessPayable,
+                branchId: bill.branchId,
+                outletId: bill.outletId,
+                departmentId: bill.departmentId,
+                description: `Employee reimbursement payable excess (${bill.employeeName}) for ${bill.docNo}`,
+              });
+            }
+          } else {
+            lines.push({
+              mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PAYABLE_CLEARING,
+              currencyCode: bill.baseCurrencyCode || 'MVR',
+              exRate: new Decimal(1),
+              creditAmount: totalDr,
+              branchId: bill.branchId,
+              outletId: bill.outletId,
+              departmentId: bill.departmentId,
+              description: `Direct Petty Cash Bill Payable (${bill.employeeName}) for ${bill.docNo}`,
+            });
+          }
+          await this.glAccounting.postJournalEntry({
+            postingDate: bill.docDate,
+            documentDate: bill.docDate,
+            companyId: bill.companyId,
+            branchId: bill.branchId,
+            outletId: bill.outletId,
+            sourceEntityType: 'petty_cash_bill',
+            sourceEntityId: bill.id,
+            sourceDocNo: bill.docNo,
+            sourceEventKey: `petty_cash_bill:${bill.id}:SETTLE`,
+            memo: `Petty Cash Bill Settlement ${bill.docNo} (${bill.employeeName})`,
+            userId: actor.id,
+            enforceCashGlBalance: false,
+            lines,
+            tx,
+          });
+        }
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'petty_cash_bill',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: changeAction,
@@ -1554,6 +1665,45 @@ export class ApprovalsService {
           actor,
           tx,
         });
+      }
+    } else if (instance.entityType === 'petty_cash_advance_payment') {
+      const oldAdv = await tx.pettyCashAdvance.findUnique({ where: { id: instance.entityId } });
+      if (!oldAdv) return;
+      await tx.pettyCashAdvance.update({
+        where: { id: instance.entityId },
+        data: { status: nextDocStatus === 'Approved' ? 'Paid' : nextDocStatus, updateUserId: actor.id },
+      });
+      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'petty_cash_advance_payment',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
+      }
+    } else if (instance.entityType === 'petty_cash_return') {
+      const oldRet = await tx.pettyCashReturn.findUnique({ where: { id: instance.entityId } });
+      if (!oldRet) return;
+      await tx.pettyCashReturn.update({
+        where: { id: instance.entityId },
+        data: {
+          status: nextDocStatus === 'Approved' ? 'Receipt Issued & Settled' : nextDocStatus,
+          updateUserId: actor.id,
+        },
+      });
+      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'petty_cash_return',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
       }
     } else if (instance.entityType === 'sales_reconciliation') {
       const oldRecon = await tx.salesReconciliation.findUnique({ where: { id: instance.entityId } });
@@ -1817,6 +1967,60 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
+      if (this.glAccounting && nextDocStatus === 'Approved' && toDecimal(oldFr.reimburseAmount).gt(0)) {
+        const floatAcc =
+          oldFr.floatAccountId && tx.floatAccount?.findUnique
+            ? await tx.floatAccount.findUnique({ where: { id: oldFr.floatAccountId } })
+            : null;
+        await this.glAccounting.postJournalEntry({
+          postingDate: oldFr.docDate,
+          documentDate: oldFr.docDate,
+          companyId: oldFr.companyId,
+          branchId: oldFr.branchId,
+          outletId: oldFr.outletId,
+          sourceEntityType: 'float_reimbursement',
+          sourceEntityId: oldFr.id,
+          sourceDocNo: oldFr.docNo,
+          sourceEventKey: `float_reimbursement:${oldFr.id}:POST`,
+          memo: `Petty Cash Float Reimbursement ${oldFr.docNo} (${oldFr.floatAccountName})`,
+          userId: actor.id,
+          enforceCashGlBalance: false,
+          lines: [
+            {
+              ...(floatAcc?.glAccountId
+                ? { glAccountId: floatAcc.glAccountId }
+                : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
+              currencyCode: oldFr.baseCurrencyCode || 'MVR',
+              exRate: new Decimal(1),
+              debitAmount: toDecimal(oldFr.reimburseAmount),
+              branchId: oldFr.branchId,
+              outletId: oldFr.outletId,
+              floatAccountId: oldFr.floatAccountId,
+              description: `Replenish Petty Cash Float (${oldFr.floatAccountName})`,
+            },
+            {
+              mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+              currencyCode: oldFr.baseCurrencyCode || 'MVR',
+              exRate: new Decimal(1),
+              creditAmount: toDecimal(oldFr.reimburseAmount),
+              branchId: oldFr.branchId,
+              outletId: oldFr.outletId,
+              description: `Treasury Bank Funding for Float Reimbursement ${oldFr.docNo}`,
+            },
+          ],
+          tx,
+        });
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'float_reimbursement',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: changeAction,
@@ -1825,6 +2029,39 @@ export class ApprovalsService {
           recordCode: instance.docNo,
           oldValues: oldFr,
           newValues: nextFr,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
+    } else if (instance.entityType === 'manual_journal') {
+      const oldJe = await tx.glJournalEntry.findUnique({ where: { id: instance.entityId } });
+      if (!oldJe) return;
+      const mappedJeStatus =
+        nextDocStatus === 'Approved'
+          ? 'Approved'
+          : nextDocStatus === 'In Review'
+            ? 'Pending Approval'
+            : nextDocStatus === 'Draft'
+              ? 'Draft'
+              : 'Rejected';
+      const nextJe = await tx.glJournalEntry.update({
+        where: { id: instance.entityId },
+        data: {
+          status: mappedJeStatus,
+          ...(mappedJeStatus === 'Approved' ? { approvedById: actor.id, approvedAt: new Date() } : {}),
+          ...(mappedJeStatus === 'Rejected' && comment ? { rejectionReason: comment } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'GlJournalEntry',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldJe,
+          newValues: nextJe,
           description: auditStep,
           actor,
           tx,
@@ -3114,6 +3351,58 @@ export class ApprovalsService {
             baseAmount: toNumber(l.baseAmount),
           })),
           footer: { mode: 'Total Collection', baseAmount: toNumber(doc.totalCollectionBase) },
+        });
+      }
+    } else if (et === 'manual_journal') {
+      const je = await this.prisma.glJournalEntry.findUnique({
+        where: { id: eid },
+        include: {
+          company: true,
+          period: true,
+          lines: { include: { glAccount: true }, orderBy: { lineNo: 'asc' } },
+        },
+      });
+      if (je) {
+        found = true;
+        documentStatus = je.status;
+        docDate = formatIsoDate(je.postingDate) || '';
+        currency = je.baseCurrencyCode;
+        totalAmount = toNumber(je.totalDebitBase);
+        totalBaseAmount = toNumber(je.totalDebitBase);
+        remarks = je.memo || '';
+        summaryFields.push(
+          { label: 'Company', value: je.company.name },
+          { label: 'Journal No', value: je.entryNo, highlight: true },
+          { label: 'Posting Date', value: formatIsoDate(je.postingDate) || '-' },
+          { label: 'Document Date', value: formatIsoDate(je.documentDate) || '-' },
+          { label: 'Accounting Period', value: je.period ? `${je.period.periodCode} (${je.period.status})` : '-' },
+          { label: 'External Ref', value: je.externalRef || '-' },
+          { label: 'Total Debit (Base)', value: `${je.baseCurrencyCode} ${toNumber(je.totalDebitBase).toFixed(2)}`, highlight: true },
+          { label: 'Total Credit (Base)', value: `${je.baseCurrencyCode} ${toNumber(je.totalCreditBase).toFixed(2)}`, highlight: true },
+        );
+        sections.push({
+          title: 'Journal Entry Lines',
+          columns: [
+            { key: 'lineNo', label: '#', align: 'center' },
+            { key: 'account', label: 'GL Account', align: 'left' },
+            { key: 'currency', label: 'Currency', align: 'left' },
+            { key: 'debitBase', label: 'Debit (Base)', align: 'right', format: 'currency' },
+            { key: 'creditBase', label: 'Credit (Base)', align: 'right', format: 'currency' },
+            { key: 'description', label: 'Description', align: 'left' },
+          ],
+          rows: je.lines.map((l) => ({
+            lineNo: l.lineNo,
+            account: `${l.glAccount.code} - ${l.glAccount.name}`,
+            currency: l.currencyCode,
+            debitBase: toNumber(l.debitBase),
+            creditBase: toNumber(l.creditBase),
+            description: l.description || '',
+          })),
+          footer: {
+            account: 'Total',
+            debitBase: toNumber(je.totalDebitBase),
+            creditBase: toNumber(je.totalCreditBase),
+          },
         });
       }
     } else if (et.startsWith('master_data:')) {

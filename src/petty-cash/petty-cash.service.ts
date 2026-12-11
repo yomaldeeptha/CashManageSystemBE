@@ -19,6 +19,11 @@ import {
 import { NotificationsService } from '../notifications/notifications.service';
 import { ExchangeRateResolverService } from '../common/services/exchange-rate-resolver.service';
 import { NumberSeriesGeneratorService } from '../common/services/number-series-generator.service';
+import {
+  GL_MAPPING_KEYS,
+  GlAccountingService,
+  GlPostingLineInput,
+} from '../common/services/gl-accounting.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import {
   applyEntityScopeToWhere,
@@ -54,7 +59,173 @@ export class PettyCashService {
     private readonly fxResolver: ExchangeRateResolverService,
     private readonly numberSeries: NumberSeriesGeneratorService,
     @Optional() private readonly changeLogService?: ChangeLogService,
+    @Optional() private readonly glAccounting?: GlAccountingService,
   ) { }
+
+  private async postBillSettlementJournal(
+    billId: number,
+    userId: number,
+    tx: Prisma.TransactionClient,
+  ) {
+    if (!this.glAccounting) return;
+    const bill = await tx.pettyCashBillSubmission.findUnique({
+      where: { id: billId },
+      include: { lines: true },
+    });
+    if (!bill) return;
+    const totalBill = roundMoney(toDecimal(bill.totalBillAmount));
+    if (totalBill.lte(0) || bill.lines.length === 0) return;
+
+    const catIds = Array.from(
+      new Set(
+        bill.lines
+          .map((l) => l.expenseCategoryId)
+          .filter((cid): cid is number => typeof cid === 'number' && cid > 0),
+      ),
+    );
+    const categories =
+      catIds.length > 0 && tx.expenseCategory?.findMany
+        ? await tx.expenseCategory.findMany({ where: { id: { in: catIds } } })
+        : [];
+    const catGlMap = new Map<number, number>(categories.map((c) => [c.id, c.glAccountId]));
+
+    const lines: GlPostingLineInput[] = [];
+    for (const l of bill.lines) {
+      const amt = roundMoney(toDecimal(l.baseAmount));
+      if (amt.lte(0)) continue;
+      const explicitGl = l.expenseCategoryId ? catGlMap.get(l.expenseCategoryId) : undefined;
+      lines.push({
+        ...(explicitGl ? { glAccountId: explicitGl } : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_EXPENSE_DEFAULT }),
+        currencyCode: bill.baseCurrencyCode || 'MVR',
+        exRate: new Decimal(1),
+        debitAmount: amt,
+        branchId: bill.branchId,
+        outletId: bill.outletId,
+        departmentId: bill.departmentId,
+        sourceLineRef: l.billNo,
+        description: `Petty Cash Expense (${l.billNo} - ${l.supplierName}): ${l.description}`,
+      });
+    }
+
+    const totalDr = lines.reduce((sum, ln) => sum.plus(toDecimal(ln.debitAmount || 0)), new Decimal(0));
+    if (totalDr.lte(0)) return;
+
+    if (bill.submissionType === 'Advance Settlement Direct') {
+      const configuredSettle = toDecimal(bill.totalAdvanceSettlement);
+      const advCap = configuredSettle.gt(0) ? configuredSettle : toDecimal(bill.totalAdvanceBalance);
+      const settleAgainstAdv = roundMoney(Decimal.min(totalDr, Decimal.max(0, advCap)));
+      const excessPayable = roundMoney(totalDr.minus(settleAgainstAdv));
+
+      if (settleAgainstAdv.gt(0)) {
+        lines.push({
+          mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
+          currencyCode: bill.baseCurrencyCode || 'MVR',
+          exRate: new Decimal(1),
+          creditAmount: settleAgainstAdv,
+          branchId: bill.branchId,
+          outletId: bill.outletId,
+          departmentId: bill.departmentId,
+          description: `Clear Employee Petty Cash Advance (${bill.employeeName}) for ${bill.docNo}`,
+        });
+      }
+      if (excessPayable.gt(0)) {
+        lines.push({
+          mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PAYABLE_CLEARING,
+          currencyCode: bill.baseCurrencyCode || 'MVR',
+          exRate: new Decimal(1),
+          creditAmount: excessPayable,
+          branchId: bill.branchId,
+          outletId: bill.outletId,
+          departmentId: bill.departmentId,
+          description: `Employee reimbursement payable excess (${bill.employeeName}) for ${bill.docNo}`,
+        });
+      }
+    } else {
+      lines.push({
+        mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PAYABLE_CLEARING,
+        currencyCode: bill.baseCurrencyCode || 'MVR',
+        exRate: new Decimal(1),
+        creditAmount: totalDr,
+        branchId: bill.branchId,
+        outletId: bill.outletId,
+        departmentId: bill.departmentId,
+        description: `Direct Petty Cash Bill Payable (${bill.employeeName}) for ${bill.docNo}`,
+      });
+    }
+
+    await this.glAccounting.postJournalEntry({
+      postingDate: bill.docDate,
+      documentDate: bill.docDate,
+      companyId: bill.companyId,
+      branchId: bill.branchId,
+      outletId: bill.outletId,
+      sourceEntityType: 'petty_cash_bill',
+      sourceEntityId: bill.id,
+      sourceDocNo: bill.docNo,
+      sourceEventKey: `petty_cash_bill:${bill.id}:SETTLE`,
+      memo: `Petty Cash Bill Settlement ${bill.docNo} (${bill.employeeName})`,
+      userId,
+      enforceCashGlBalance: false,
+      lines,
+      tx,
+    });
+  }
+
+  private async postFloatReimbursementJournal(
+    reimbId: number,
+    userId: number,
+    tx: Prisma.TransactionClient,
+  ) {
+    if (!this.glAccounting) return;
+    const reimb = await tx.floatReimbursement.findUnique({ where: { id: reimbId } });
+    if (!reimb) return;
+    const amt = roundMoney(toDecimal(reimb.reimburseAmount));
+    if (amt.lte(0)) return;
+
+    const floatAcc =
+      reimb.floatAccountId && tx.floatAccount?.findUnique
+        ? await tx.floatAccount.findUnique({ where: { id: reimb.floatAccountId } })
+        : null;
+
+    await this.glAccounting.postJournalEntry({
+      postingDate: reimb.docDate,
+      documentDate: reimb.docDate,
+      companyId: reimb.companyId,
+      branchId: reimb.branchId,
+      outletId: reimb.outletId,
+      sourceEntityType: 'float_reimbursement',
+      sourceEntityId: reimb.id,
+      sourceDocNo: reimb.docNo,
+      sourceEventKey: `float_reimbursement:${reimb.id}:POST`,
+      memo: `Petty Cash Float Reimbursement ${reimb.docNo} (${reimb.floatAccountName})`,
+      userId,
+      enforceCashGlBalance: false,
+      lines: [
+        {
+          ...(floatAcc?.glAccountId
+            ? { glAccountId: floatAcc.glAccountId }
+            : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
+          currencyCode: reimb.baseCurrencyCode || 'MVR',
+          exRate: new Decimal(1),
+          debitAmount: amt,
+          branchId: reimb.branchId,
+          outletId: reimb.outletId,
+          floatAccountId: reimb.floatAccountId,
+          description: `Replenish Petty Cash Float (${reimb.floatAccountName})`,
+        },
+        {
+          mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+          currencyCode: reimb.baseCurrencyCode || 'MVR',
+          exRate: new Decimal(1),
+          creditAmount: amt,
+          branchId: reimb.branchId,
+          outletId: reimb.outletId,
+          description: `Treasury Bank Funding for Float Reimbursement ${reimb.docNo}`,
+        },
+      ],
+      tx,
+    });
+  }
 
   private isApproverRole(user: AuthenticatedUser): boolean {
     if (user.roleCode === 'ADM') return true;
@@ -1162,6 +1333,53 @@ export class PettyCashService {
         });
       }
 
+      if (!isDraft && this.glAccounting) {
+        const isBankMode = String(dto.paymentType || '').toLowerCase().includes('bank');
+        await this.glAccounting.postJournalEntry({
+          postingDate: adv.docDate,
+          documentDate: adv.docDate,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          sourceEntityType: 'petty_cash_advance_payment',
+          sourceEntityId: adv.id,
+          sourceDocNo: adv.docNo,
+          sourceEventKey: `petty_cash_advance_payment:${adv.id}:POST`,
+          memo: `Petty Cash Advance Payment ${adv.docNo} (${adv.requesterName})`,
+          userId: user.id,
+          enforceCashGlBalance: false,
+          lines: [
+            {
+              mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
+              currencyCode: cur.code,
+              exRate: rate,
+              debitAmount: toDecimal(dto.amountPaid),
+              branchId: scope.branchId,
+              outletId: scope.outletId,
+              departmentId: deptId,
+              description: `Employee Petty Cash Advance issued to ${adv.requesterName} (${adv.docNo})`,
+            },
+            {
+              ...(floatAcc?.glAccountId
+                ? { glAccountId: floatAcc.glAccountId }
+                : {
+                  mappingKey: isBankMode
+                    ? GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT
+                    : GL_MAPPING_KEYS.PETTY_CASH_FLOAT,
+                }),
+              currencyCode: cur.code,
+              exRate: rate,
+              creditAmount: toDecimal(dto.amountPaid),
+              branchId: scope.branchId,
+              outletId: scope.outletId,
+              floatAccountId: floatAcc?.id || null,
+              description: `Disbursement from ${adv.bankOrCashAccount} for ${adv.docNo}`,
+            },
+          ],
+          tx,
+        });
+      }
+
       await this.auditService.log({
         entityType: 'petty_cash_advance',
         entityId: adv.id,
@@ -1779,6 +1997,55 @@ export class PettyCashService {
           }
         }
 
+        if (this.glAccounting) {
+          const retFloat =
+            advance?.floatAccountId && tx.floatAccount?.findUnique
+              ? await tx.floatAccount.findUnique({ where: { id: advance.floatAccountId } })
+              : null;
+          const isBankReturn = String(ret.receiptType || '').toLowerCase().includes('bank');
+          await this.glAccounting.postJournalEntry({
+            postingDate: ret.docDate,
+            documentDate: ret.docDate,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            sourceEntityType: 'petty_cash_return',
+            sourceEntityId: ret.id,
+            sourceDocNo: ret.docNo,
+            sourceEventKey: `petty_cash_return:${ret.id}:POST`,
+            memo: `Auto-posted Petty Cash Unused Return ${ret.docNo} (${sub.employeeName})`,
+            userId: user.id,
+            enforceCashGlBalance: false,
+            lines: [
+              {
+                ...(isBankReturn
+                  ? { mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT }
+                  : retFloat?.glAccountId
+                    ? { glAccountId: retFloat.glAccountId }
+                    : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
+                currencyCode: 'MVR',
+                exRate: retRate,
+                debitAmount: enteredReturnAmount,
+                branchId: scope.branchId,
+                outletId: scope.outletId,
+                floatAccountId: retFloat?.id || null,
+                description: `Cash returned to ${ret.bankOrCashAccount} (${ret.docNo})`,
+              },
+              {
+                mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
+                currencyCode: 'MVR',
+                exRate: retRate,
+                creditAmount: enteredReturnAmount,
+                branchId: scope.branchId,
+                outletId: scope.outletId,
+                departmentId: sub.departmentId,
+                description: `Clear Employee Advance via Cash Return ${ret.docNo}`,
+              },
+            ],
+            tx,
+          });
+        }
+
         await this.auditService.log({
           entityType: 'petty_cash_return',
           entityId: ret.id,
@@ -1822,6 +2089,7 @@ export class PettyCashService {
             where: { id: sub.id },
             data: { status: 'Verified & Settled', verifiedById: user.id, verifiedAt: new Date(), updateUserId: user.id },
           });
+          await this.postBillSettlementJournal(sub.id, user.id, tx);
         }
       }
 
@@ -2020,6 +2288,20 @@ export class PettyCashService {
             });
           }
         }
+      }
+
+      if (decision === 'approve') {
+        await this.postBillSettlementJournal(bill.id, user.id, tx);
+      } else if (this.glAccounting) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'petty_cash_bill',
+            sourceEntityId: bill.id,
+            reason: body?.remark || `Bill Submission ${bill.docNo} rejected`,
+            userId: user.id,
+          },
+          tx,
+        );
       }
 
       await this.auditService.log({
@@ -2371,6 +2653,55 @@ export class PettyCashService {
         }
       }
 
+      if (dto.status !== 'Draft' && this.glAccounting) {
+        const retFloat =
+          adv?.floatAccountId && tx.floatAccount?.findUnique
+            ? await tx.floatAccount.findUnique({ where: { id: adv.floatAccountId } })
+            : null;
+        const isBankReturn = String(dto.receiptType || '').toLowerCase().includes('bank');
+        await this.glAccounting.postJournalEntry({
+          postingDate: ret.docDate,
+          documentDate: ret.docDate,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          sourceEntityType: 'petty_cash_return',
+          sourceEntityId: ret.id,
+          sourceDocNo: ret.docNo,
+          sourceEventKey: `petty_cash_return:${ret.id}:POST`,
+          memo: `Petty Cash Unused Return ${ret.docNo} (${ret.requesterName})`,
+          userId: user.id,
+          enforceCashGlBalance: false,
+          lines: [
+            {
+              ...(isBankReturn
+                ? { mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT }
+                : retFloat?.glAccountId
+                  ? { glAccountId: retFloat.glAccountId }
+                  : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
+              currencyCode: cur.code,
+              exRate: rate,
+              debitAmount: toDecimal(dto.returnAmount),
+              branchId: scope.branchId,
+              outletId: scope.outletId,
+              floatAccountId: retFloat?.id || null,
+              description: `Unused Petty Cash returned to ${ret.bankOrCashAccount} (${ret.docNo})`,
+            },
+            {
+              mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
+              currencyCode: cur.code,
+              exRate: rate,
+              creditAmount: toDecimal(dto.returnAmount),
+              branchId: scope.branchId,
+              outletId: scope.outletId,
+              departmentId: ret.departmentId,
+              description: `Clear Employee Advance via Return Receipt ${ret.docNo}`,
+            },
+          ],
+          tx,
+        });
+      }
+
       await this.auditService.log({
         entityType: 'petty_cash_return',
         entityId: ret.id,
@@ -2534,6 +2865,10 @@ export class PettyCashService {
         });
       }
 
+      if (created.status === 'Approved') {
+        await this.postFloatReimbursementJournal(created.id, user.id, tx);
+      }
+
       await this.auditService.log({
         entityType: 'float_reimbursement',
         entityId: created.id,
@@ -2664,6 +2999,7 @@ export class PettyCashService {
             where: { id },
             data: { status: 'Approved', updateUserId: user.id },
           });
+          await this.postFloatReimbursementJournal(id, user.id, tx);
         }
       }
       if (this.changeLogService) {

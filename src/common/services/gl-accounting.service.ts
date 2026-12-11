@@ -25,20 +25,44 @@ export const GL_MAPPING_KEYS = {
   BANK_MAIN_ACCOUNT: 'BANK_MAIN_ACCOUNT',
   NEXT_DAY_VAULT_FLOAT: 'NEXT_DAY_VAULT_FLOAT',
   CASH_OVER_SHORT_VARIANCE: 'CASH_OVER_SHORT_VARIANCE',
+  PETTY_CASH_FLOAT: 'PETTY_CASH_FLOAT',
+  EMPLOYEE_PETTY_CASH_ADVANCE: 'EMPLOYEE_PETTY_CASH_ADVANCE',
+  PETTY_CASH_EXPENSE_DEFAULT: 'PETTY_CASH_EXPENSE_DEFAULT',
+  EMPLOYEE_PAYABLE_CLEARING: 'EMPLOYEE_PAYABLE_CLEARING',
+  BANK_CHARGES_EXPENSE: 'BANK_CHARGES_EXPENSE',
+  ROUNDING_DIFFERENCE: 'ROUNDING_DIFFERENCE',
+  OPENING_BALANCE_EQUITY: 'OPENING_BALANCE_EQUITY',
 } as const;
 
 export type GlMappingKey = (typeof GL_MAPPING_KEYS)[keyof typeof GL_MAPPING_KEYS];
 
-const DEFAULT_GL_CATALOG: Record<
+export const DEFAULT_GL_CATALOG: Record<
   GlMappingKey,
-  { code: string; name: string; category: string; normalBalance: 'Debit' | 'Credit'; isCashBank: boolean; allowNegativeBalance: boolean; description: string }
+  {
+    code: string;
+    name: string;
+    category: string;
+    accountType: 'Asset' | 'Liability' | 'Equity' | 'Revenue' | 'Expense';
+    accountSubType: string;
+    normalBalance: 'Debit' | 'Credit';
+    isControlAccount?: boolean;
+    isCashBank: boolean;
+    isBankAccount?: boolean;
+    isReconciliationAccount?: boolean;
+    allowNegativeBalance: boolean;
+    description: string;
+  }
 > = {
   OUTLET_CASH_CLEARING: {
     code: '1005',
     name: 'Outlet Cash Sales Clearing A/C',
     category: 'Clearing',
+    accountType: 'Liability',
+    accountSubType: 'Cash Clearing',
     normalBalance: 'Credit',
+    isControlAccount: true,
     isCashBank: false,
+    isReconciliationAccount: true,
     allowNegativeBalance: true,
     description: 'Clearing account credited when outlet cash is collected',
   },
@@ -46,7 +70,10 @@ const DEFAULT_GL_CATALOG: Record<
     code: 'ASAC',
     name: 'Assistant Cashier Cash A/C',
     category: 'Cash',
+    accountType: 'Asset',
+    accountSubType: 'Cash',
     normalBalance: 'Debit',
+    isControlAccount: true,
     isCashBank: true,
     allowNegativeBalance: false,
     description: 'Assistant Cashier physical cash-on-hand control account',
@@ -55,8 +82,12 @@ const DEFAULT_GL_CATALOG: Record<
     code: '1015',
     name: 'Cash in Transit - Cashier Handover A/C',
     category: 'Clearing',
+    accountType: 'Asset',
+    accountSubType: 'Cash Clearing',
     normalBalance: 'Debit',
+    isControlAccount: true,
     isCashBank: true,
+    isReconciliationAccount: true,
     allowNegativeBalance: false,
     description: 'Clearing bridge between Assistant Cashier Settlement and Main Cash Collection Receipt',
   },
@@ -64,7 +95,10 @@ const DEFAULT_GL_CATALOG: Record<
     code: 'MCASH',
     name: 'Main Cashier Cash A/C',
     category: 'Cash',
+    accountType: 'Asset',
+    accountSubType: 'Cash',
     normalBalance: 'Debit',
+    isControlAccount: true,
     isCashBank: true,
     allowNegativeBalance: false,
     description: 'Main Cashier central vault cash-on-hand control account',
@@ -73,8 +107,12 @@ const DEFAULT_GL_CATALOG: Record<
     code: '1210',
     name: 'Cashier Payout & Advance Clearing A/C',
     category: 'Asset',
+    accountType: 'Asset',
+    accountSubType: 'Advance',
     normalBalance: 'Debit',
+    isControlAccount: true,
     isCashBank: false,
+    isReconciliationAccount: true,
     allowNegativeBalance: true,
     description: 'Cashier vendor/employee cash payout and advance clearing account',
   },
@@ -82,8 +120,12 @@ const DEFAULT_GL_CATALOG: Record<
     code: '1030',
     name: 'Deposit Control Clearing A/C',
     category: 'Clearing',
+    accountType: 'Asset',
+    accountSubType: 'Cash Clearing',
     normalBalance: 'Debit',
+    isControlAccount: true,
     isCashBank: true,
+    isReconciliationAccount: true,
     allowNegativeBalance: true,
     description: 'SAP B1 Deposit Control clearing account for bank settlements and reimbursements',
   },
@@ -91,8 +133,12 @@ const DEFAULT_GL_CATALOG: Record<
     code: '1040',
     name: 'Corporate Main Bank A/C',
     category: 'Bank',
+    accountType: 'Asset',
+    accountSubType: 'Bank',
     normalBalance: 'Debit',
     isCashBank: true,
+    isBankAccount: true,
+    isReconciliationAccount: true,
     allowNegativeBalance: false,
     description: 'Default Corporate Bank GL account for bank settlements',
   },
@@ -100,6 +146,8 @@ const DEFAULT_GL_CATALOG: Record<
     code: '1018',
     name: 'Carried Forward Vault Float A/C',
     category: 'Cash',
+    accountType: 'Asset',
+    accountSubType: 'Cash',
     normalBalance: 'Debit',
     isCashBank: true,
     allowNegativeBalance: false,
@@ -109,10 +157,95 @@ const DEFAULT_GL_CATALOG: Record<
     code: '5190',
     name: 'Cash Over / Short (Variance) A/C',
     category: 'Expense',
+    accountType: 'Expense',
+    accountSubType: 'Variance',
     normalBalance: 'Debit',
     isCashBank: false,
     allowNegativeBalance: true,
     description: 'Cash count overage / shortage variance account',
+  },
+  PETTY_CASH_FLOAT: {
+    code: '1020',
+    name: 'Petty Cash Float A/C',
+    category: 'Cash',
+    accountType: 'Asset',
+    accountSubType: 'Cash',
+    normalBalance: 'Debit',
+    isControlAccount: true,
+    isCashBank: true,
+    isReconciliationAccount: true,
+    allowNegativeBalance: false,
+    description: 'Imprest petty cash float control account',
+  },
+  EMPLOYEE_PETTY_CASH_ADVANCE: {
+    code: '1220',
+    name: 'Employee Petty Cash Advance A/C',
+    category: 'Asset',
+    accountType: 'Asset',
+    accountSubType: 'Advance',
+    normalBalance: 'Debit',
+    isControlAccount: true,
+    isCashBank: false,
+    isReconciliationAccount: true,
+    allowNegativeBalance: true,
+    description: 'Employee petty cash IOU / advance receivable clearing account',
+  },
+  PETTY_CASH_EXPENSE_DEFAULT: {
+    code: '5210',
+    name: 'General Petty Cash Expenses A/C',
+    category: 'Expense',
+    accountType: 'Expense',
+    accountSubType: 'Expense',
+    normalBalance: 'Debit',
+    isCashBank: false,
+    allowNegativeBalance: true,
+    description: 'Default expense account for settled petty cash bills when category GL is unmapped',
+  },
+  EMPLOYEE_PAYABLE_CLEARING: {
+    code: '2110',
+    name: 'Employee / Expense Payable Clearing A/C',
+    category: 'Liability',
+    accountType: 'Liability',
+    accountSubType: 'Payable',
+    normalBalance: 'Credit',
+    isControlAccount: true,
+    isCashBank: false,
+    isReconciliationAccount: true,
+    allowNegativeBalance: true,
+    description: 'Payable clearing account for approved unpaid employee expenses or direct bills',
+  },
+  BANK_CHARGES_EXPENSE: {
+    code: '5290',
+    name: 'Bank Charges Expense A/C',
+    category: 'Expense',
+    accountType: 'Expense',
+    accountSubType: 'Expense',
+    normalBalance: 'Debit',
+    isCashBank: false,
+    allowNegativeBalance: true,
+    description: 'Confirmed bank fees and transaction charges',
+  },
+  ROUNDING_DIFFERENCE: {
+    code: '5990',
+    name: 'FX Gain / Loss & Rounding Difference A/C',
+    category: 'Expense',
+    accountType: 'Expense',
+    accountSubType: 'Variance',
+    normalBalance: 'Debit',
+    isCashBank: false,
+    allowNegativeBalance: true,
+    description: 'Approved currency conversion and rounding difference account',
+  },
+  OPENING_BALANCE_EQUITY: {
+    code: '3090',
+    name: 'Opening Balance Equity A/C',
+    category: 'Equity',
+    accountType: 'Equity',
+    accountSubType: 'Equity',
+    normalBalance: 'Credit',
+    isCashBank: false,
+    allowNegativeBalance: true,
+    description: 'Offsetting equity account for controlled GL opening balance migrations',
   },
 };
 
@@ -121,24 +254,38 @@ export interface GlPostingLineInput {
   mappingKey?: GlMappingKey;
   currencyCode: string;
   exRate?: Decimal | number;
+  rateDate?: Date | string | null;
   debitAmount?: Decimal | number;
   creditAmount?: Decimal | number;
+  branchId?: number | null;
+  outletId?: number | null;
+  departmentId?: number | null;
+  costCenter?: string | null;
   cashierId?: number | null;
   floatAccountId?: number | null;
   bankAccountId?: number | null;
+  sourceLineRef?: string | null;
+  reconcileRef?: string | null;
   description?: string;
 }
 
 export interface PostJournalEntryInput {
   postingDate: Date | string;
+  documentDate?: Date | string | null;
   companyId: number;
   branchId?: number | null;
   outletId?: number | null;
   sourceEntityType: string;
   sourceEntityId: number;
   sourceDocNo: string;
+  sourceEventKey?: string | null;
+  externalRef?: string | null;
   memo?: string;
   userId?: number | null;
+  isManual?: boolean;
+  isOpeningBalance?: boolean;
+  isYearEndClosing?: boolean;
+  allowControlAccountOverride?: boolean;
   enforceCashGlBalance?: boolean;
   /** Optional non-GL opening balance fallback for legacy seeded floats without opening JE */
   openingFallbackByGlCurrency?: Map<string, Decimal>;
@@ -218,9 +365,15 @@ export class GlAccountingService {
               code: spec.code,
               name: spec.name,
               category: spec.category,
+              accountType: spec.accountType,
+              accountSubType: spec.accountSubType,
               normalBalance: spec.normalBalance,
+              isControlAccount: Boolean(spec.isControlAccount),
               isCashBank: spec.isCashBank,
+              isBankAccount: Boolean(spec.isBankAccount),
+              isReconciliationAccount: Boolean(spec.isReconciliationAccount),
               allowNegativeBalance: spec.allowNegativeBalance,
+              description: spec.description,
               isActive: true,
             },
           });
@@ -277,7 +430,10 @@ export class GlAccountingService {
       ...(params.currencyCode ? { currencyCode: params.currencyCode.trim().toUpperCase() } : {}),
       ...(params.cashierId ? { cashierId: params.cashierId } : {}),
       ...(params.floatAccountId ? { floatAccountId: params.floatAccountId } : {}),
-      ...(params.companyId ? { journalEntry: { companyId: params.companyId } } : {}),
+      journalEntry: {
+        status: { in: ['Posted', 'Reversed'] },
+        ...(params.companyId ? { companyId: params.companyId } : {}),
+      },
     };
 
     const agg = await db.glJournalLine.aggregate({
@@ -373,8 +529,46 @@ export class GlAccountingService {
   }
 
   /**
+   * Validates that the posting date falls in an Open accounting period (if periods are configured).
+   * Blocks posting to Closing or Closed periods transactionally.
+   */
+  async assertOpenAccountingPeriod(
+    companyId: number,
+    postingDate: Date,
+    tx?: Prisma.TransactionClient,
+  ): Promise<{ id: number; periodCode: string; name: string; status: string } | null> {
+    const db = this.getDb(tx);
+    const periodDelegate = (db as unknown as { accountingPeriod?: { findFirst?: Function } })
+      .accountingPeriod;
+    if (typeof periodDelegate?.findFirst !== 'function') return null;
+
+    const period = (await periodDelegate.findFirst({
+      where: {
+        companyId,
+        startDate: { lte: postingDate },
+        endDate: { gte: postingDate },
+      },
+      orderBy: { id: 'desc' },
+    })) as { id: number; periodCode: string; name: string; status: string } | null;
+
+    if (!period) return null;
+
+    if (String(period.status).toLowerCase() !== 'open') {
+      throw new BadRequestException(
+        `Accounting period "${period.periodCode} (${period.name})" is ${period.status}. Posting on ${formatIsoDate(postingDate)} is blocked.`,
+      );
+    }
+    return period;
+  }
+
+  /**
    * Posts a strictly balanced Double-Entry GL Journal Entry (SUM(Debit Base) === SUM(Credit Base)).
-   * Optionally enforces non-negative Cash/Bank GL balances before committing credits.
+   * Enforces:
+   * - Idempotency via unique sourceEventKey (returns existing journal on replay/retry)
+   * - Open accounting period validation
+   * - Active posting-level (non-header) account checks & manual control-account guard
+   * - Optional non-negative Cash/Bank GL balance verification
+   * - Immutable AccountingPostingEvent audit tracking
    */
   async postJournalEntry(input: PostJournalEntryInput) {
     const db = this.getDb(input.tx);
@@ -383,9 +577,52 @@ export class GlAccountingService {
       return null;
     }
 
+    // Idempotency check: if sourceEventKey already posted, return existing journal without duplicating
+    const normalizedEventKey = input.sourceEventKey?.trim() || null;
+    if (normalizedEventKey && typeof db.glJournalEntry.findUnique === 'function') {
+      const existing = await db.glJournalEntry.findUnique({
+        where: { sourceEventKey: normalizedEventKey },
+        include: { lines: { include: { glAccount: true }, orderBy: { lineNo: 'asc' } } },
+      });
+      if (existing) {
+        const peDelegate = (db as unknown as { accountingPostingEvent?: { updateMany?: Function } })
+          .accountingPostingEvent;
+        if (typeof peDelegate?.updateMany === 'function') {
+          await peDelegate
+            .updateMany({
+              where: { eventKey: normalizedEventKey },
+              data: { status: 'Replayed', attemptCount: { increment: 1 }, lastAttemptAt: new Date() },
+            })
+            .catch(() => undefined);
+        }
+        return {
+          entry: existing,
+          replayed: true,
+          lines: (existing.lines || []).map((l) => ({
+            account: `${l.glAccount?.code || ''} - ${l.glAccount?.name || ''}`,
+            glAccountId: l.glAccountId,
+            code: l.glAccount?.code || '',
+            name: l.glAccount?.name || '',
+            currency: l.currencyCode,
+            type: toDecimal(l.debitAmount).gt(0) ? 'Debit (+)' : 'Credit (-)',
+            amount: toNumber(toDecimal(l.debitAmount).gt(0) ? l.debitAmount : l.creditAmount),
+            baseAmount: toNumber(toDecimal(l.debitBase).gt(0) ? l.debitBase : l.creditBase),
+          })),
+        };
+      }
+    }
+
     if (!input.lines || input.lines.length < 2) {
       throw new BadRequestException('A Double-Entry GL Journal Entry requires at least 2 lines.');
     }
+
+    const postingDateObj =
+      input.postingDate instanceof Date ? input.postingDate : parseDateOnly(input.postingDate);
+    const activePeriod = await this.assertOpenAccountingPeriod(
+      input.companyId,
+      postingDateObj,
+      input.tx,
+    );
 
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
     const resolvedLines: Array<{
@@ -398,13 +635,20 @@ export class GlAccountingService {
       allowNegativeBalance: boolean;
       currencyCode: string;
       exRate: Decimal;
+      rateDate: Date | null;
       debitAmount: Decimal;
       creditAmount: Decimal;
       debitBase: Decimal;
       creditBase: Decimal;
+      branchId: number | null;
+      outletId: number | null;
+      departmentId: number | null;
+      costCenter: string | null;
       cashierId: number | null;
       floatAccountId: number | null;
       bankAccountId: number | null;
+      sourceLineRef: string | null;
+      reconcileRef: string | null;
       description: string;
     }> = [];
 
@@ -432,6 +676,26 @@ export class GlAccountingService {
         },
         input.tx,
       );
+
+      if (!account.isActive) {
+        throw new BadRequestException(
+          `GL Account "${account.code} - ${account.name}" is inactive and cannot receive postings.`,
+        );
+      }
+      if ((account as { isHeader?: boolean }).isHeader) {
+        throw new BadRequestException(
+          `GL Account "${account.code} - ${account.name}" is a header/parent account. Postings are only permitted on posting-level accounts.`,
+        );
+      }
+      if (
+        input.isManual &&
+        !input.allowControlAccountOverride &&
+        (account as { allowManualPosting?: boolean }).allowManualPosting === false
+      ) {
+        throw new BadRequestException(
+          `GL Account "${account.code} - ${account.name}" is system-controlled and does not permit direct manual journal postings.`,
+        );
+      }
 
       let rate: Decimal;
       let drBase: Decimal;
@@ -461,13 +725,24 @@ export class GlAccountingService {
         allowNegativeBalance: Boolean(account.allowNegativeBalance),
         currencyCode: curCode,
         exRate: rate,
+        rateDate: raw.rateDate
+          ? raw.rateDate instanceof Date
+            ? raw.rateDate
+            : parseDateOnly(raw.rateDate)
+          : postingDateObj,
         debitAmount: dr,
         creditAmount: cr,
         debitBase: drBase,
         creditBase: crBase,
+        branchId: raw.branchId ?? input.branchId ?? null,
+        outletId: raw.outletId ?? input.outletId ?? null,
+        departmentId: raw.departmentId ?? null,
+        costCenter: raw.costCenter ?? null,
         cashierId: raw.cashierId ?? null,
         floatAccountId: raw.floatAccountId ?? null,
         bankAccountId: raw.bankAccountId ?? null,
+        sourceLineRef: raw.sourceLineRef ?? null,
+        reconcileRef: raw.reconcileRef ?? null,
         description: raw.description || input.memo || input.sourceDocNo,
       });
     }
@@ -538,21 +813,37 @@ export class GlAccountingService {
       entryNo = `${entryNo}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     }
 
+    const now = new Date();
+    const documentDateObj = input.documentDate
+      ? input.documentDate instanceof Date
+        ? input.documentDate
+        : parseDateOnly(input.documentDate)
+      : postingDateObj;
+
     const entry = await db.glJournalEntry.create({
       data: {
         entryNo,
-        postingDate: input.postingDate instanceof Date ? input.postingDate : parseDateOnly(input.postingDate),
+        postingDate: postingDateObj,
+        documentDate: documentDateObj,
+        periodId: activePeriod?.id ?? null,
         companyId: input.companyId,
         branchId: input.branchId ?? null,
         outletId: input.outletId ?? null,
         sourceEntityType: input.sourceEntityType,
         sourceEntityId: input.sourceEntityId,
         sourceDocNo: input.sourceDocNo,
+        sourceEventKey: normalizedEventKey,
+        externalRef: input.externalRef ?? null,
         memo: input.memo || `${input.sourceEntityType}: ${input.sourceDocNo}`,
         baseCurrencyCode: baseInfo.code,
         totalDebitBase: toPrismaDecimal(totalDebitBase),
         totalCreditBase: toPrismaDecimal(totalCreditBase),
         status: 'Posted',
+        isManual: Boolean(input.isManual),
+        isOpeningBalance: Boolean(input.isOpeningBalance),
+        isYearEndClosing: Boolean(input.isYearEndClosing),
+        postedById: input.userId ?? null,
+        postedAt: now,
         createdById: input.userId ?? null,
         createUserId: input.userId ?? null,
         updateUserId: input.userId ?? null,
@@ -566,16 +857,55 @@ export class GlAccountingService {
         glAccountId: l.glAccountId,
         currencyCode: l.currencyCode,
         exRate: toPrismaRate(l.exRate),
+        rateDate: l.rateDate,
         debitAmount: toPrismaDecimal(l.debitAmount),
         creditAmount: toPrismaDecimal(l.creditAmount),
         debitBase: toPrismaDecimal(l.debitBase),
         creditBase: toPrismaDecimal(l.creditBase),
+        branchId: l.branchId,
+        outletId: l.outletId,
+        departmentId: l.departmentId,
+        costCenter: l.costCenter,
         cashierId: l.cashierId,
         floatAccountId: l.floatAccountId,
         bankAccountId: l.bankAccountId,
+        sourceLineRef: l.sourceLineRef,
+        reconcileRef: l.reconcileRef,
         description: l.description,
       })),
     });
+
+    // Record AccountingPostingEvent atomically inside the same tx
+    const peDelegate = (db as unknown as { accountingPostingEvent?: { upsert?: Function } })
+      .accountingPostingEvent;
+    if (typeof peDelegate?.upsert === 'function') {
+      const evKey = normalizedEventKey || `${input.sourceEntityType}:${input.sourceEntityId}:JE:${entry.id}`;
+      await peDelegate
+        .upsert({
+          where: { eventKey: evKey },
+          create: {
+            eventKey: evKey,
+            companyId: input.companyId,
+            sourceEntityType: input.sourceEntityType,
+            sourceEntityId: input.sourceEntityId,
+            sourceDocNo: input.sourceDocNo,
+            eventType: input.isOpeningBalance ? 'OPENING_BALANCE' : 'POST',
+            status: 'Posted',
+            journalEntryId: entry.id,
+            attemptCount: 1,
+            lastAttemptAt: now,
+            createdById: input.userId ?? null,
+          },
+          update: {
+            status: 'Posted',
+            journalEntryId: entry.id,
+            errorMessage: null,
+            attemptCount: { increment: 1 },
+            lastAttemptAt: now,
+          },
+        })
+        .catch(() => undefined);
+    }
 
     return {
       entry,
@@ -623,15 +953,19 @@ export class GlAccountingService {
 
     const reversals: number[] = [];
     for (const orig of postedEntries) {
+      const revDate = params.postingDate
+        ? params.postingDate instanceof Date
+          ? params.postingDate
+          : parseDateOnly(params.postingDate)
+        : new Date();
+      const revPeriod = await this.assertOpenAccountingPeriod(orig.companyId, revDate, tx);
       const revEntryNo = `REV-${orig.entryNo}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       const rev = await db.glJournalEntry.create({
         data: {
           entryNo: revEntryNo,
-          postingDate: params.postingDate
-            ? params.postingDate instanceof Date
-              ? params.postingDate
-              : parseDateOnly(params.postingDate)
-            : new Date(),
+          postingDate: revDate,
+          documentDate: revDate,
+          periodId: revPeriod?.id ?? orig.periodId ?? null,
           companyId: orig.companyId,
           branchId: orig.branchId,
           outletId: orig.outletId,
@@ -643,6 +977,10 @@ export class GlAccountingService {
           totalDebitBase: orig.totalCreditBase,
           totalCreditBase: orig.totalDebitBase,
           status: 'Posted',
+          isManual: orig.isManual,
+          reversesEntryId: orig.id,
+          postedById: params.userId ?? null,
+          postedAt: new Date(),
           createdById: params.userId ?? null,
           createUserId: params.userId ?? null,
           updateUserId: params.userId ?? null,
@@ -656,14 +994,21 @@ export class GlAccountingService {
           glAccountId: l.glAccountId,
           currencyCode: l.currencyCode,
           exRate: l.exRate,
+          rateDate: l.rateDate ?? revDate,
           // Swap Debit <-> Credit exactly
           debitAmount: l.creditAmount,
           creditAmount: l.debitAmount,
           debitBase: l.creditBase,
           creditBase: l.debitBase,
+          branchId: l.branchId,
+          outletId: l.outletId,
+          departmentId: l.departmentId,
+          costCenter: l.costCenter,
           cashierId: l.cashierId,
           floatAccountId: l.floatAccountId,
           bankAccountId: l.bankAccountId,
+          sourceLineRef: l.sourceLineRef,
+          reconcileRef: l.reconcileRef,
           description: `Reversal: ${l.description || orig.sourceDocNo}`,
         })),
       });
@@ -684,25 +1029,71 @@ export class GlAccountingService {
   }
 
   /**
-   * Returns complete Trial Balance & per-currency GL Account Balances for Standard Accounting Verification.
+   * Returns complete SAP B1 6-column Trial Balance (Opening Dr/Cr, Period Dr/Cr, Closing Dr/Cr)
+   * strictly derived from posted journal lines (status IN ('Posted', 'Reversed')).
    */
-  async getTrialBalance(query?: { companyId?: number; fromDate?: string; toDate?: string }) {
+  async getTrialBalance(query?: {
+    companyId?: number;
+    companyIds?: number[];
+    branchId?: number;
+    outletId?: number;
+    fiscalYear?: number;
+    fromDate?: string;
+    toDate?: string;
+    fromAccountCode?: string;
+    toAccountCode?: string;
+    accountType?: string;
+    accountStatus?: 'all' | 'active' | 'inactive';
+    includeZeroBalances?: boolean;
+    includeYearEndClosing?: boolean;
+  }) {
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+
+    const accountWhere: Prisma.GlAccountWhereInput = {};
+    if (query?.accountStatus === 'inactive') accountWhere.isActive = false;
+    else if (query?.accountStatus !== 'all') accountWhere.isActive = true;
+    if (query?.accountType && query.accountType !== 'all') {
+      accountWhere.accountType = { equals: query.accountType, mode: 'insensitive' };
+    }
+    if (query?.fromAccountCode?.trim()) {
+      accountWhere.code = { ...(accountWhere.code as object), gte: query.fromAccountCode.trim() };
+    }
+    if (query?.toAccountCode?.trim()) {
+      accountWhere.code = { ...(accountWhere.code as object), lte: query.toAccountCode.trim() };
+    }
+
     const accounts = await this.prisma.glAccount.findMany({
-      where: { isActive: true },
+      where: accountWhere,
       orderBy: [{ code: 'asc' }],
     });
 
-    const entryWhere: Prisma.GlJournalEntryWhereInput = {};
-    if (query?.companyId) entryWhere.companyId = query.companyId;
-    if (query?.fromDate || query?.toDate) {
-      entryWhere.postingDate = {};
-      if (query.fromDate) entryWhere.postingDate.gte = parseDateOnly(query.fromDate);
-      if (query.toDate) entryWhere.postingDate.lte = parseDateOnly(query.toDate);
+    // Resolve effective period window (fiscalYear overrides if fromDate/toDate omitted)
+    let effFromDate = query?.fromDate ? parseDateOnly(query.fromDate) : null;
+    let effToDate = query?.toDate ? parseDateOnly(query.toDate) : null;
+    if (query?.fiscalYear && !effFromDate && !effToDate) {
+      effFromDate = parseDateOnly(`${query.fiscalYear}-01-01`);
+      effToDate = parseDateOnly(`${query.fiscalYear}-12-31`);
+    }
+
+    const entryWhere: Prisma.GlJournalEntryWhereInput = {
+      status: { in: ['Posted', 'Reversed'] },
+    };
+    if (query?.companyId) {
+      entryWhere.companyId = query.companyId;
+    } else if (query?.companyIds && query.companyIds.length > 0) {
+      entryWhere.companyId = { in: query.companyIds };
+    }
+    if (query?.branchId) entryWhere.branchId = query.branchId;
+    if (query?.outletId) entryWhere.outletId = query.outletId;
+    if (effToDate) {
+      entryWhere.postingDate = { lte: effToDate };
+    }
+    if (query?.includeYearEndClosing === false) {
+      entryWhere.isYearEndClosing = false;
     }
 
     const lines = await this.prisma.glJournalLine.findMany({
-      where: Object.keys(entryWhere).length > 0 ? { journalEntry: entryWhere } : {},
+      where: { journalEntry: entryWhere },
       select: {
         glAccountId: true,
         currencyCode: true,
@@ -710,14 +1101,19 @@ export class GlAccountingService {
         creditAmount: true,
         debitBase: true,
         creditBase: true,
+        journalEntry: { select: { postingDate: true, isOpeningBalance: true } },
       },
     });
 
     const byAcc = new Map<
       number,
       {
-        debitBase: Decimal;
-        creditBase: Decimal;
+        openDr: Decimal;
+        openCr: Decimal;
+        periodDr: Decimal;
+        periodCr: Decimal;
+        totalDr: Decimal;
+        totalCr: Decimal;
         byCurrency: Map<string, { debit: Decimal; credit: Decimal }>;
       }
     >();
@@ -725,11 +1121,36 @@ export class GlAccountingService {
     for (const l of lines) {
       let bucket = byAcc.get(l.glAccountId);
       if (!bucket) {
-        bucket = { debitBase: new Decimal(0), creditBase: new Decimal(0), byCurrency: new Map() };
+        bucket = {
+          openDr: new Decimal(0),
+          openCr: new Decimal(0),
+          periodDr: new Decimal(0),
+          periodCr: new Decimal(0),
+          totalDr: new Decimal(0),
+          totalCr: new Decimal(0),
+          byCurrency: new Map(),
+        };
         byAcc.set(l.glAccountId, bucket);
       }
-      bucket.debitBase = bucket.debitBase.plus(toDecimal(l.debitBase));
-      bucket.creditBase = bucket.creditBase.plus(toDecimal(l.creditBase));
+      const drBase = toDecimal(l.debitBase);
+      const crBase = toDecimal(l.creditBase);
+      bucket.totalDr = bucket.totalDr.plus(drBase);
+      bucket.totalCr = bucket.totalCr.plus(crBase);
+
+      const postTime = l.journalEntry?.postingDate ? l.journalEntry.postingDate.getTime() : 0;
+      const isBeforePeriod = Boolean(effFromDate && postTime < effFromDate.getTime());
+      const isOpeningEntryOnStart = Boolean(
+        effFromDate && l.journalEntry?.isOpeningBalance && postTime === effFromDate.getTime(),
+      );
+
+      if (isBeforePeriod || isOpeningEntryOnStart) {
+        bucket.openDr = bucket.openDr.plus(drBase);
+        bucket.openCr = bucket.openCr.plus(crBase);
+      } else {
+        bucket.periodDr = bucket.periodDr.plus(drBase);
+        bucket.periodCr = bucket.periodCr.plus(crBase);
+      }
+
       const curCode = l.currencyCode.toUpperCase();
       const cb = bucket.byCurrency.get(curCode) || { debit: new Decimal(0), credit: new Decimal(0) };
       cb.debit = cb.debit.plus(toDecimal(l.debitAmount));
@@ -737,15 +1158,40 @@ export class GlAccountingService {
       bucket.byCurrency.set(curCode, cb);
     }
 
+    let totalOpeningDebit = new Decimal(0);
+    let totalOpeningCredit = new Decimal(0);
+    let totalPeriodDebit = new Decimal(0);
+    let totalPeriodCredit = new Decimal(0);
+    let totalClosingDebit = new Decimal(0);
+    let totalClosingCredit = new Decimal(0);
     let grandTotalDebitBase = new Decimal(0);
     let grandTotalCreditBase = new Decimal(0);
 
-    const rows = accounts.map((acc) => {
+    const allRows = accounts.map((acc) => {
       const b = byAcc.get(acc.id);
-      const drBase = b ? roundMoney(b.debitBase) : new Decimal(0);
-      const crBase = b ? roundMoney(b.creditBase) : new Decimal(0);
+      const rawOpenNet = b ? roundMoney(b.openDr.minus(b.openCr)) : new Decimal(0);
+      const openingDebit = rawOpenNet.gt(0) ? rawOpenNet : new Decimal(0);
+      const openingCredit = rawOpenNet.lt(0) ? rawOpenNet.abs() : new Decimal(0);
+
+      const periodDebit = b ? roundMoney(b.periodDr) : new Decimal(0);
+      const periodCredit = b ? roundMoney(b.periodCr) : new Decimal(0);
+
+      const closingNet = roundMoney(rawOpenNet.plus(periodDebit).minus(periodCredit));
+      const closingDebit = closingNet.gt(0) ? closingNet : new Decimal(0);
+      const closingCredit = closingNet.lt(0) ? closingNet.abs() : new Decimal(0);
+
+      const drBase = b ? roundMoney(b.totalDr) : new Decimal(0);
+      const crBase = b ? roundMoney(b.totalCr) : new Decimal(0);
+
+      totalOpeningDebit = totalOpeningDebit.plus(openingDebit);
+      totalOpeningCredit = totalOpeningCredit.plus(openingCredit);
+      totalPeriodDebit = totalPeriodDebit.plus(periodDebit);
+      totalPeriodCredit = totalPeriodCredit.plus(periodCredit);
+      totalClosingDebit = totalClosingDebit.plus(closingDebit);
+      totalClosingCredit = totalClosingCredit.plus(closingCredit);
       grandTotalDebitBase = grandTotalDebitBase.plus(drBase);
       grandTotalCreditBase = grandTotalCreditBase.plus(crBase);
+
       const isCreditNormal = String(acc.normalBalance || 'Debit').toLowerCase() === 'credit';
       const netBase = isCreditNormal ? crBase.minus(drBase) : drBase.minus(crBase);
 
@@ -761,30 +1207,68 @@ export class GlAccountingService {
           })
         : [];
 
+      const hasActivity =
+        openingDebit.gt(0) ||
+        openingCredit.gt(0) ||
+        periodDebit.gt(0) ||
+        periodCredit.gt(0) ||
+        closingDebit.gt(0) ||
+        closingCredit.gt(0);
+
       return {
         glAccountId: acc.id,
         code: acc.code,
         name: acc.name,
+        parentAccountId: acc.parentAccountId ?? null,
+        isHeader: Boolean(acc.isHeader),
+        accountType: acc.accountType || 'Asset',
+        accountSubType: acc.accountSubType || acc.category,
         category: acc.category,
         normalBalance: acc.normalBalance || 'Debit',
+        isControlAccount: Boolean(acc.isControlAccount),
         isCashBank: acc.isCashBank,
+        isActive: acc.isActive,
         allowNegativeBalance: acc.allowNegativeBalance,
+        openingDebit: toNumber(openingDebit),
+        openingCredit: toNumber(openingCredit),
+        periodDebit: toNumber(periodDebit),
+        periodCredit: toNumber(periodCredit),
+        closingDebit: toNumber(closingDebit),
+        closingCredit: toNumber(closingCredit),
         debitBase: toNumber(drBase),
         creditBase: toNumber(crBase),
         netBalanceBase: toNumber(roundMoney(netBase)),
+        hasActivity,
         currencyBalances,
       };
     });
 
+    const filteredRows =
+      query?.includeZeroBalances === false ? allRows.filter((r) => r.hasActivity) : allRows;
+
+    const openingDiff = roundMoney(totalOpeningDebit.minus(totalOpeningCredit));
+    const periodDiff = roundMoney(totalPeriodDebit.minus(totalPeriodCredit));
+    const closingDiff = roundMoney(totalClosingDebit.minus(totalClosingCredit));
     const differenceBase = roundMoney(grandTotalDebitBase.minus(grandTotalCreditBase));
 
     return {
       baseCurrency: baseInfo.code,
+      fromDate: effFromDate ? formatIsoDate(effFromDate) : null,
+      toDate: effToDate ? formatIsoDate(effToDate) : null,
+      totalOpeningDebit: toNumber(roundMoney(totalOpeningDebit)),
+      totalOpeningCredit: toNumber(roundMoney(totalOpeningCredit)),
+      openingBalanced: openingDiff.abs().lt(0.01),
+      totalPeriodDebit: toNumber(roundMoney(totalPeriodDebit)),
+      totalPeriodCredit: toNumber(roundMoney(totalPeriodCredit)),
+      periodBalanced: periodDiff.abs().lt(0.01),
+      totalClosingDebit: toNumber(roundMoney(totalClosingDebit)),
+      totalClosingCredit: toNumber(roundMoney(totalClosingCredit)),
+      closingBalanced: closingDiff.abs().lt(0.01),
       totalDebitBase: toNumber(roundMoney(grandTotalDebitBase)),
       totalCreditBase: toNumber(roundMoney(grandTotalCreditBase)),
       differenceBase: toNumber(differenceBase),
-      isBalanced: differenceBase.abs().lt(0.01),
-      accounts: rows,
+      isBalanced: openingDiff.abs().lt(0.01) && periodDiff.abs().lt(0.01) && closingDiff.abs().lt(0.01),
+      accounts: filteredRows,
     };
   }
 

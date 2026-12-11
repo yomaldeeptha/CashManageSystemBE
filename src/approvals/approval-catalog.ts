@@ -156,6 +156,18 @@ export const GOVERNED_APPROVAL_CATALOG: GovernedApprovalItem[] = [
   },
 
   // =========================================================================
+  // 3B. ACCOUNTING & GENERAL LEDGER DOCUMENTS (1)
+  // =========================================================================
+  {
+    key: 'manualJournal',
+    code: 'MJE',
+    label: 'Manual Journal Entry',
+    kind: 'document',
+    group: 'Accounting & General Ledger',
+    module: 'Accounting',
+  },
+
+  // =========================================================================
   // 4. MASTER DATA CATALOGS (27)
   // =========================================================================
   // Organization & Hierarchy (9)

@@ -26,6 +26,7 @@ import { PettyCashModule } from './petty-cash/petty-cash.module';
 import { SalesReconModule } from './sales-recon/sales-recon.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { ReportsModule } from './reports/reports.module';
+import { AccountingModule } from './accounting/accounting.module';
 
 @Module({
   imports: [
@@ -65,6 +66,7 @@ import { ReportsModule } from './reports/reports.module';
     SalesReconModule,
     DashboardModule,
     ReportsModule,
+    AccountingModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
