@@ -3,6 +3,7 @@ import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
+import { invalidateFxCache, invalidateMasterBundleCache } from '../common/utils/app-cache.util';
 import {
   setConfiguredDecimalPrecision,
   setConfiguredRoundingMode,
@@ -374,6 +375,8 @@ export class BusinessConfigService implements OnModuleInit {
       return next;
     });
 
+    invalidateFxCache();
+    invalidateMasterBundleCache();
     setConfiguredDecimalPrecision(updated.decimalPrecision);
     setConfiguredRoundingMode(updated.roundingMethod);
     return this.serialize(updated);

@@ -12,6 +12,7 @@ import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
+import { invalidateScopeCache, invalidateUserAuthCache } from '../common/utils/app-cache.util';
 import {
   CreateUserDto,
   CreateUserGroupDto,
@@ -647,6 +648,8 @@ export class UsersService {
       });
     });
 
+    invalidateUserAuthCache(id);
+    invalidateScopeCache();
     return this.findOne(id);
   }
 
@@ -845,6 +848,7 @@ export class UsersService {
         tx,
       });
     });
+    invalidateUserAuthCache(id);
     return this.findOne(id);
   }
 
@@ -904,6 +908,7 @@ export class UsersService {
         tx,
       });
     });
+    invalidateUserAuthCache(id);
     return { reset: true, userId: id };
   }
 

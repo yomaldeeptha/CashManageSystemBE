@@ -4,6 +4,10 @@ import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import {
+  invalidateMasterBundleCache,
+  invalidateUserAuthCache,
+} from '../common/utils/app-cache.util';
+import {
   CopyScreenAuthDto,
   SaveScreenDto,
   SaveScreenUsersAuthDto,
@@ -244,6 +248,11 @@ export class ScreensService implements OnModuleInit {
       });
     }
 
+    if (missingScreens.length > 0 || routesToUpgrade.length > 0 || createdAuthRows > 0) {
+      invalidateUserAuthCache();
+      invalidateMasterBundleCache();
+    }
+
     const screens = await this.listScreens();
     return {
       totalScreens: screens.length,
@@ -435,6 +444,9 @@ export class ScreensService implements OnModuleInit {
       { timeout: 20000 },
     );
 
+    invalidateUserAuthCache();
+    invalidateMasterBundleCache();
+
     return {
       id: saved.id,
       screenId: saved.screenId,
@@ -534,6 +546,8 @@ export class ScreensService implements OnModuleInit {
       },
       { timeout: 20000 },
     );
+
+    invalidateUserAuthCache();
 
     return {
       screenId: screen.screenId,
@@ -758,6 +772,7 @@ export class ScreensService implements OnModuleInit {
       { timeout: 20000 },
     );
 
+    invalidateUserAuthCache(userId);
     return resultMap;
   }
 
@@ -815,6 +830,7 @@ export class ScreensService implements OnModuleInit {
         tx,
       });
     });
+    invalidateUserAuthCache(dto.targetUserId);
     return this.getUserAuthorizations(dto.targetUserId);
   }
 }

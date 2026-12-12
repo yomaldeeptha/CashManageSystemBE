@@ -416,7 +416,7 @@ export class CashDepositService {
     // and payments via getSettlementAutoLoad.
     const hasCashierTarget = Boolean(
       (query?.cashierId && Number.isFinite(query.cashierId)) ||
-        (query?.cashierName && query.cashierName.trim()),
+      (query?.cashierName && query.cashierName.trim()),
     );
     if (hasCashierTarget || isMain) {
       const todayIso = formatIsoDate(new Date()) || undefined;
@@ -878,20 +878,20 @@ export class CashDepositService {
     if (!scope.outletId) {
       throw new BadRequestException('Outlet is required for Outlet Cash Collection.');
     }
-
-    const [cashier, collector, paymentType] = await Promise.all([
-      this.prisma.employee.findUnique({ where: { id: dto.cashierId } }),
-      this.prisma.employee.findUnique({ where: { id: dto.cashCollectorId } }),
-      this.prisma.paymentType.findUnique({ where: { id: dto.paymentTypeId || 1 } }),
-    ]);
-    if (!cashier) throw new BadRequestException(`Cashier Employee ID ${dto.cashierId} does not exist.`);
-    if (!collector) throw new BadRequestException(`Cash Collector Employee ID ${dto.cashCollectorId} does not exist.`);
-    if (!paymentType) throw new BadRequestException(`Payment Type ID ${dto.paymentTypeId || 1} does not exist.`);
     if (!dto.currencies || dto.currencies.length === 0) {
       throw new BadRequestException('At least one currency line is required.');
     }
 
-    const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+    const [cashier, collector, paymentType, baseInfo] = await Promise.all([
+      this.prisma.employee.findUnique({ where: { id: dto.cashierId } }),
+      this.prisma.employee.findUnique({ where: { id: dto.cashCollectorId } }),
+      this.prisma.paymentType.findUnique({ where: { id: dto.paymentTypeId || 1 } }),
+      this.fxResolver.getSystemBaseCurrency(),
+    ]);
+    if (!cashier) throw new BadRequestException(`Cashier Employee ID ${dto.cashierId} does not exist.`);
+    if (!collector) throw new BadRequestException(`Cash Collector Employee ID ${dto.cashCollectorId} does not exist.`);
+    if (!paymentType) throw new BadRequestException(`Payment Type ID ${dto.paymentTypeId || 1} does not exist.`);
+
     const resolvedLines: Array<{
       currencyId: number;
       currencyCode: string;
@@ -908,8 +908,15 @@ export class CashDepositService {
     let hasRowDifference = false;
     const isEnvelopeMode = (dto.collectionMode || 'envelope') === 'envelope';
 
+    // Resolve all unique currencies in parallel rather than sequentially per line
+    const uniqueCodes = Array.from(
+      new Set(dto.currencies.map((l) => String(l.currency || '').trim().toUpperCase())),
+    );
+    const resolvedCurrencies = await Promise.all(uniqueCodes.map((code) => this.getCurrencyByCode(code)));
+    const currencyByCode = new Map(resolvedCurrencies.map((c) => [c.code.toUpperCase(), c]));
+
     for (const line of dto.currencies) {
-      const cur = await this.getCurrencyByCode(line.currency);
+      const cur = currencyByCode.get(String(line.currency || '').trim().toUpperCase())!;
       const amount = toDecimal(line.amount);
       const submittedAmount =
         line.submittedAmount !== undefined
@@ -1005,9 +1012,10 @@ export class CashDepositService {
     }
 
     const createdId = await this.prisma.$transaction(async (tx) => {
+      const suppliedDocNo = dto.docNo && dto.docNo !== 'AUTO' ? dto.docNo.trim() : '';
       const docNo =
-        dto.docNo && !(await tx.cashDeposit.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
+        suppliedDocNo && !(await tx.cashDeposit.findUnique({ where: { docNo: suppliedDocNo } }))
+          ? suppliedDocNo
           : await this.numberSeries.allocateNextNumber('FRM-CCD-COLLECT', {
             branchId: scope.branchId,
             tx,
@@ -2806,33 +2814,33 @@ export class CashDepositService {
     const companyWideMain = Boolean(isMainCashier && query?.companyWideMainVault);
     const assignedFloats = companyWideMain
       ? (
-          await this.prisma.floatAccount.findMany({
-            where: { isActive: true },
-            include: {
-              currency: true,
-              outlet: { include: { branch: true } },
-            },
-          })
-        ).filter((f) => {
-          const name = String(f.name || '').toLowerCase();
-          return (
-            name.includes('main') ||
-            name.includes('central') ||
-            name.includes('treasury') ||
-            f.assignedEmployeeId === null
-          );
+        await this.prisma.floatAccount.findMany({
+          where: { isActive: true },
+          include: {
+            currency: true,
+            outlet: { include: { branch: true } },
+          },
         })
+      ).filter((f) => {
+        const name = String(f.name || '').toLowerCase();
+        return (
+          name.includes('main') ||
+          name.includes('central') ||
+          name.includes('treasury') ||
+          f.assignedEmployeeId === null
+        );
+      })
       : resolvedEmployee
         ? await this.prisma.floatAccount.findMany({
-            where: {
-              isActive: true,
-              assignedEmployeeId: resolvedEmployee.id,
-            },
-            include: {
-              currency: true,
-              outlet: { include: { branch: true } },
-            },
-          })
+          where: {
+            isActive: true,
+            assignedEmployeeId: resolvedEmployee.id,
+          },
+          include: {
+            currency: true,
+            outlet: { include: { branch: true } },
+          },
+        })
         : [];
 
     const filteredAssignedFloats = assignedFloats.filter((f) => {
@@ -5445,36 +5453,36 @@ export class CashDepositService {
           enforceCashGlBalance: !isBank,
           lines: isBank
             ? [
-                {
-                  glAccountId: bankAccRec?.glAccountId ?? null,
-                  mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
-                  currencyCode: cur.code,
-                  debitAmount: totalAmount,
-                  bankAccountId: dto.bankAccountId ?? null,
-                  description: `Bank Deposit to ${depositAccountName} (Ref: ${bankRefNo})`,
-                },
-                {
-                  mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
-                  currencyCode: cur.code,
-                  creditAmount: totalAmount,
-                  bankAccountId: dto.bankAccountId ?? null,
-                  description: `Clear Deposit Control for Bank Settlement ${bankDep.docNo}`,
-                },
-              ]
+              {
+                glAccountId: bankAccRec?.glAccountId ?? null,
+                mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+                currencyCode: cur.code,
+                debitAmount: totalAmount,
+                bankAccountId: dto.bankAccountId ?? null,
+                description: `Bank Deposit to ${depositAccountName} (Ref: ${bankRefNo})`,
+              },
+              {
+                mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+                currencyCode: cur.code,
+                creditAmount: totalAmount,
+                bankAccountId: dto.bankAccountId ?? null,
+                description: `Clear Deposit Control for Bank Settlement ${bankDep.docNo}`,
+              },
+            ]
             : [
-                {
-                  mappingKey: GL_MAPPING_KEYS.NEXT_DAY_VAULT_FLOAT,
-                  currencyCode: cur.code,
-                  debitAmount: totalAmount,
-                  description: `Carry Forward Next Day Opening Vault (${bankDep.docNo})`,
-                },
-                {
-                  mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
-                  currencyCode: cur.code,
-                  creditAmount: totalAmount,
-                  description: `Outlet Cash Carried Forward (${bankDep.docNo})`,
-                },
-              ],
+              {
+                mappingKey: GL_MAPPING_KEYS.NEXT_DAY_VAULT_FLOAT,
+                currencyCode: cur.code,
+                debitAmount: totalAmount,
+                description: `Carry Forward Next Day Opening Vault (${bankDep.docNo})`,
+              },
+              {
+                mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+                currencyCode: cur.code,
+                creditAmount: totalAmount,
+                description: `Outlet Cash Carried Forward (${bankDep.docNo})`,
+              },
+            ],
           tx,
         });
         if (postedJe?.lines?.length) {

@@ -4,6 +4,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import { AuthenticatedUser } from '../interfaces/authenticated-user.interface';
+import { invalidateScopeCache, scopeCache } from './app-cache.util';
 
 export function isUnrestrictedAdmin(user: AuthenticatedUser): boolean {
   const isAdmin =
@@ -16,15 +17,8 @@ export function isUnrestrictedAdmin(user: AuthenticatedUser): boolean {
   return isAdmin && !hasExplicitScope;
 }
 
-let adminScopeCache: {
-  expiresAt: number;
-  companyIds: number[];
-  branchIds: number[];
-  outletIds: number[];
-} | null = null;
-
 export function invalidateAdminScopeCache(): void {
-  adminScopeCache = null;
+  invalidateScopeCache();
 }
 
 export async function getEffectiveScope(
@@ -37,84 +31,83 @@ export async function getEffectiveScope(
   outletIds: number[];
 }> {
   if (isUnrestrictedAdmin(user)) {
-    const now = Date.now();
-    if (adminScopeCache && adminScopeCache.expiresAt > now) {
+    return (await scopeCache.getOrSet('scope:admin:unrestricted', 60_000, async () => {
+      const [companies, branches, outlets] = await Promise.all([
+        prisma.company.findMany({ select: { id: true } }),
+        prisma.branch.findMany({ select: { id: true } }),
+        prisma.outlet.findMany({ select: { id: true } }),
+      ]);
       return {
         unrestricted: true,
-        companyIds: adminScopeCache.companyIds,
-        branchIds: adminScopeCache.branchIds,
-        outletIds: adminScopeCache.outletIds,
+        companyIds: companies.map((c) => c.id),
+        branchIds: branches.map((b) => b.id),
+        outletIds: outlets.map((o) => o.id),
       };
-    }
-    const [companies, branches, outlets] = await Promise.all([
-      prisma.company.findMany({ select: { id: true } }),
-      prisma.branch.findMany({ select: { id: true } }),
-      prisma.outlet.findMany({ select: { id: true } }),
-    ]);
-    const companyIds = companies.map((c) => c.id);
-    const branchIds = branches.map((b) => b.id);
-    const outletIds = outlets.map((o) => o.id);
-    if (process.env.NODE_ENV !== 'test') {
-      adminScopeCache = {
-        expiresAt: now + 15_000,
-        companyIds,
-        branchIds,
-        outletIds,
-      };
-    }
-    return {
-      unrestricted: true,
-      companyIds,
-      branchIds,
-      outletIds,
+    })) as {
+      unrestricted: boolean;
+      companyIds: number[];
+      branchIds: number[];
+      outletIds: number[];
     };
   }
 
-  const companySet = new Set<number>(user.companyIds);
-  const directBranchSet = new Set<number>(user.branchIds);
-  const directOutletSet = new Set<number>(user.outletIds);
+  const scopeKey = `scope:u:${user.id}:c:${[...user.companyIds].sort((a, b) => a - b).join(',')}:b:${[...user.branchIds].sort((a, b) => a - b).join(',')}:o:${[...user.outletIds].sort((a, b) => a - b).join(',')}`;
 
-  const allBranches = await prisma.branch.findMany({
-    where: companySet.size > 0 ? { companyId: { in: Array.from(companySet) } } : undefined,
-    select: { id: true, companyId: true },
-  });
-  const validBranchIds = new Set(allBranches.map((b) => b.id));
+  return (await scopeCache.getOrSet(scopeKey, 60_000, async () => {
+    const companySet = new Set<number>(user.companyIds);
+    const directBranchSet = new Set<number>(user.branchIds);
+    const directOutletSet = new Set<number>(user.outletIds);
 
-  const allOutlets = await prisma.outlet.findMany({
-    where: { branchId: { in: Array.from(validBranchIds) } },
-    select: { id: true, branchId: true },
-  });
+    const allBranches = await prisma.branch.findMany({
+      where: companySet.size > 0 ? { companyId: { in: Array.from(companySet) } } : undefined,
+      select: { id: true, companyId: true },
+    });
+    const validBranchIds = new Set(allBranches.map((b) => b.id));
 
-  const hasCompanyWideAccess =
-    companySet.size > 0 && directOutletSet.size === 0 && directBranchSet.size === 0;
+    const allOutlets =
+      validBranchIds.size > 0
+        ? await prisma.outlet.findMany({
+            where: { branchId: { in: Array.from(validBranchIds) } },
+            select: { id: true, branchId: true },
+          })
+        : [];
 
-  const allowedOutlets = allOutlets.filter((o) => {
-    if (directOutletSet.size === 0 && directBranchSet.size === 0) {
-      return hasCompanyWideAccess;
-    }
-    if (directOutletSet.size > 0) {
-      return directOutletSet.has(o.id);
-    }
-    return directBranchSet.has(o.branchId);
-  });
+    const hasCompanyWideAccess =
+      companySet.size > 0 && directOutletSet.size === 0 && directBranchSet.size === 0;
 
-  const allowedOutletIds = allowedOutlets.map((o) => o.id);
-  const outletBranchSet = new Set(allowedOutlets.map((o) => o.branchId));
+    const allowedOutlets = allOutlets.filter((o) => {
+      if (directOutletSet.size === 0 && directBranchSet.size === 0) {
+        return hasCompanyWideAccess;
+      }
+      if (directOutletSet.size > 0) {
+        return directOutletSet.has(o.id);
+      }
+      return directBranchSet.has(o.branchId);
+    });
 
-  const allowedBranchIds = allBranches
-    .filter(
-      (b) =>
-        directBranchSet.has(b.id) ||
-        outletBranchSet.has(b.id) ||
-        hasCompanyWideAccess,
-    )
-    .map((b) => b.id);
+    const allowedOutletIds = allowedOutlets.map((o) => o.id);
+    const outletBranchSet = new Set(allowedOutlets.map((o) => o.branchId));
 
-  return {
-    unrestricted: false,
-    companyIds: Array.from(companySet),
-    branchIds: allowedBranchIds,
-    outletIds: allowedOutletIds,
+    const allowedBranchIds = allBranches
+      .filter(
+        (b) =>
+          directBranchSet.has(b.id) ||
+          outletBranchSet.has(b.id) ||
+          hasCompanyWideAccess,
+      )
+      .map((b) => b.id);
+
+    return {
+      unrestricted: false,
+      companyIds: Array.from(companySet),
+      branchIds: allowedBranchIds,
+      outletIds: allowedOutletIds,
+    };
+  })) as {
+    unrestricted: boolean;
+    companyIds: number[];
+    branchIds: number[];
+    outletIds: number[];
   };
 }
 
@@ -123,33 +116,60 @@ export async function assertEntityScope(
   user: AuthenticatedUser,
   target: { companyId?: number | null; branchId?: number | null; outletId?: number | null },
 ): Promise<{ companyId: number; branchId: number; outletId: number | null }> {
-  let outlet = null;
-  if (target.outletId !== undefined && target.outletId !== null) {
-    outlet = await prisma.outlet.findUnique({
-      where: { id: target.outletId },
-      include: { branch: true },
-    });
-    if (!outlet) {
-      throw new BadRequestException(`Outlet ID ${target.outletId} does not exist.`);
-    }
+  // Run independent initial lookups in parallel to cut round-trips over remote DB connections
+  const outletPromise =
+    target.outletId !== undefined && target.outletId !== null
+      ? prisma.outlet.findUnique({
+          where: { id: target.outletId },
+          include: { branch: true },
+        })
+      : Promise.resolve(null);
+
+  const explicitBranchPromise =
+    target.branchId !== undefined && target.branchId !== null
+      ? prisma.branch.findUnique({ where: { id: target.branchId } })
+      : Promise.resolve(null);
+
+  const explicitCompanyPromise =
+    target.companyId !== undefined && target.companyId !== null
+      ? prisma.company.findUnique({ where: { id: target.companyId } })
+      : Promise.resolve(null);
+
+  const [outlet, explicitBranch, explicitCompany] = await Promise.all([
+    outletPromise,
+    explicitBranchPromise,
+    explicitCompanyPromise,
+  ]);
+
+  if (target.outletId !== undefined && target.outletId !== null && !outlet) {
+    throw new BadRequestException(`Outlet ID ${target.outletId} does not exist.`);
   }
 
   const resolvedBranchId = target.branchId ?? outlet?.branchId ?? null;
-  let branch = null;
-  if (resolvedBranchId !== null) {
-    branch = await prisma.branch.findUnique({
-      where: { id: resolvedBranchId },
-    });
-    if (!branch) {
-      throw new BadRequestException(`Branch ID ${resolvedBranchId} does not exist.`);
-    }
+  const embeddedBranch = (outlet as { branch?: { id: number; name: string; companyId: number } } | null)?.branch ?? null;
+  let branch =
+    target.branchId !== undefined && target.branchId !== null
+      ? explicitBranch
+      : embeddedBranch && embeddedBranch.id === resolvedBranchId
+        ? embeddedBranch
+        : resolvedBranchId !== null
+          ? await prisma.branch.findUnique({ where: { id: resolvedBranchId } })
+          : null;
+
+  if (resolvedBranchId !== null && !branch) {
+    throw new BadRequestException(`Branch ID ${resolvedBranchId} does not exist.`);
   }
 
   const resolvedCompanyId = target.companyId ?? branch?.companyId ?? null;
   if (resolvedCompanyId === null) {
     throw new BadRequestException('Company is required.');
   }
-  const company = await prisma.company.findUnique({ where: { id: resolvedCompanyId } });
+
+  const company =
+    target.companyId !== undefined && target.companyId !== null
+      ? explicitCompany
+      : await prisma.company.findUnique({ where: { id: resolvedCompanyId } });
+
   if (!company) {
     throw new BadRequestException(`Company ID ${resolvedCompanyId} does not exist.`);
   }
@@ -166,6 +186,7 @@ export async function assertEntityScope(
   }
 
   const scope = await getEffectiveScope(prisma, user);
+
   if (!scope.unrestricted) {
     if (!scope.companyIds.includes(company.id)) {
       throw new ForbiddenException(

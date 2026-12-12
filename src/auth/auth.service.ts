@@ -16,6 +16,7 @@ import {
   ScreenAuthRecord,
 } from '../common/interfaces/authenticated-user.interface';
 import { getEffectiveScope } from '../common/utils/scope.util';
+import { invalidateUserAuthCache, userAuthCache } from '../common/utils/app-cache.util';
 import { AuditService } from '../audit/audit.service';
 import { ChangePasswordDto, LoginDto } from './dto/auth.dto';
 
@@ -40,67 +41,69 @@ export class AuthService {
   }
 
   async loadAuthenticatedUser(userId: number): Promise<AuthenticatedUser | null> {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      include: {
-        role: { include: { permissions: true } },
-        companyAccess: true,
-        branchAccess: true,
-        outletAccess: true,
-        departmentAccess: true,
-        screenAuthorizations: { include: { screen: true } },
-      },
-    });
-    if (!user || !user.isActive) {
-      return null;
-    }
+    return (await userAuthCache.getOrSet(`user:${userId}`, 30_000, async () => {
+      const user = await this.prisma.user.findUnique({
+        where: { id: userId },
+        include: {
+          role: { include: { permissions: true } },
+          companyAccess: true,
+          branchAccess: true,
+          outletAccess: true,
+          departmentAccess: true,
+          screenAuthorizations: { include: { screen: true } },
+        },
+      });
+      if (!user || !user.isActive) {
+        return null;
+      }
 
-    const permissions: RolePermissionMap = {};
-    for (const rp of user.role.permissions) {
-      permissions[rp.moduleKey] = {
-        read: rp.canRead,
-        create: rp.canCreate,
-        update: rp.canUpdate,
-        delete: rp.canDelete,
-        approve: rp.canApprove,
-        unblock: rp.canUnblock,
+      const permissions: RolePermissionMap = {};
+      for (const rp of user.role.permissions) {
+        permissions[rp.moduleKey] = {
+          read: rp.canRead,
+          create: rp.canCreate,
+          update: rp.canUpdate,
+          delete: rp.canDelete,
+          approve: rp.canApprove,
+          unblock: rp.canUnblock,
+        };
+      }
+
+      const screenAuthorizations: Record<string, ScreenAuthRecord> = {};
+      for (const sa of user.screenAuthorizations) {
+        const record: ScreenAuthRecord = {
+          screenId: sa.screen.screenId,
+          formId: sa.screen.formId,
+          canAccess: sa.canAccess,
+          canCreate: sa.canCreate,
+          canEdit: sa.canEdit,
+          canApprove: sa.canApprove,
+          canExport: sa.canExport,
+          authLevel: sa.authLevel,
+        };
+        screenAuthorizations[sa.screen.screenId] = record;
+        screenAuthorizations[sa.screen.formId] = record;
+      }
+
+      return {
+        id: user.id,
+        username: user.username,
+        fullName: user.fullName,
+        email: user.email,
+        empNo: user.empNo,
+        designation: user.designation,
+        roleId: user.roleId,
+        roleCode: user.role.code,
+        roleName: user.role.name,
+        employeeId: user.employeeId,
+        companyIds: user.companyAccess.map((c) => c.companyId),
+        branchIds: user.branchAccess.map((b) => b.branchId),
+        outletIds: user.outletAccess.map((o) => o.outletId),
+        departmentIds: user.departmentAccess.map((d) => d.departmentId),
+        permissions,
+        screenAuthorizations,
       };
-    }
-
-    const screenAuthorizations: Record<string, ScreenAuthRecord> = {};
-    for (const sa of user.screenAuthorizations) {
-      const record: ScreenAuthRecord = {
-        screenId: sa.screen.screenId,
-        formId: sa.screen.formId,
-        canAccess: sa.canAccess,
-        canCreate: sa.canCreate,
-        canEdit: sa.canEdit,
-        canApprove: sa.canApprove,
-        canExport: sa.canExport,
-        authLevel: sa.authLevel,
-      };
-      screenAuthorizations[sa.screen.screenId] = record;
-      screenAuthorizations[sa.screen.formId] = record;
-    }
-
-    return {
-      id: user.id,
-      username: user.username,
-      fullName: user.fullName,
-      email: user.email,
-      empNo: user.empNo,
-      designation: user.designation,
-      roleId: user.roleId,
-      roleCode: user.role.code,
-      roleName: user.role.name,
-      employeeId: user.employeeId,
-      companyIds: user.companyAccess.map((c) => c.companyId),
-      branchIds: user.branchAccess.map((b) => b.branchId),
-      outletIds: user.outletAccess.map((o) => o.outletId),
-      departmentIds: user.departmentAccess.map((d) => d.departmentId),
-      permissions,
-      screenAuthorizations,
-    };
+    })) as AuthenticatedUser | null;
   }
 
   private parseDurationMs(value: string | undefined, fallbackMs: number): number {
@@ -403,6 +406,7 @@ export class AuthService {
       });
     });
 
+    invalidateUserAuthCache(user.id);
     return { updated: true };
   }
 

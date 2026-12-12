@@ -8,6 +8,12 @@ import { ExchangeRateResolverService } from '../common/services/exchange-rate-re
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { getEffectiveScope, invalidateAdminScopeCache } from '../common/utils/scope.util';
 import {
+  invalidateFxCache,
+  invalidateMasterBundleCache,
+  invalidateUserAuthCache,
+  masterBundleCache,
+} from '../common/utils/app-cache.util';
+import {
   formatIsoDate,
   parseDateOnly,
   toNumber,
@@ -129,12 +135,31 @@ export class MasterDataService {
     return cur.id;
   }
 
+  private invalidateCachesForCatalog(catalog: string): void {
+    invalidateMasterBundleCache();
+    if (catalog === 'company' || catalog === 'branch' || catalog === 'outlet') {
+      invalidateAdminScopeCache();
+    }
+    if (catalog === 'currency' || catalog === 'exchangeRate') {
+      invalidateFxCache();
+    }
+    if (catalog === 'screenMaster') {
+      invalidateUserAuthCache();
+    }
+  }
+
   async listCatalog(
     catalog: string,
     user: AuthenticatedUser,
     query?: { search?: string; companyId?: number; branchId?: number; departmentId?: number },
+    precomputedScope?: {
+      unrestricted: boolean;
+      companyIds: number[];
+      branchIds: number[];
+      outletIds: number[];
+    },
   ): Promise<Record<string, unknown>[]> {
-    const scope = await getEffectiveScope(this.prisma, user);
+    const scope = precomputedScope || (await getEffectiveScope(this.prisma, user));
     const search = query?.search?.trim().toLowerCase();
 
     let rows: Record<string, unknown>[];
@@ -724,48 +749,55 @@ export class MasterDataService {
   }
 
   async getMasterBundle(user: AuthenticatedUser) {
-    const catalogs = [
-      'company',
-      'branch',
-      'outlet',
-      'department',
-      'segment',
-      'location',
-      'jobRole',
-      'employee',
-      'shift',
-      'currency',
-      'exchangeRate',
-      'denomination',
-      'bank',
-      'bankAccount',
-      'floatAccount',
-      'glAccounts',
-      'vendor',
-      'expenseCategory',
-      'expenseType',
-      'budget',
-      'cashAdvanceType',
-      'paymentType',
-      'paymentSubType',
-      'paymentTerminal',
-      'approvalWorkflow',
-      'userScreenAccess',
-      'formMaster',
-      'screenMaster',
-    ];
+    const scope = await getEffectiveScope(this.prisma, user);
+    const cacheKey = scope.unrestricted
+      ? 'bundle:unrestricted'
+      : `bundle:c:${[...scope.companyIds].sort((a, b) => a - b).join(',')}:b:${[...scope.branchIds].sort((a, b) => a - b).join(',')}:o:${[...scope.outletIds].sort((a, b) => a - b).join(',')}`;
 
-    // Batch catalog queries in small chunks to prevent DB connection pool saturation
-    const entries: Array<readonly [string, Record<string, unknown>[]]> = [];
-    const CHUNK_SIZE = 5;
-    for (let i = 0; i < catalogs.length; i += CHUNK_SIZE) {
-      const slice = catalogs.slice(i, i + CHUNK_SIZE);
-      const chunkResults = await Promise.all(
-        slice.map(async (key) => [key, await this.listCatalog(key, user)] as const),
-      );
-      entries.push(...chunkResults);
-    }
-    return Object.fromEntries(entries);
+    return (await masterBundleCache.getOrSet(cacheKey, 60_000, async () => {
+      const catalogs = [
+        'company',
+        'branch',
+        'outlet',
+        'department',
+        'segment',
+        'location',
+        'jobRole',
+        'employee',
+        'shift',
+        'currency',
+        'exchangeRate',
+        'denomination',
+        'bank',
+        'bankAccount',
+        'floatAccount',
+        'glAccounts',
+        'vendor',
+        'expenseCategory',
+        'expenseType',
+        'budget',
+        'cashAdvanceType',
+        'paymentType',
+        'paymentSubType',
+        'paymentTerminal',
+        'approvalWorkflow',
+        'userScreenAccess',
+        'formMaster',
+        'screenMaster',
+      ];
+
+      // Batch catalog queries in safe chunks of 5 (prevents remote Neon Free Tier P1017 resets) reusing precomputed scope
+      const entries: Array<readonly [string, Record<string, unknown>[]]> = [];
+      const CHUNK_SIZE = 5;
+      for (let i = 0; i < catalogs.length; i += CHUNK_SIZE) {
+        const slice = catalogs.slice(i, i + CHUNK_SIZE);
+        const chunkResults = await Promise.all(
+          slice.map(async (key) => [key, await this.listCatalog(key, user, undefined, scope)] as const),
+        );
+        entries.push(...chunkResults);
+      }
+      return Object.fromEntries(entries);
+    })) as Record<string, Record<string, unknown>[]>;
   }
 
   async createRecord(catalog: string, actor: AuthenticatedUser, payload: RawPayload) {
@@ -1325,6 +1357,7 @@ export class MasterDataService {
       return created;
     });
 
+    this.invalidateCachesForCatalog(catalog);
     const createdId = Number(createdRecord.id);
     const list = await this.listCatalog(catalog, actor);
     return list.find((r) => Number(r.id) === createdId) || { id: createdId };
@@ -2075,6 +2108,7 @@ export class MasterDataService {
       }
     });
 
+    this.invalidateCachesForCatalog(catalog);
     const list = await this.listCatalog(catalog, actor);
     const updated = list.find((r) => Number(r.id) === id);
     if (!updated) throw new NotFoundException(`Record #${id} not found.`);
@@ -2138,6 +2172,7 @@ export class MasterDataService {
       });
     });
 
+    this.invalidateCachesForCatalog(catalog);
     const list = await this.listCatalog(catalog, actor);
     const updated = list.find((r) => Number(r.id) === id);
     if (!updated) throw new NotFoundException(`Record #${id} not found.`);
@@ -2268,6 +2303,7 @@ export class MasterDataService {
       });
     });
 
+    this.invalidateCachesForCatalog(catalog);
     return { deleted: true, id };
   }
 

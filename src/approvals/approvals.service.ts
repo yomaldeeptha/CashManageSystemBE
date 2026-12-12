@@ -18,6 +18,10 @@ import {
 } from '../common/services/gl-accounting.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { applyEntityScopeToWhere, getEffectiveScope, isUnrestrictedAdmin } from '../common/utils/scope.util';
+import {
+  approvalTemplatesCache,
+  invalidateApprovalTemplatesCache,
+} from '../common/utils/app-cache.util';
 import { formatIsoDate, parseDateOnly, roundMoney, toDecimal, toNumber, toPrismaDecimal } from '../common/utils/decimal.util';
 import { mapInstanceStatusToCanonical } from './approval-status.util';
 import {
@@ -298,6 +302,7 @@ export class ApprovalsService {
       return saved;
     });
 
+    invalidateApprovalTemplatesCache();
     const all = await this.listStages();
     return all.find((s) => s.id === stage.id);
   }
@@ -339,6 +344,7 @@ export class ApprovalsService {
         tx,
       });
     });
+    invalidateApprovalTemplatesCache();
     return { deleted: true, id };
   }
 
@@ -553,6 +559,7 @@ export class ApprovalsService {
       return saved;
     });
 
+    invalidateApprovalTemplatesCache();
     const all = await this.listTemplates();
     return all.find((t) => t.id === template.id);
   }
@@ -591,6 +598,7 @@ export class ApprovalsService {
         tx,
       });
     });
+    invalidateApprovalTemplatesCache();
     return { deleted: true, id };
   }
 
@@ -935,25 +943,32 @@ export class ApprovalsService {
     const db = params.tx || this.prisma;
     const matchingDocKeys = getMatchingDocumentKeys(params.documentKey);
 
-    const templates = await this.prisma.approvalTemplate.findMany({
-      where: {
-        isActive: true,
-        governedDocuments: { hasSome: matchingDocKeys },
-      },
-      include: {
-        stages: {
-          include: {
-            stage: {
-              include: { approvers: { select: { userId: true, maxLimitBase: true } } },
-            },
-          },
-          orderBy: { stageOrder: 'asc' },
+    const cacheKey = `tpl:${[...matchingDocKeys].sort().join(',')}`;
+    const loadTemplates = () =>
+      this.prisma.approvalTemplate.findMany({
+        where: {
+          isActive: true,
+          governedDocuments: { hasSome: matchingDocKeys },
         },
-        originators: { select: { userId: true } },
-        terms: { orderBy: { id: 'asc' } },
-      },
-      orderBy: { id: 'asc' },
-    });
+        include: {
+          stages: {
+            include: {
+              stage: {
+                include: { approvers: { select: { userId: true, maxLimitBase: true } } },
+              },
+            },
+            orderBy: { stageOrder: 'asc' },
+          },
+          originators: { select: { userId: true } },
+          terms: { orderBy: { id: 'asc' } },
+        },
+        orderBy: { id: 'asc' },
+      });
+    const templates = (await approvalTemplatesCache.getOrSet(
+      cacheKey,
+      60_000,
+      loadTemplates,
+    )) as Awaited<ReturnType<typeof loadTemplates>>;
 
     const ctx = {
       documentKey: params.documentKey,
@@ -972,15 +987,17 @@ export class ApprovalsService {
       .filter((x) => x.evalResult.matched)
       .sort((a, b) => b.tpl.stages.length - a.tpl.stages.length || a.tpl.id - b.tpl.id);
 
-    // Close any previous open approval instance for the same document (e.g., resubmission after rejection)
-    await db.approvalInstance.updateMany({
-      where: {
-        entityType: params.entityType,
-        entityId: params.entityId,
-        status: { in: ['Pending', 'In Review'] },
-      },
-      data: { status: 'Superseded' },
-    });
+    // Only supersede previous open approval instances on updates/resubmissions (skips redundant DB write on brand-new creates)
+    if (params.isUpdate || params.isResubmission) {
+      await db.approvalInstance.updateMany({
+        where: {
+          entityType: params.entityType,
+          entityId: params.entityId,
+          status: { in: ['Pending', 'In Review'] },
+        },
+        data: { status: 'Superseded' },
+      });
+    }
 
     // SAP B1 Rule: If NO active template matches (and not forced by variance control), Auto-Approve directly!
     if (matchedEvaluations.length === 0 && !params.forceApproval) {

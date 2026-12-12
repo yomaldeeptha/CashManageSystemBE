@@ -9,6 +9,7 @@ import { PrismaService } from '../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
+import { invalidateUserAuthCache } from '../common/utils/app-cache.util';
 import { SaveRoleDto, UpdateRolePermissionsDto } from './dto/roles.dto';
 
 const DEFAULT_MODULES = [
@@ -188,6 +189,7 @@ export class RolesService {
         tx,
       });
     });
+    invalidateUserAuthCache();
     const list = await this.findAll();
     return list.find((r) => r.id === id);
   }
@@ -281,6 +283,7 @@ export class RolesService {
       });
     });
 
+    invalidateUserAuthCache();
     const list = await this.findAll();
     return list.find((r) => r.id === id);
   }
