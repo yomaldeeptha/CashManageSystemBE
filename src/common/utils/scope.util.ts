@@ -67,9 +67,9 @@ export async function getEffectiveScope(
     const allOutlets =
       validBranchIds.size > 0
         ? await prisma.outlet.findMany({
-            where: { branchId: { in: Array.from(validBranchIds) } },
-            select: { id: true, branchId: true },
-          })
+          where: { branchId: { in: Array.from(validBranchIds) } },
+          select: { id: true, branchId: true },
+        })
         : [];
 
     const hasCompanyWideAccess =
@@ -120,9 +120,9 @@ export async function assertEntityScope(
   const outletPromise =
     target.outletId !== undefined && target.outletId !== null
       ? prisma.outlet.findUnique({
-          where: { id: target.outletId },
-          include: { branch: true },
-        })
+        where: { id: target.outletId },
+        include: { branch: true },
+      })
       : Promise.resolve(null);
 
   const explicitBranchPromise =
@@ -258,25 +258,25 @@ export function applyEntityScopeToWhere(
 
   const requestedCompanyId =
     query?.companyId !== undefined &&
-    query?.companyId !== null &&
-    query?.companyId !== '' &&
-    query?.companyId !== 'all'
+      query?.companyId !== null &&
+      query?.companyId !== '' &&
+      query?.companyId !== 'all'
       ? Number(query.companyId)
       : null;
 
   const requestedBranchId =
     query?.branchId !== undefined &&
-    query?.branchId !== null &&
-    query?.branchId !== '' &&
-    query?.branchId !== 'all'
+      query?.branchId !== null &&
+      query?.branchId !== '' &&
+      query?.branchId !== 'all'
       ? Number(query.branchId)
       : null;
 
   const requestedOutletId =
     query?.outletId !== undefined &&
-    query?.outletId !== null &&
-    query?.outletId !== '' &&
-    query?.outletId !== 'all'
+      query?.outletId !== null &&
+      query?.outletId !== '' &&
+      query?.outletId !== 'all'
       ? Number(query.outletId)
       : null;
 

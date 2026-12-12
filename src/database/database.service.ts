@@ -15,7 +15,9 @@ export class DatabaseService {
 
   constructor(private readonly configService: ConfigService) {
     const databaseUrl = this.configService.get<string>('DATABASE_URL');
+    const isNeonUrl = Boolean(databaseUrl && /(^|\.)neon\.tech\b/i.test(databaseUrl));
     if (
+      isNeonUrl &&
       databaseUrl &&
       !(process.env.NODE_ENV === 'test' && process.env.SKIP_PRISMA_CONNECT === 'true')
     ) {
@@ -23,6 +25,10 @@ export class DatabaseService {
     } else {
       this.sqlClient = null;
     }
+  }
+
+  isEnabled(): boolean {
+    return this.sqlClient !== null;
   }
 
   get sql(): NeonQueryFunction<false, false> {

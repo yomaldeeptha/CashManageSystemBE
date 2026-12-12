@@ -67,7 +67,7 @@ export class MasterDataService {
     private readonly fxResolver: ExchangeRateResolverService,
     @Optional() private readonly changeLogService?: ChangeLogService,
     @Optional() private readonly approvalsService?: ApprovalsService,
-  ) {}
+  ) { }
 
   private getCatalogDelegate(tx: Prisma.TransactionClient, catalog: string): CrudDelegate | null {
     const map: Record<string, unknown> = {
@@ -1631,11 +1631,11 @@ export class MasterDataService {
                   : {}),
               ...(payload.localRate !== undefined
                 ? {
-                    localRate:
-                      payload.localRate === '' || payload.localRate === null
-                        ? null
-                        : toPrismaRate(this.num(payload.localRate)),
-                  }
+                  localRate:
+                    payload.localRate === '' || payload.localRate === null
+                      ? null
+                      : toPrismaRate(this.num(payload.localRate)),
+                }
                 : {}),
               ...(payload.decimalPlaces !== undefined
                 ? { decimalPlaces: this.num(payload.decimalPlaces) }
@@ -1707,11 +1707,11 @@ export class MasterDataService {
               ...(bankAccCurrencyId !== undefined ? { currencyId: bankAccCurrencyId } : {}),
               ...(payload.glAccountId !== undefined
                 ? {
-                    glAccountId:
-                      payload.glAccountId === '' || payload.glAccountId === null
-                        ? null
-                        : this.num(payload.glAccountId),
-                  }
+                  glAccountId:
+                    payload.glAccountId === '' || payload.glAccountId === null
+                      ? null
+                      : this.num(payload.glAccountId),
+                }
                 : {}),
               ...(payload.accountNo !== undefined ? { accountNo: this.str(payload.accountNo) } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
@@ -1742,27 +1742,27 @@ export class MasterDataService {
               ...(floatCurrencyId !== undefined ? { currencyId: floatCurrencyId } : {}),
               ...(payload.cashierId !== undefined
                 ? {
-                    assignedEmployeeId:
-                      payload.cashierId === '' || payload.cashierId === null
-                        ? null
-                        : this.num(payload.cashierId),
-                  }
+                  assignedEmployeeId:
+                    payload.cashierId === '' || payload.cashierId === null
+                      ? null
+                      : this.num(payload.cashierId),
+                }
                 : {}),
               ...(payload.outletId !== undefined
                 ? {
-                    outletId:
-                      payload.outletId === '' || payload.outletId === null
-                        ? null
-                        : this.num(payload.outletId),
-                  }
+                  outletId:
+                    payload.outletId === '' || payload.outletId === null
+                      ? null
+                      : this.num(payload.outletId),
+                }
                 : {}),
               ...(payload.glAccountId !== undefined
                 ? {
-                    glAccountId:
-                      payload.glAccountId === '' || payload.glAccountId === null
-                        ? null
-                        : this.num(payload.glAccountId),
-                  }
+                  glAccountId:
+                    payload.glAccountId === '' || payload.glAccountId === null
+                      ? null
+                      : this.num(payload.glAccountId),
+                }
                 : {}),
               ...(nextBaseLimit !== undefined
                 ? { baseLimit: toPrismaDecimal(nextBaseLimit) }
@@ -1984,11 +1984,11 @@ export class MasterDataService {
               ...(payload.appliesTo !== undefined ? { appliesTo: this.str(payload.appliesTo) } : {}),
               ...(payload.threshold !== undefined
                 ? {
-                    thresholdLabel: this.str(payload.threshold),
-                    thresholdValue: toPrismaDecimal(
-                      Number(String(payload.threshold || '0').replace(/[^0-9.]/g, '')) || 0,
-                    ),
-                  }
+                  thresholdLabel: this.str(payload.threshold),
+                  thresholdValue: toPrismaDecimal(
+                    Number(String(payload.threshold || '0').replace(/[^0-9.]/g, '')) || 0,
+                  ),
+                }
                 : {}),
               isActive,
               ...updateStamp,

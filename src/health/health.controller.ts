@@ -27,7 +27,10 @@ export class HealthController {
     }
 
     let neonServerless = 'skipped';
-    if (this.databaseService) {
+    const shouldPingNeon =
+      Boolean(this.databaseService) &&
+      (typeof this.databaseService?.isEnabled !== 'function' || this.databaseService.isEnabled());
+    if (shouldPingNeon && this.databaseService) {
       try {
         await this.databaseService.ping();
         neonServerless = 'connected';
