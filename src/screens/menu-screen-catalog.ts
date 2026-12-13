@@ -408,6 +408,18 @@ export const CANONICAL_MENU_SCREENS: CanonicalMenuScreen[] = [
     isTransactional: false,
     description: 'Maker-Checker audit SLA and governance compliance report',
   },
+  {
+    screenId: 'SCR-RPT-034',
+    formId: 'FRM-RPT-034',
+    screenName: 'Main Cash Denomination Variances',
+    category: 'Reports',
+    module: 'Reports',
+    routeKey: 'reports:denomination-variance',
+    makerCheckerType: 'Standard',
+    defaultPrefix: 'RPT-',
+    isTransactional: false,
+    description: 'Main Cash Collection denomination variance report comparing settled vs received notes and coins',
+  },
 
   // 7. Master Data Management (Hub + 27 Catalogs)
   {

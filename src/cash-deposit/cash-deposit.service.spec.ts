@@ -2670,4 +2670,174 @@ describe('CashDepositService', () => {
     expect(row?.openingBalance).toBe(7000);
     expect(row?.closingBalance).toBe(7000);
   });
+
+  it('TC-CC-14: Main Cashier Payment blocks raising $550 when USD Balance in Hand is $500 across Create Submitted, Create Draft, and Edit/Update', async () => {
+    const usdCur = { id: 1, code: 'USD', name: 'US Dollar', symbol: '$' };
+    const existingDraft = {
+      id: 77,
+      docNo: 'MPAY-2026-0077',
+      paymentVoucherNo: 'MPV-2026-0077',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      currencyId: 1,
+      amount: new Prisma.Decimal(400),
+      totalBalanceInHand: new Prisma.Decimal(500),
+      floatAccountId: null,
+      approvalStatus: 'Draft',
+      isReimbursed: false,
+      departmentId: null,
+      requesterId: null,
+    };
+    const existingSubmitted = {
+      ...existingDraft,
+      id: 78,
+      docNo: 'MPAY-2026-0078',
+      approvalStatus: 'Submitted',
+    };
+
+    const txMock = {
+      floatAccount: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+      mainCashierPayment: {
+        findUnique: jest.fn(({ where }: { where: { id?: number } }) => {
+          if (where.id === 77) return Promise.resolve(existingDraft);
+          if (where.id === 78) return Promise.resolve(existingSubmitted);
+          return Promise.resolve(null);
+        }),
+        create: jest.fn().mockResolvedValue({ id: 79, docNo: 'MPAY-2026-0079' }),
+        update: jest.fn().mockResolvedValue({ id: 78, docNo: 'MPAY-2026-0078' }),
+      },
+    };
+
+    const prisma = {
+      company: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1 }]),
+        findFirst: jest.fn().mockResolvedValue({ id: 1 }),
+        findUnique: jest.fn().mockResolvedValue({ id: 1 }),
+      },
+      branch: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]),
+        findFirst: jest.fn().mockResolvedValue({ id: 1, companyId: 1 }),
+        findUnique: jest.fn().mockResolvedValue({ id: 1, companyId: 1 }),
+      },
+      outlet: {
+        findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1, branch: { companyId: 1 } }]),
+        findUnique: jest.fn().mockResolvedValue({ id: 1, branchId: 1, branch: { companyId: 1 } }),
+        findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }),
+      },
+      currency: {
+        findFirst: jest.fn().mockResolvedValue(usdCur),
+        findUnique: jest.fn().mockResolvedValue(usdCur),
+      },
+      mainCashierPayment: {
+        findUnique: jest.fn().mockResolvedValue({
+          ...existingSubmitted,
+          amount: new Prisma.Decimal(500),
+          company: { name: 'BFM' },
+          branch: { name: 'Airport' },
+          outlet: { name: 'Airport T2' },
+          currency: usdCur,
+          floatAccount: null,
+        }),
+        findMany: jest.fn().mockResolvedValue([
+          {
+            ...existingSubmitted,
+            docDate: new Date('2026-12-13T00:00:00Z'),
+            paymentDate: new Date('2026-12-13T00:00:00Z'),
+            amount: new Prisma.Decimal(500),
+            baseAmount: new Prisma.Decimal(7705),
+            baseCurrencyCode: 'MVR',
+            balanceCurrency: 'USD',
+            company: { name: 'BFM' },
+            branch: { name: 'Airport' },
+            outlet: { name: 'Airport T2' },
+            currency: usdCur,
+            floatAccount: null,
+          },
+        ]),
+      },
+      approvalInstance: { findMany: jest.fn().mockResolvedValue([]) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: number | Decimal) => ({
+        baseCurrency: 'MVR',
+        baseSymbol: 'Rf',
+        rate: new Decimal('15.41'),
+        baseAmount: new Decimal(amt).times('15.41'),
+      })),
+    } as unknown as ExchangeRateResolverService;
+
+    const glAccounting = {
+      postJournalEntry: jest.fn().mockResolvedValue({ id: 1 }),
+      reverseBySource: jest.fn().mockResolvedValue([]),
+      resolveGlAccount: jest.fn().mockResolvedValue({ id: 10, code: 'MCASH', name: 'Main Cash', allowNegativeBalance: false }),
+      getAccountBalance: jest.fn().mockResolvedValue({ balanceInCurrency: new Decimal(500), balanceBase: new Decimal(7705) }),
+    } as unknown as GlAccountingService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      { initiateApproval: jest.fn().mockResolvedValue({ autoApproved: false }) } as unknown as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('MPAY-2026-0079') } as unknown as NumberSeriesGeneratorService,
+      undefined,
+      glAccounting,
+    );
+
+    const balanceSpy = jest.spyOn(service, 'getBalanceInHand').mockResolvedValue({
+      balanceInHand: 500,
+      currency: 'USD',
+      rows: [{ currency: 'USD', closingBalance: 500 }],
+    } as any);
+
+    const baseDto = {
+      docDate: '2026-12-13',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      transactionCurrency: 'USD',
+      vendor: 'Supplier A',
+      cashAdvanceType: 'Gen Purchase',
+      cashierLevel: 'Main Cashier',
+      amount: 550,
+    };
+
+    // 1. Create Submitted $550 with $500 balance -> BLOCKED
+    await expect(
+      service.saveMainCashierPayment(outletCashier, { ...baseDto, approvalStatus: 'Submitted' }),
+    ).rejects.toThrow(/Insufficient Main Cashier Balance in Hand for USD.*Available: 500\.00.*Requested: 550\.00/);
+
+    // 2. Create Draft $550 with $500 balance -> BLOCKED
+    await expect(
+      service.saveMainCashierPayment(outletCashier, { ...baseDto, approvalStatus: 'Draft' }),
+    ).rejects.toThrow(/Insufficient Main Cashier Balance in Hand for USD.*Available: 500\.00.*Requested: 550\.00/);
+
+    // 3. Edit existing $400 Draft and raise to $550 (with $500 balance) -> BLOCKED
+    await expect(
+      service.saveMainCashierPayment(outletCashier, { ...baseDto, amount: 550, approvalStatus: 'Submitted' }, 77),
+    ).rejects.toThrow(/Insufficient Main Cashier Balance in Hand for USD.*Available: 500\.00.*Requested: 550\.00/);
+
+    // 4. Edit existing $400 Submitted payment (remaining live balance $100 => $500 effective available)
+    balanceSpy.mockResolvedValue({
+      balanceInHand: 100,
+      currency: 'USD',
+      rows: [{ currency: 'USD', closingBalance: 100 }],
+    } as any);
+
+    // Raising to $550 -> BLOCKED (exceeds $500 effective available)
+    await expect(
+      service.saveMainCashierPayment(outletCashier, { ...baseDto, amount: 550, approvalStatus: 'Submitted' }, 78),
+    ).rejects.toThrow(/Insufficient Main Cashier Balance in Hand for USD.*Available: 500\.00.*Requested: 550\.00/);
+
+    // Raising to exact $500 -> ALLOWED
+    await expect(
+      service.saveMainCashierPayment(outletCashier, { ...baseDto, amount: 500, approvalStatus: 'Submitted' }, 78),
+    ).resolves.toBeDefined();
+  });
 });

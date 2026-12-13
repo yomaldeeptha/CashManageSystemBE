@@ -304,4 +304,189 @@ describe('ReportsService', () => {
     expect(report.reviewers.find((r) => r.name === 'Hassan')?.rating).toBe('Excellent');
     expect(report.reviewers.find((r) => r.name === 'Aishath')?.rating).toBe('Needs Review');
   });
+
+  it('computes RPT-007 Main Cash Collection Denomination Variances (exact match, note-mix swap, and cash shortage)', async () => {
+    const prisma = {
+      company: { findMany: jest.fn().mockResolvedValue([{ id: 1 }]) },
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]) },
+      cashCollectionReceipt: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 101,
+            docNo: 'REC-2026-0001',
+            receiptVoucherNo: 'REC-2026-0001',
+            receiptDate: new Date('2026-12-10T00:00:00Z'),
+            settledDocNo: 'DS-2026-0001',
+            settledDocDate: new Date('2026-12-10T00:00:00Z'),
+            receivedFromName: 'Assistant Cashier',
+            baseCurrencyCode: 'MVR',
+            postedStatus: 'Posted to Ledger',
+            postedByName: 'Main Cashier',
+            company: { name: 'BFM' },
+            branch: { name: 'Airport' },
+            outlet: { name: 'Airport T2' },
+            lines: [
+              {
+                currency: { code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf' },
+                settlementAmount: new Prisma.Decimal(20000),
+                receiptAmount: new Prisma.Decimal(20000),
+                exRate: new Prisma.Decimal(1),
+                denominations: { '1000': 20 },
+              },
+            ],
+            settlement: {
+              docNo: 'DS-2026-0001',
+              docDate: new Date('2026-12-10T00:00:00Z'),
+              fromCashierName: 'Assistant Cashier',
+              toCashierName: 'Main Cashier',
+              baseCurrencyCode: 'MVR',
+              lines: [
+                {
+                  currency: { code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf' },
+                  transferAmount: new Prisma.Decimal(20000),
+                  exRate: new Prisma.Decimal(1),
+                  denominations: { '1000': 20 },
+                },
+              ],
+            },
+          },
+          {
+            id: 102,
+            docNo: 'REC-2026-0002',
+            receiptVoucherNo: 'REC-2026-0002',
+            receiptDate: new Date('2026-12-11T00:00:00Z'),
+            settledDocNo: 'DS-2026-0002',
+            settledDocDate: new Date('2026-12-11T00:00:00Z'),
+            receivedFromName: 'Assistant Cashier',
+            baseCurrencyCode: 'MVR',
+            postedStatus: 'Posted to Ledger',
+            postedByName: 'Main Cashier',
+            company: { name: 'BFM' },
+            branch: { name: 'Airport' },
+            outlet: { name: 'Airport T2' },
+            lines: [
+              {
+                currency: { code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf' },
+                settlementAmount: new Prisma.Decimal(10000),
+                receiptAmount: new Prisma.Decimal(10000),
+                exRate: new Prisma.Decimal(1),
+                // Same total 10,000, but 2 fewer 1000s and 4 extra 500s
+                denominations: { '1000': 8, '500': 4 },
+              },
+            ],
+            settlement: {
+              docNo: 'DS-2026-0002',
+              docDate: new Date('2026-12-11T00:00:00Z'),
+              fromCashierName: 'Assistant Cashier',
+              toCashierName: 'Main Cashier',
+              baseCurrencyCode: 'MVR',
+              lines: [
+                {
+                  currency: { code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf' },
+                  transferAmount: new Prisma.Decimal(10000),
+                  exRate: new Prisma.Decimal(1),
+                  denominations: { '1000': 10 },
+                },
+              ],
+            },
+          },
+          {
+            id: 103,
+            docNo: 'REC-2026-0003',
+            receiptVoucherNo: 'REC-2026-0003',
+            receiptDate: new Date('2026-12-12T00:00:00Z'),
+            settledDocNo: 'DS-2026-0003',
+            settledDocDate: new Date('2026-12-12T00:00:00Z'),
+            receivedFromName: 'Assistant Cashier',
+            baseCurrencyCode: 'MVR',
+            postedStatus: 'Posted to Ledger',
+            postedByName: 'Main Cashier',
+            company: { name: 'BFM' },
+            branch: { name: 'Airport' },
+            outlet: { name: 'Airport T2' },
+            lines: [
+              {
+                currency: { code: 'USD', name: 'US Dollar', symbol: '$' },
+                settlementAmount: new Prisma.Decimal(500),
+                receiptAmount: new Prisma.Decimal(400),
+                exRate: new Prisma.Decimal(15.41),
+                denominations: { '100': 4 },
+              },
+            ],
+            settlement: {
+              docNo: 'DS-2026-0003',
+              docDate: new Date('2026-12-12T00:00:00Z'),
+              fromCashierName: 'Assistant Cashier',
+              toCashierName: 'Main Cashier',
+              baseCurrencyCode: 'MVR',
+              lines: [
+                {
+                  currency: { code: 'USD', name: 'US Dollar', symbol: '$' },
+                  transferAmount: new Prisma.Decimal(500),
+                  exRate: new Prisma.Decimal(15.41),
+                  denominations: { '100': 5 },
+                },
+              ],
+            },
+          },
+        ]),
+      },
+      cashierSettlement: { findMany: jest.fn().mockResolvedValue([]) },
+    } as unknown as PrismaService;
+
+    const fx = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ id: 2, code: 'MVR', symbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+
+    const service = new ReportsService(prisma, fx);
+    const full = await service.getDenominationVarianceReport(adminUser, { dateRange: 'all' });
+
+    expect(full.reportCode).toBe('RPT-007');
+    expect(full.kpis.totalReceipts).toBe(3);
+    expect(full.kpis.matchedCount).toBe(1);
+    expect(full.kpis.denominationMismatchCount).toBe(2);
+    expect(full.kpis.amountVarianceCount).toBe(1);
+    expect(full.kpis.totalAbsDenomQtyDiff).toBe(7); // |-2| + |+4| + |-1|
+    expect(full.kpis.netAmountVarianceBase).toBe(-1541); // -100 USD * 15.41
+
+    const matchedRow = full.rows.find((r) => r.receiptDocNo === 'REC-2026-0001');
+    expect(matchedRow?.varianceStatus).toBe('Matched');
+    expect(matchedRow?.denominations[0]).toMatchObject({
+      denomination: 1000,
+      settledQty: 20,
+      receivedQty: 20,
+      qtyVariance: 0,
+      valueVariance: 0,
+      status: 'Matched',
+    });
+
+    const swapRow = full.rows.find((r) => r.receiptDocNo === 'REC-2026-0002');
+    expect(swapRow?.varianceStatus).toBe('Note Mix Variance');
+    expect(swapRow?.amountVariance).toBe(0);
+    expect(swapRow?.denominations).toEqual([
+      expect.objectContaining({ denomination: 1000, settledQty: 10, receivedQty: 8, qtyVariance: -2, valueVariance: -2000, status: 'Shortage' }),
+      expect.objectContaining({ denomination: 500, settledQty: 0, receivedQty: 4, qtyVariance: 4, valueVariance: 2000, status: 'Overage' }),
+    ]);
+
+    const shortRow = full.rows.find((r) => r.receiptDocNo === 'REC-2026-0003');
+    expect(shortRow?.varianceStatus).toBe('Amount Variance');
+    expect(shortRow?.amountVariance).toBe(-100);
+    expect(shortRow?.denominations[0]).toMatchObject({
+      denomination: 100,
+      settledQty: 5,
+      receivedQty: 4,
+      qtyVariance: -1,
+      valueVariance: -100,
+      status: 'Shortage',
+    });
+
+    // Filter to variances only
+    const variancesOnly = await service.getDenominationVarianceReport(adminUser, {
+      status: 'variances',
+      currency: 'USD',
+    });
+    expect(variancesOnly.rows).toHaveLength(1);
+    expect(variancesOnly.rows[0].receiptDocNo).toBe('REC-2026-0003');
+  });
 });

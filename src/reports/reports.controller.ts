@@ -5,7 +5,7 @@ import { RequirePermission } from '../common/decorators/auth.decorators';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { ReportFilterQuery, ReportsService } from './reports.service';
 
-@ApiTags('Financial Reports & Analytics (RPT-001 to RPT-006)')
+@ApiTags('Financial Reports & Analytics (RPT-001 to RPT-007)')
 @ApiBearerAuth('JWT-auth')
 @Controller('reports')
 export class ReportsController {
@@ -19,6 +19,7 @@ export class ReportsController {
     outletId?: string,
     status?: string,
     search?: string,
+    currency?: string,
   ): ReportFilterQuery {
     return {
       dateRange,
@@ -26,6 +27,7 @@ export class ReportsController {
       toDate,
       companyId: companyId ? Number(companyId) : undefined,
       outletId,
+      currency,
       status,
       search,
     };
@@ -144,6 +146,28 @@ export class ReportsController {
     return this.service.getAuditGovernanceReport(
       user,
       this.parseQuery(undefined, undefined, undefined, companyId, undefined, undefined, search),
+    );
+  }
+
+  @Get('denomination-variance')
+  @RequirePermission('reports', 'read')
+  @ApiOperation({
+    summary: 'RPT-007 Main Cash Collection Denomination Variance Report (Settled vs Received)',
+  })
+  getDenominationVariance(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('dateRange') dateRange?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+    @Query('companyId') companyId?: string,
+    @Query('outletId') outletId?: string,
+    @Query('currency') currency?: string,
+    @Query('status') status?: string,
+    @Query('search') search?: string,
+  ) {
+    return this.service.getDenominationVarianceReport(
+      user,
+      this.parseQuery(dateRange, fromDate, toDate, companyId, outletId, status, search, currency),
     );
   }
 }

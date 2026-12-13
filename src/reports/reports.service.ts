@@ -13,6 +13,7 @@ export interface ReportFilterQuery {
   toDate?: string;
   companyId?: number;
   outletId?: string;
+  currency?: string;
   status?: string;
   search?: string;
 }
@@ -86,10 +87,11 @@ export class ReportsService {
       this.getSalesTenderReport(user, query),
       this.getPettyIouReport(user, query),
     ]);
-    const [rpt4, rpt5, rpt6] = await Promise.all([
+    const [rpt4, rpt5, rpt6, rpt7] = await Promise.all([
       this.getVarianceAuditReport(user, query),
       this.getCurrencyValuationReport(user, query),
       this.getAuditGovernanceReport(user, query),
+      this.getDenominationVarianceReport(user, query),
     ]);
 
     return {
@@ -103,6 +105,8 @@ export class ReportsService {
         activePendingIousBase: rpt3.kpis.totalOutstanding,
         overdueIouCount: rpt3.kpis.overdueCount,
         multiCurrencyValuationBase: rpt5.totalBaseValuation,
+        denomVarianceReceipts: rpt7.kpis.totalReceipts,
+        denomMismatchCount: rpt7.kpis.denominationMismatchCount,
       },
       catalogPreviews: {
         'cash-banking': { value: rpt1.kpis.totalCollections, rate: `${rpt1.kpis.bankingCompliancePct}% Banked` },
@@ -111,6 +115,10 @@ export class ReportsService {
         'variance-audit': { value: rpt4.rows.length, rate: `${rpt4.kpis.openCount} Open` },
         'currency-valuation': { value: rpt5.totalBaseValuation, rate: `${rpt5.holdings.length} Currencies` },
         'audit-governance': { value: rpt6.kpis.firstPassRate, rate: `${rpt6.kpis.periodLockCompliance}% Locked` },
+        'denomination-variance': {
+          value: rpt7.kpis.denominationMismatchCount,
+          rate: `${rpt7.kpis.totalReceipts} Receipts`,
+        },
       },
     };
   }
@@ -810,6 +818,384 @@ export class ReportsService {
         periodLockCompliance,
       },
       reviewers,
+    };
+  }
+
+  private normalizeDenominationMap(raw: unknown): Record<string, number> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const denomNum = Number(k);
+      const qty = Math.round(Number(v) || 0);
+      if (!Number.isFinite(denomNum) || denomNum <= 0 || qty <= 0) continue;
+      const canonicalKey = new Decimal(denomNum).toString();
+      out[canonicalKey] = (out[canonicalKey] || 0) + qty;
+    }
+    return out;
+  }
+
+  private formatDenominationSummary(denoms: Record<string, number>): string {
+    const entries = Object.entries(denoms)
+      .sort((a, b) => Number(b[0]) - Number(a[0]))
+      .map(([denom, qty]) => `${denom}×${qty}`);
+    return entries.length > 0 ? entries.join(', ') : '—';
+  }
+
+  // ---- RPT-007: Main Cash Collection — Denomination Variance Report (Settled vs Received) ----
+  async getDenominationVarianceReport(user: AuthenticatedUser, query?: ReportFilterQuery) {
+    const { companyIds, outletIds } = await this.resolveScopedEntityIds(user, query);
+    const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+    const dateFilter = this.resolveDateBounds(query);
+
+    const receipts = await this.prisma.cashCollectionReceipt.findMany({
+      where: {
+        companyId: { in: companyIds },
+        ...(outletIds.length > 0 ? { outletId: { in: outletIds } } : {}),
+        ...(dateFilter ? { receiptDate: dateFilter } : {}),
+        NOT: { postedStatus: { equals: 'Cancelled', mode: 'insensitive' } },
+      },
+      include: {
+        company: true,
+        branch: true,
+        outlet: true,
+        lines: { include: { currency: true } },
+        settlement: {
+          include: {
+            lines: { include: { currency: true } },
+          },
+        },
+      },
+      orderBy: [{ receiptDate: 'desc' }, { id: 'desc' }],
+    });
+
+    // Fallback lookup by settledDocNo when a receipt has settledDocNo but no settlementId FK
+    const unlinkedDocNos = Array.from(
+      new Set(
+        receipts
+          .filter((r) => !r.settlement && r.settledDocNo)
+          .map((r) => String(r.settledDocNo).trim())
+          .filter(Boolean),
+      ),
+    );
+    const fallbackSettlementByDocNo = new Map<
+      string,
+      NonNullable<(typeof receipts)[number]['settlement']>
+    >();
+    if (unlinkedDocNos.length > 0) {
+      const linked = await this.prisma.cashierSettlement.findMany({
+        where: { docNo: { in: unlinkedDocNos }, companyId: { in: companyIds } },
+        include: { lines: { include: { currency: true } } },
+      });
+      for (const s of linked) {
+        fallbackSettlementByDocNo.set(s.docNo, s as NonNullable<(typeof receipts)[number]['settlement']>);
+      }
+    }
+
+    const currencySet = new Set<string>();
+    const allSummaryRows: Array<{
+      id: string;
+      receiptId: number;
+      receiptDocNo: string;
+      receiptVoucherNo: string;
+      receiptDate: string;
+      settledDocNo: string;
+      settledDocDate: string | null;
+      company: string;
+      branch: string;
+      outlet: string;
+      fromCashier: string;
+      toCashier: string;
+      receivedFrom: string;
+      postedStatus: string;
+      currency: string;
+      currencyName: string;
+      currencySymbol: string;
+      exRate: number;
+      settledAmount: number;
+      receivedAmount: number;
+      amountVariance: number;
+      settledAmountBase: number;
+      receivedAmountBase: number;
+      amountVarianceBase: number;
+      settledDenomTotal: number;
+      receivedDenomTotal: number;
+      denomValueVariance: number;
+      settledDenomSummary: string;
+      receivedDenomSummary: string;
+      absQtyDiff: number;
+      mismatchedDenomCount: number;
+      hasDenomVariance: boolean;
+      hasAmountVariance: boolean;
+      varianceStatus: 'Matched' | 'Amount Variance' | 'Note Mix Variance' | 'Denomination Variance' | 'No Denominations';
+      denominations: Array<{
+        denomination: number;
+        denominationLabel: string;
+        settledQty: number;
+        settledValue: number;
+        receivedQty: number;
+        receivedValue: number;
+        qtyVariance: number;
+        valueVariance: number;
+        status: 'Matched' | 'Overage' | 'Shortage';
+      }>;
+    }> = [];
+
+    for (const r of receipts) {
+      const settlement =
+        r.settlement ||
+        (r.settledDocNo ? fallbackSettlementByDocNo.get(String(r.settledDocNo).trim()) || null : null);
+
+      const receiptLineByCurr = new Map<string, (typeof r.lines)[number]>();
+      for (const rl of r.lines || []) {
+        const code = String(rl.currency?.code || r.baseCurrencyCode || baseInfo.code).toUpperCase();
+        receiptLineByCurr.set(code, rl);
+      }
+
+      const settleLineByCurr = new Map<
+        string,
+        NonNullable<typeof settlement>['lines'][number]
+      >();
+      for (const sl of settlement?.lines || []) {
+        const code = String(sl.currency?.code || settlement?.baseCurrencyCode || baseInfo.code).toUpperCase();
+        settleLineByCurr.set(code, sl);
+      }
+
+      const currCodes = new Set<string>([
+        ...receiptLineByCurr.keys(),
+        ...Array.from(settleLineByCurr.entries())
+          .filter(([, sl]) => toDecimal(sl.transferAmount).gt(0) || Object.keys(this.normalizeDenominationMap(sl.denominations)).length > 0)
+          .map(([code]) => code),
+      ]);
+
+      for (const code of currCodes) {
+        currencySet.add(code);
+        const rl = receiptLineByCurr.get(code);
+        const sl = settleLineByCurr.get(code);
+
+        const currObj = rl?.currency || sl?.currency;
+        const currencyName = currObj?.name || code;
+        const currencySymbol = currObj?.symbol || code;
+        const exRateDec = rl
+          ? toDecimal(rl.exRate)
+          : sl
+          ? toDecimal(sl.exRate)
+          : new Decimal(1);
+        const effectiveRate = exRateDec.gt(0) ? exRateDec : new Decimal(1);
+
+        const settledAmtDec = rl
+          ? toDecimal(rl.settlementAmount)
+          : sl
+          ? toDecimal(sl.transferAmount)
+          : new Decimal(0);
+        const receivedAmtDec = rl ? toDecimal(rl.receiptAmount) : new Decimal(0);
+        const amountDiffDec = receivedAmtDec.minus(settledAmtDec);
+
+        const settledDenoms = this.normalizeDenominationMap(sl?.denominations);
+        const receivedDenoms = this.normalizeDenominationMap(rl?.denominations);
+        const allDenomKeys = Array.from(
+          new Set([...Object.keys(settledDenoms), ...Object.keys(receivedDenoms)]),
+        ).sort((a, b) => Number(b) - Number(a));
+
+        let settledDenomTotalDec = new Decimal(0);
+        let receivedDenomTotalDec = new Decimal(0);
+        let absQtyDiff = 0;
+        let mismatchedDenomCount = 0;
+
+        const denominations = allDenomKeys.map((key) => {
+          const faceDec = new Decimal(key);
+          const sQty = settledDenoms[key] || 0;
+          const rQty = receivedDenoms[key] || 0;
+          const qDiff = rQty - sQty;
+          const sVal = faceDec.times(sQty);
+          const rVal = faceDec.times(rQty);
+          const vDiff = rVal.minus(sVal);
+
+          settledDenomTotalDec = settledDenomTotalDec.plus(sVal);
+          receivedDenomTotalDec = receivedDenomTotalDec.plus(rVal);
+          absQtyDiff += Math.abs(qDiff);
+          if (qDiff !== 0) mismatchedDenomCount += 1;
+
+          const status: 'Matched' | 'Overage' | 'Shortage' =
+            qDiff === 0 ? 'Matched' : qDiff > 0 ? 'Overage' : 'Shortage';
+
+          return {
+            denomination: Number(faceDec.toFixed(4)),
+            denominationLabel: key,
+            settledQty: sQty,
+            settledValue: toNumber(sVal),
+            receivedQty: rQty,
+            receivedValue: toNumber(rVal),
+            qtyVariance: qDiff,
+            valueVariance: toNumber(vDiff),
+            status,
+          };
+        });
+
+        const denomValDiffDec = receivedDenomTotalDec.minus(settledDenomTotalDec);
+        const hasAmountVariance = amountDiffDec.abs().gt(0.0001);
+        const hasDenomVariance = mismatchedDenomCount > 0;
+
+        let varianceStatus:
+          | 'Matched'
+          | 'Amount Variance'
+          | 'Note Mix Variance'
+          | 'Denomination Variance'
+          | 'No Denominations' = 'Matched';
+
+        if (hasAmountVariance) {
+          varianceStatus = 'Amount Variance';
+        } else if (hasDenomVariance) {
+          const bothCaptured = settledDenomTotalDec.gt(0) && receivedDenomTotalDec.gt(0);
+          varianceStatus = bothCaptured ? 'Note Mix Variance' : 'Denomination Variance';
+        } else if (denominations.length === 0) {
+          varianceStatus = 'No Denominations';
+        }
+
+        allSummaryRows.push({
+          id: `${r.id}-${code}`,
+          receiptId: r.id,
+          receiptDocNo: r.docNo,
+          receiptVoucherNo: r.receiptVoucherNo,
+          receiptDate: formatIsoDate(r.receiptDate) || '',
+          settledDocNo: settlement?.docNo || r.settledDocNo || '—',
+          settledDocDate: settlement?.docDate
+            ? formatIsoDate(settlement.docDate)
+            : r.settledDocDate
+            ? formatIsoDate(r.settledDocDate)
+            : null,
+          company: r.company?.name || '',
+          branch: r.branch?.name || '',
+          outlet: r.outlet?.name || '',
+          fromCashier: settlement?.fromCashierName || r.receivedFromName || '',
+          toCashier: settlement?.toCashierName || r.postedByName || 'Main Cashier',
+          receivedFrom: r.receivedFromName || settlement?.fromCashierName || '',
+          postedStatus: r.postedStatus || 'Posted to Ledger',
+          currency: code,
+          currencyName,
+          currencySymbol,
+          exRate: toNumber(effectiveRate, 6),
+          settledAmount: toNumber(settledAmtDec),
+          receivedAmount: toNumber(receivedAmtDec),
+          amountVariance: toNumber(amountDiffDec),
+          settledAmountBase: toNumber(settledAmtDec.times(effectiveRate)),
+          receivedAmountBase: toNumber(receivedAmtDec.times(effectiveRate)),
+          amountVarianceBase: toNumber(amountDiffDec.times(effectiveRate)),
+          settledDenomTotal: toNumber(settledDenomTotalDec),
+          receivedDenomTotal: toNumber(receivedDenomTotalDec),
+          denomValueVariance: toNumber(denomValDiffDec),
+          settledDenomSummary: this.formatDenominationSummary(settledDenoms),
+          receivedDenomSummary: this.formatDenominationSummary(receivedDenoms),
+          absQtyDiff,
+          mismatchedDenomCount,
+          hasDenomVariance,
+          hasAmountVariance,
+          varianceStatus,
+          denominations,
+        });
+      }
+    }
+
+    let rows = allSummaryRows;
+
+    if (query?.currency && query.currency !== 'all') {
+      const targetCurr = query.currency.trim().toUpperCase();
+      rows = rows.filter((row) => row.currency === targetCurr);
+    }
+
+    if (query?.status && query.status !== 'all') {
+      const sf = query.status.trim().toLowerCase();
+      if (sf === 'variances' || sf === 'mismatch') {
+        rows = rows.filter((row) => row.hasDenomVariance || row.hasAmountVariance);
+      } else if (sf === 'denom-only' || sf === 'note-mix') {
+        rows = rows.filter((row) => row.hasDenomVariance && !row.hasAmountVariance);
+      } else if (sf === 'amount-variance') {
+        rows = rows.filter((row) => row.hasAmountVariance);
+      } else if (sf === 'matched') {
+        rows = rows.filter((row) => !row.hasDenomVariance && !row.hasAmountVariance);
+      }
+    }
+
+    if (query?.search) {
+      const q = query.search.trim().toLowerCase();
+      rows = rows.filter(
+        (row) =>
+          row.receiptDocNo.toLowerCase().includes(q) ||
+          row.receiptVoucherNo.toLowerCase().includes(q) ||
+          row.settledDocNo.toLowerCase().includes(q) ||
+          row.fromCashier.toLowerCase().includes(q) ||
+          row.toCashier.toLowerCase().includes(q) ||
+          row.receivedFrom.toLowerCase().includes(q) ||
+          row.outlet.toLowerCase().includes(q) ||
+          row.company.toLowerCase().includes(q) ||
+          row.currency.toLowerCase().includes(q),
+      );
+    }
+
+    const denominationRows = rows.flatMap((row) =>
+      row.denominations.map((d) => ({
+        id: `${row.id}-${d.denominationLabel}`,
+        receiptId: row.receiptId,
+        receiptDocNo: row.receiptDocNo,
+        receiptDate: row.receiptDate,
+        settledDocNo: row.settledDocNo,
+        settledDocDate: row.settledDocDate,
+        company: row.company,
+        outlet: row.outlet,
+        fromCashier: row.fromCashier,
+        toCashier: row.toCashier,
+        currency: row.currency,
+        currencySymbol: row.currencySymbol,
+        denomination: d.denomination,
+        denominationLabel: d.denominationLabel,
+        settledQty: d.settledQty,
+        settledValue: d.settledValue,
+        receivedQty: d.receivedQty,
+        receivedValue: d.receivedValue,
+        qtyVariance: d.qtyVariance,
+        valueVariance: d.valueVariance,
+        lineAmountVariance: row.amountVariance,
+        varianceStatus: row.varianceStatus,
+        status: d.status,
+      })),
+    );
+
+    const uniqueReceiptIds = new Set(rows.map((r) => r.receiptId));
+    const totalSettledBase = rows.reduce(
+      (acc, r) => acc.plus(toDecimal(r.settledAmountBase)),
+      new Decimal(0),
+    );
+    const totalReceivedBase = rows.reduce(
+      (acc, r) => acc.plus(toDecimal(r.receivedAmountBase)),
+      new Decimal(0),
+    );
+    const netAmountVarianceBase = totalReceivedBase.minus(totalSettledBase);
+    const denominationMismatchCount = rows.filter(
+      (r) => r.hasDenomVariance || r.hasAmountVariance,
+    ).length;
+    const matchedCount = rows.filter(
+      (r) => !r.hasDenomVariance && !r.hasAmountVariance,
+    ).length;
+    const amountVarianceCount = rows.filter((r) => r.hasAmountVariance).length;
+    const totalAbsDenomQtyDiff = rows.reduce((sum, r) => sum + r.absQtyDiff, 0);
+
+    return {
+      reportCode: 'RPT-007',
+      baseCurrency: baseInfo.code,
+      baseSymbol: baseInfo.symbol,
+      availableCurrencies: Array.from(currencySet).sort(),
+      kpis: {
+        totalReceipts: uniqueReceiptIds.size,
+        totalCurrencyLines: rows.length,
+        matchedCount,
+        denominationMismatchCount,
+        amountVarianceCount,
+        totalSettledBase: toNumber(totalSettledBase),
+        totalReceivedBase: toNumber(totalReceivedBase),
+        netAmountVarianceBase: toNumber(netAmountVarianceBase),
+        totalAbsDenomQtyDiff,
+      },
+      rows,
+      denominationRows,
     };
   }
 }

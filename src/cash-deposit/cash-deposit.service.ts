@@ -1951,8 +1951,9 @@ export class CashDepositService {
     const resolvedCashierName = dto.cashierName || user.fullName;
 
     // Pre-check live Cashier Balance in Hand (when live GL / ledger context exists)
+    // Enforced for BOTH Draft and Submitted payments so a payment can never be raised above available cash in hand.
     let liveAvailableInCurrency: Decimal | null = null;
-    if (!isDraft && this.glAccounting) {
+    if (this.glAccounting) {
       const liveBal = await this.getBalanceInHand(user, {
         currency: cur.code,
         companyId: scope.companyId,
@@ -2047,6 +2048,16 @@ export class CashDepositService {
           balanceAfter = Decimal.max(0, liveAvailableInCurrency.minus(deductDec));
         }
       } else {
+        if (liveAvailableInCurrency !== null) {
+          const maxAvail = floatAcc
+            ? Decimal.max(toDecimal(floatAcc.currentBalance), liveAvailableInCurrency)
+            : liveAvailableInCurrency;
+          if (maxAvail.plus(0.009).lt(deductDec)) {
+            throw new BadRequestException(
+              `Insufficient Cashier Balance in Hand for ${cur.code}. Available: ${toNumber(maxAvail).toFixed(2)}, Requested: ${Number(dto.amount).toFixed(2)}.`,
+            );
+          }
+        }
         balanceAfter = liveAvailableInCurrency ?? toDecimal(floatAcc?.currentBalance ?? 0);
       }
 
@@ -2259,6 +2270,24 @@ export class CashDepositService {
       dto.payeeType ||
       (String(dto.cashAdvanceType || '').toLowerCase().includes('employee') ? 'Employee' : 'Vendor');
 
+    // Pre-check live Cashier Balance in Hand for edits as well
+    let liveAvailableInCurrency: Decimal | null = null;
+    if (this.glAccounting) {
+      const existingMeta = await this.prisma.cashierPayment.findUnique({
+        where: { id: editId },
+        select: { cashierId: true, cashierName: true, cashierLevel: true, floatAccountId: true },
+      });
+      const liveBal = await this.getBalanceInHand(user, {
+        currency: cur.code,
+        companyId: scope.companyId,
+        floatAccountId: dto.floatAccountId ?? existingMeta?.floatAccountId ?? undefined,
+        cashierLevel: dto.cashierLevel || existingMeta?.cashierLevel || 'Assistant Cashier',
+        cashierId: dto.cashierId ?? existingMeta?.cashierId ?? user.employeeId ?? undefined,
+        cashierName: dto.cashierName || existingMeta?.cashierName || user.fullName || undefined,
+      });
+      liveAvailableInCurrency = toDecimal(liveBal.balanceInHand ?? 0);
+    }
+
     const updated = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.cashierPayment.findUnique({ where: { id: editId } });
       if (!existing) {
@@ -2300,6 +2329,27 @@ export class CashDepositService {
       const wasPriorDeducted =
         !this.glAccounting || !['Draft', 'Rejected', 'Cancelled'].includes(existing.approvalStatus);
       let balanceAfter = toDecimal(floatAcc?.currentBalance ?? existing.totalBalanceInHand ?? 0);
+
+      // Enforce Balance in Hand limit on edits (add back existing payment amount if it was already deducted in this currency)
+      if (liveAvailableInCurrency !== null) {
+        const oldCountedInSameCurrency =
+          existing.currencyId === cur.id &&
+          !['Draft', 'Rejected', 'Cancelled'].includes(existing.approvalStatus);
+        const effectiveAvailable = oldCountedInSameCurrency
+          ? liveAvailableInCurrency.plus(toDecimal(existing.amount))
+          : liveAvailableInCurrency;
+        const maxAvail = floatAcc
+          ? Decimal.max(toDecimal(floatAcc.currentBalance), effectiveAvailable)
+          : effectiveAvailable;
+        if (maxAvail.plus(0.009).lt(toDecimal(dto.amount))) {
+          throw new BadRequestException(
+            `Insufficient Cashier Balance in Hand for ${cur.code}. Available: ${toNumber(maxAvail).toFixed(2)}, Requested: ${Number(dto.amount).toFixed(2)}.`,
+          );
+        }
+        balanceAfter = isNextDraft
+          ? effectiveAvailable
+          : Decimal.max(0, effectiveAvailable.minus(toDecimal(dto.amount)));
+      }
 
       if (!isNextDraft || !this.glAccounting) {
         if (oldFloatId && oldFloatId !== newFloatId) {
@@ -2584,6 +2634,10 @@ export class CashDepositService {
     );
     const normalizedLines = s.lines.map((l) => {
       const denominations = this.normalizeDenominationCounts(l.denominations);
+      const closingDec = toDecimal(l.closingBalance);
+      const transferDec = toDecimal(l.transferAmount);
+      const remainingDec = closingDec.minus(transferDec);
+      const exRateDec = toDecimal(l.exRate);
       return {
         id: l.id,
         currency: l.currency.code,
@@ -2594,11 +2648,20 @@ export class CashDepositService {
         cashOut: toNumber(l.cashOut),
         closingBalance: toNumber(l.closingBalance),
         transferAmount: toNumber(l.transferAmount),
+        balanceAfterTransfer: toNumber(remainingDec),
+        balanceAfterTransferBase: toNumber(remainingDec.times(exRateDec)),
         exRate: toNumber(l.exRate, 6),
         baseTransferAmt: toNumber(l.baseTransferAmt),
         denominations,
       };
     });
+    const totalBalanceAfterTransferBase = normalizedLines.reduce(
+      (acc, l) => acc.plus(toDecimal(l.balanceAfterTransferBase)),
+      new Decimal(0),
+    );
+    const hasRemainingBalance = normalizedLines.some(
+      (l) => Math.abs(Number(l.balanceAfterTransfer || 0)) > 0.0001,
+    );
     const denomSummary = normalizedLines
       .map((l) => {
         const entries = Object.entries(l.denominations)
@@ -2639,6 +2702,10 @@ export class CashDepositService {
       closingBalance: primary ? toNumber(primary.closingBalance) : 0,
       transferAmount: toNumber(s.totalTransferBase),
       settlementAmount: toNumber(s.totalTransferBase),
+      lineTransferAmount: primary ? toNumber(primary.transferAmount) : 0,
+      balanceAfterTransfer: normalizedLines[0] ? normalizedLines[0].balanceAfterTransfer : 0,
+      balanceAfterTransferBase: toNumber(totalBalanceAfterTransferBase),
+      hasRemainingBalance,
       baseCurrency: s.baseCurrencyCode,
       localCurrencyCode: s.localCurrencyCode || 'MVR',
       currentBalanceLocal: toNumber(s.currentBalanceLocal),
@@ -4151,9 +4218,9 @@ export class CashDepositService {
       (String(dto.cashAdvanceType || '').toLowerCase().includes('employee') ? 'Employee' : 'Vendor');
     const isDraft = dto.approvalStatus === 'Draft';
 
-    // Pre-check live Main Cashier Vault Balance in Hand (for new non-Draft payments when GL engine is active)
+    // Pre-check live Main Cashier Vault Balance in Hand for ALL creates and edits (both Draft and Submitted)
     let liveVaultAvailable: Decimal | null = null;
-    if (!editId && !isDraft && this.glAccounting) {
+    if (this.glAccounting) {
       const liveBal = await this.getBalanceInHand(user, {
         currency: cur.code,
         companyId: scope.companyId,
@@ -4250,6 +4317,16 @@ export class CashDepositService {
           balanceAfter = Decimal.max(0, liveVaultAvailable.minus(deductDec));
         }
       } else if (!editId) {
+        if (liveVaultAvailable !== null) {
+          const maxAvail = floatAcc
+            ? Decimal.max(toDecimal(floatAcc.currentBalance), liveVaultAvailable)
+            : liveVaultAvailable;
+          if (maxAvail.plus(0.009).lt(deductDec)) {
+            throw new BadRequestException(
+              `Insufficient Main Cashier Balance in Hand for ${cur.code}. Available: ${toNumber(maxAvail).toFixed(2)}, Requested: ${Number(dto.amount).toFixed(2)}.`,
+            );
+          }
+        }
         balanceAfter = liveVaultAvailable ?? toDecimal(floatAcc?.currentBalance ?? 0);
       }
 
@@ -4271,6 +4348,27 @@ export class CashDepositService {
         const newFloatId = floatAcc?.id ?? null;
         const wasPriorDeducted =
           !this.glAccounting || !['Draft', 'Rejected', 'Cancelled'].includes(oldMainPay.approvalStatus);
+
+        // Enforce Main Cashier Balance in Hand on edits (both Draft and Submitted, including foreign currency with no float)
+        if (liveVaultAvailable !== null) {
+          const oldCountedInSameCurrency =
+            oldMainPay.currencyId === cur.id &&
+            !['Draft', 'Rejected', 'Cancelled'].includes(oldMainPay.approvalStatus);
+          const effectiveVaultAvailable = oldCountedInSameCurrency
+            ? liveVaultAvailable.plus(toDecimal(oldMainPay.amount))
+            : liveVaultAvailable;
+          const maxAvail = floatAcc
+            ? Decimal.max(toDecimal(floatAcc.currentBalance), effectiveVaultAvailable)
+            : effectiveVaultAvailable;
+          if (maxAvail.plus(0.009).lt(deductDec)) {
+            throw new BadRequestException(
+              `Insufficient Main Cashier Balance in Hand for ${cur.code}. Available: ${toNumber(maxAvail).toFixed(2)}, Requested: ${Number(dto.amount).toFixed(2)}.`,
+            );
+          }
+          balanceAfter = isDraft
+            ? effectiveVaultAvailable
+            : Decimal.max(0, effectiveVaultAvailable.minus(deductDec));
+        }
         if (!isDraft || !this.glAccounting) {
           if (oldFloatId && oldFloatId !== newFloatId) {
             if (wasPriorDeducted) {
@@ -4344,7 +4442,13 @@ export class CashDepositService {
             requesterName: dto.requester || user.fullName,
             floatAccountId: floatAcc?.id || null,
             floatAccountName: floatAcc?.name || dto.floatAccount || 'Main Float',
-            ...(refreshedMainFloat ? { totalBalanceInHand: refreshedMainFloat.currentBalance } : {}),
+            totalBalanceInHand: toPrismaDecimal(
+              liveVaultAvailable !== null
+                ? balanceAfter
+                : refreshedMainFloat
+                  ? refreshedMainFloat.currentBalance
+                  : oldMainPay.totalBalanceInHand,
+            ),
             balanceCurrency: cur.code,
             approvalStatus: dto.approvalStatus === 'Draft' ? 'Draft' : 'Submitted',
             receiptNumber: dto.receiptNumber !== undefined ? (dto.receiptNumber || null) : (oldMainPay?.receiptNumber ?? null),
