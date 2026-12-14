@@ -107,6 +107,7 @@ model Branch {
 model Outlet {
   id            Int      @id @default(autoincrement())
   branchId      Int
+  glAccountId   Int?
   code          String   @unique @db.VarChar(50)
   name          String   @db.VarChar(150)
   outletType    String   @default("Dine-in & GrabGo") @db.VarChar(100)
@@ -119,15 +120,19 @@ model Outlet {
   updateUserId  Int?
 
   branch                 Branch                    @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  glAccount              GlAccount?                @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
   employees              Employee[]
   floatAccounts          FloatAccount[]
   paymentTerminals       PaymentTerminal[]
   userAccess             UserOutletAccess[]
-  cashDeposits           CashDeposit[]
-  cashierPayments        CashierPayment[]
+  cashDeposits           CashDeposit[]             @relation("DepositOperatingOutlet")
+  cashDepositsFrom       CashDeposit[]             @relation("DepositFromOutlet")
+  cashierPayments        CashierPayment[]          @relation("PaymentOperatingOutlet")
+  cashierPaymentsTo      CashierPayment[]          @relation("PaymentToOutlet")
   cashierSettlements     CashierSettlement[]
   cashCollectionReceipts CashCollectionReceipt[]
-  mainCashierPayments    MainCashierPayment[]
+  mainCashierPayments    MainCashierPayment[]      @relation("MainPaymentOperatingOutlet")
+  mainCashierPaymentsTo  MainCashierPayment[]      @relation("MainPaymentToOutlet")
   mainCashierSettlements MainCashierSettlement[]
   outletBankDeposits     OutletBankDeposit[]
   bankReconciliations    BankReconciliation[]
@@ -140,6 +145,7 @@ model Outlet {
   varianceIncidents      VarianceIncident[]
 
   @@index([branchId])
+  @@index([glAccountId])
   @@index([isActive])
   @@index([createUserId])
   @@index([updateUserId])
@@ -245,6 +251,7 @@ model Employee {
   jobRoleId    Int?
   departmentId Int
   outletId     Int?
+  glAccountId  Int?
   designation  String   @db.VarChar(100)
   email        String?  @db.VarChar(120)
   phone        String?  @db.VarChar(50)
@@ -257,6 +264,7 @@ model Employee {
   jobRole                    JobRole?                  @relation(fields: [jobRoleId], references: [id], onDelete: SetNull)
   department                 Department                @relation(fields: [departmentId], references: [id], onDelete: Restrict)
   outlet                     Outlet?                   @relation(fields: [outletId], references: [id], onDelete: SetNull)
+  glAccount                  GlAccount?                @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
   users                      User[]
   floatAccounts              FloatAccount[]
   cashDepositsAsCashier      CashDeposit[]             @relation("DepositCashier")
@@ -265,7 +273,8 @@ model Employee {
   cashierPaymentsAsRequester CashierPayment[]          @relation("PaymentRequester")
   settlementsFrom            CashierSettlement[]       @relation("SettlementFromCashier")
   settlementsTo              CashierSettlement[]       @relation("SettlementToCashier")
-  mainPaymentsAsRequester    MainCashierPayment[]
+  mainPaymentsAsRequester    MainCashierPayment[]      @relation("MainPaymentRequester")
+  mainPaymentsAsCashier      MainCashierPayment[]      @relation("MainPaymentCashier")
   mainSettlementsFrom        MainCashierSettlement[]
   pettyCashRequests          PettyCashRequest[]
   pettyCashAdvances          PettyCashAdvance[]
@@ -277,6 +286,7 @@ model Employee {
   @@index([jobRoleId])
   @@index([departmentId])
   @@index([outletId])
+  @@index([glAccountId])
   @@index([isActive])
   @@index([createUserId])
   @@index([updateUserId])
@@ -509,6 +519,8 @@ model GlAccount {
   company            Company?             @relation(fields: [companyId], references: [id], onDelete: SetNull)
   parentAccount      GlAccount?           @relation("GlAccountHierarchy", fields: [parentAccountId], references: [id], onDelete: Restrict)
   childAccounts      GlAccount[]          @relation("GlAccountHierarchy")
+  outlets            Outlet[]
+  employees          Employee[]
   expenseCategories  ExpenseCategory[]
   paymentTypes       PaymentType[]
   floatAccounts      FloatAccount[]
@@ -1556,6 +1568,7 @@ model CashDeposit {
   companyId        Int
   branchId         Int
   outletId         Int
+  fromOutletId     Int?
   cashierId        Int
   cashCollectorId  Int
   paymentTypeId    Int
@@ -1582,7 +1595,8 @@ model CashDeposit {
 
   company               Company                   @relation(fields: [companyId], references: [id], onDelete: Restrict)
   branch                Branch                    @relation(fields: [branchId], references: [id], onDelete: Restrict)
-  outlet                Outlet                    @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  outlet                Outlet                    @relation("DepositOperatingOutlet", fields: [outletId], references: [id], onDelete: Restrict)
+  fromOutlet            Outlet?                   @relation("DepositFromOutlet", fields: [fromOutletId], references: [id], onDelete: SetNull)
   cashier               Employee                  @relation("DepositCashier", fields: [cashierId], references: [id], onDelete: Restrict)
   cashCollector         Employee                  @relation("DepositCollector", fields: [cashCollectorId], references: [id], onDelete: Restrict)
   paymentType           PaymentType               @relation(fields: [paymentTypeId], references: [id], onDelete: Restrict)
@@ -1593,6 +1607,7 @@ model CashDeposit {
   autoFilledReconLines  SalesReconciliationLine[]
 
   @@index([companyId, branchId, outletId])
+  @@index([fromOutletId])
   @@index([collectionDate])
   @@index([status])
   @@index([createUserId])
@@ -1654,6 +1669,7 @@ model CashierPayment {
   companyId          Int
   branchId           Int
   outletId           Int
+  toOutletId         Int?
   cashierId          Int?
   cashierName        String   @db.VarChar(150)
   requesterId        Int?
@@ -1689,7 +1705,8 @@ model CashierPayment {
 
   company      Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
   branch       Branch        @relation(fields: [branchId], references: [id], onDelete: Restrict)
-  outlet       Outlet        @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  outlet       Outlet        @relation("PaymentOperatingOutlet", fields: [outletId], references: [id], onDelete: Restrict)
+  toOutlet     Outlet?       @relation("PaymentToOutlet", fields: [toOutletId], references: [id], onDelete: SetNull)
   cashier      Employee?     @relation("PaymentCashier", fields: [cashierId], references: [id], onDelete: SetNull)
   requester    Employee?     @relation("PaymentRequester", fields: [requesterId], references: [id], onDelete: SetNull)
   vendor       Vendor?       @relation(fields: [vendorId], references: [id], onDelete: SetNull)
@@ -1698,6 +1715,7 @@ model CashierPayment {
   currency     Currency      @relation(fields: [currencyId], references: [id], onDelete: Restrict)
 
   @@index([companyId, branchId, outletId])
+  @@index([toOutletId])
   @@index([paymentDate])
   @@index([approvalStatus])
   @@index([isReimbursed])
@@ -1858,6 +1876,9 @@ model MainCashierPayment {
   companyId          Int
   branchId           Int
   outletId           Int
+  toOutletId         Int?
+  cashierId          Int?
+  cashierName        String?  @db.VarChar(150)
   currencyId         Int
   vendorId           Int?
   vendorName         String   @db.VarChar(150)
@@ -1892,14 +1913,18 @@ model MainCashierPayment {
 
   company      Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
   branch       Branch        @relation(fields: [branchId], references: [id], onDelete: Restrict)
-  outlet       Outlet        @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  outlet       Outlet        @relation("MainPaymentOperatingOutlet", fields: [outletId], references: [id], onDelete: Restrict)
+  toOutlet     Outlet?       @relation("MainPaymentToOutlet", fields: [toOutletId], references: [id], onDelete: SetNull)
+  cashier      Employee?     @relation("MainPaymentCashier", fields: [cashierId], references: [id], onDelete: SetNull)
   currency     Currency      @relation(fields: [currencyId], references: [id], onDelete: Restrict)
   vendor       Vendor?       @relation(fields: [vendorId], references: [id], onDelete: SetNull)
   department   Department?   @relation(fields: [departmentId], references: [id], onDelete: SetNull)
-  requester    Employee?     @relation(fields: [requesterId], references: [id], onDelete: SetNull)
+  requester    Employee?     @relation("MainPaymentRequester", fields: [requesterId], references: [id], onDelete: SetNull)
   floatAccount FloatAccount? @relation(fields: [floatAccountId], references: [id], onDelete: SetNull)
 
   @@index([companyId, branchId, outletId])
+  @@index([toOutletId])
+  @@index([cashierId])
   @@index([paymentDate])
   @@index([isReimbursed])
   @@index([createUserId])
@@ -2675,6 +2700,7 @@ model VarianceIncident {
   companyId          Int
   branchId           Int
   outletId           Int
+  toOutletId         Int?
   cashierId          Int?
   cashierName        String   @db.VarChar(150)
   type               String   @db.VarChar(20)

@@ -186,6 +186,8 @@ describe('MasterDataService', () => {
         posTerminals: 2,
         cashiersCount: 4,
         isActive: true,
+        glAccountId: 3,
+        glAccount: { id: 3, code: '1005', name: 'Outlet Cash Clearing A/C' },
         branch: { id: 3, companyId: 7, name: 'Company A Branch' },
       },
     ]);
@@ -195,7 +197,7 @@ describe('MasterDataService', () => {
     expect(prisma.outlet.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ branch: { companyId: 7 } }),
-        include: { branch: true },
+        include: { branch: true, glAccount: true },
       }),
     );
     expect(rows).toHaveLength(1);
@@ -203,6 +205,8 @@ describe('MasterDataService', () => {
       id: 11,
       branchId: 3,
       companyId: 7,
+      glAccountId: 3,
+      glAccountCode: '1005 - Outlet Cash Clearing A/C',
       name: 'Company A Outlet',
       branch: 'Company A Branch',
     });

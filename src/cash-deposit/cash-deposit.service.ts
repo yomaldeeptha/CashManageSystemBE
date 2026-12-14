@@ -67,10 +67,52 @@ export class CashDepositService {
   ) { }
 
   /**
+   * Resolves an Employee / Cashier's linked Chart of Account (GL) ID if assigned.
+   */
+  private async resolveEmployeeGlAccountId(
+    db: PrismaService | Prisma.TransactionClient,
+    employeeId?: number | null,
+  ): Promise<number | null> {
+    if (!employeeId || !db.employee?.findUnique) return null;
+    const emp = await db.employee.findUnique({
+      where: { id: employeeId },
+      select: { glAccountId: true },
+    });
+    return emp?.glAccountId ?? null;
+  }
+
+  /**
+   * Resolves an Outlet's linked Chart of Account (GL) ID, checking primary outlet first
+   * (e.g. From Outlet or To Outlet) and optionally falling back to operating outlet.
+   */
+  private async resolveOutletGlAccountId(
+    db: PrismaService | Prisma.TransactionClient,
+    primaryOutletId?: number | null,
+    fallbackOutletId?: number | null,
+  ): Promise<number | null> {
+    if (!db.outlet?.findUnique) return null;
+    if (primaryOutletId) {
+      const primary = await db.outlet.findUnique({
+        where: { id: primaryOutletId },
+        select: { glAccountId: true },
+      });
+      if (primary?.glAccountId) return primary.glAccountId;
+    }
+    if (fallbackOutletId && fallbackOutletId !== primaryOutletId) {
+      const fallback = await db.outlet.findUnique({
+        where: { id: fallbackOutletId },
+        select: { glAccountId: true },
+      });
+      if (fallback?.glAccountId) return fallback.glAccountId;
+    }
+    return null;
+  }
+
+  /**
    * Standard Accounting Helper: Posts balanced double-entry GL for Outlet Cash Collection (Step 1).
-   * Dr Assistant Cashier Cash GL (actual receipt counted)
+   * Dr Receiving Collector / Assistant Cashier GL (Employee GL -> Payment Type GL -> ASSISTANT_CASHIER_CASH)
    * Dr/Cr Cash Over/Short Variance GL (if submitted != receipt in envelope mode)
-   * Cr Outlet Cash Sales Clearing GL (submitted amount in envelope mode, or receipt amount in manual mode)
+   * Cr Submitted Cashier / From Outlet GL (Submitted Cashier GL -> From Outlet GL -> Operating Outlet GL -> OUTLET_CASH_CLEARING)
    */
   private async postCashDepositGl(
     tx: Prisma.TransactionClient,
@@ -81,7 +123,13 @@ export class CashDepositService {
       companyId: number;
       branchId: number;
       outletId: number;
+      fromOutletId?: number | null;
       cashierId: number;
+      cashierGlAccountId?: number | null;
+      submittedCashierId?: number | null;
+      submittedCashierGlAccountId?: number | null;
+      fromOutletGlAccountId?: number | null;
+      outletGlAccountId?: number | null;
       paymentTypeGlAccountId?: number | null;
       isEnvelopeMode: boolean;
       envelopeNo: string;
@@ -107,6 +155,20 @@ export class CashDepositService {
       tx,
     );
 
+    const debitCollectorGlId =
+      params.cashierGlAccountId ??
+      (await this.resolveEmployeeGlAccountId(tx, params.cashierId)) ??
+      params.paymentTypeGlAccountId ??
+      undefined;
+
+    const creditSourceGlId =
+      params.submittedCashierGlAccountId ??
+      (await this.resolveEmployeeGlAccountId(tx, params.submittedCashierId)) ??
+      params.fromOutletGlAccountId ??
+      params.outletGlAccountId ??
+      (await this.resolveOutletGlAccountId(tx, params.fromOutletId, params.outletId)) ??
+      undefined;
+
     const glLines: Array<{
       glAccountId?: number | null;
       mappingKey?: GlMappingKey;
@@ -114,7 +176,8 @@ export class CashDepositService {
       exRate: Decimal;
       debitAmount?: Decimal;
       creditAmount?: Decimal;
-      cashierId?: number;
+      outletId?: number | null;
+      cashierId?: number | null;
       description: string;
     }> = [];
 
@@ -122,11 +185,12 @@ export class CashDepositService {
       if (l.amount.lte(0) && l.submittedAmount.lte(0)) continue;
       if (l.amount.gt(0)) {
         glLines.push({
-          glAccountId: params.paymentTypeGlAccountId ?? undefined,
+          glAccountId: debitCollectorGlId,
           mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
           currencyCode: l.currencyCode,
           exRate: l.rate,
           debitAmount: l.amount,
+          outletId: params.outletId,
           cashierId: params.cashierId,
           description: `Outlet Cash Collection ${params.docNo} (${params.envelopeNo})`,
         });
@@ -140,7 +204,8 @@ export class CashDepositService {
             currencyCode: l.currencyCode,
             exRate: l.rate,
             debitAmount: l.difference,
-            cashierId: params.cashierId,
+            outletId: params.fromOutletId ?? params.outletId,
+            cashierId: params.submittedCashierId ?? params.cashierId,
             description: `Collection Shortage Variance (${params.docNo})`,
           });
         } else {
@@ -150,19 +215,22 @@ export class CashDepositService {
             currencyCode: l.currencyCode,
             exRate: l.rate,
             creditAmount: l.difference.abs(),
-            cashierId: params.cashierId,
+            outletId: params.fromOutletId ?? params.outletId,
+            cashierId: params.submittedCashierId ?? params.cashierId,
             description: `Collection Overage Variance (${params.docNo})`,
           });
         }
       }
       if (clearingCredit.gt(0)) {
         glLines.push({
+          glAccountId: creditSourceGlId,
           mappingKey: GL_MAPPING_KEYS.OUTLET_CASH_CLEARING,
           currencyCode: l.currencyCode,
           exRate: l.rate,
           creditAmount: clearingCredit,
-          cashierId: params.cashierId,
-          description: `Outlet Cash Sales Clearing (${params.docNo})`,
+          outletId: params.fromOutletId ?? params.outletId,
+          cashierId: params.submittedCashierId ?? params.cashierId,
+          description: `Submitted Outlet Cash Handover (${params.docNo})`,
         });
       }
     }
@@ -492,9 +560,10 @@ export class CashDepositService {
       } | null = null;
       if (this.glAccounting && query?.companyId) {
         try {
+          const employeeGlAccountId = await this.resolveEmployeeGlAccountId(this.prisma, auto.fromCashierId);
           const glAcc = await this.glAccounting.resolveGlAccount({
             companyId: query.companyId,
-            explicitGlAccountId: explicitFloatGlAccountId,
+            explicitGlAccountId: employeeGlAccountId ?? explicitFloatGlAccountId,
             mappingKey: isMain ? GL_MAPPING_KEYS.MAIN_CASHIER_CASH : GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
           });
           const glBal = await this.glAccounting.getAccountBalance({
@@ -640,6 +709,7 @@ export class CashDepositService {
         company: true;
         branch: true;
         outlet: true;
+        fromOutlet: true;
         cashier: true;
         cashCollector: true;
         paymentType: true;
@@ -691,6 +761,9 @@ export class CashDepositService {
       branch: d.branch.name,
       outletId: d.outletId,
       outlet: d.outlet.name,
+      fromOutletId: d.fromOutletId ?? null,
+      fromOutlet: d.fromOutlet?.name || '',
+      fromOutletCode: d.fromOutlet?.code || '',
       cashierId: d.cashierId,
       cashier: d.cashier.name,
       cashierEmpNo: d.cashier.empNo,
@@ -790,6 +863,7 @@ export class CashDepositService {
           company: true,
           branch: true,
           outlet: true,
+          fromOutlet: true,
           cashier: true,
           cashCollector: true,
           paymentType: true,
@@ -853,6 +927,7 @@ export class CashDepositService {
         company: true,
         branch: true,
         outlet: true,
+        fromOutlet: true,
         cashier: true,
         cashCollector: true,
         paymentType: true,
@@ -882,15 +957,24 @@ export class CashDepositService {
       throw new BadRequestException('At least one currency line is required.');
     }
 
-    const [cashier, collector, paymentType, baseInfo] = await Promise.all([
+    const [cashier, collector, paymentType, baseInfo, fromOutletRec, operatingOutletRec] = await Promise.all([
       this.prisma.employee.findUnique({ where: { id: dto.cashierId } }),
       this.prisma.employee.findUnique({ where: { id: dto.cashCollectorId } }),
       this.prisma.paymentType.findUnique({ where: { id: dto.paymentTypeId || 1 } }),
       this.fxResolver.getSystemBaseCurrency(),
+      dto.fromOutletId && this.prisma.outlet?.findUnique
+        ? this.prisma.outlet.findUnique({ where: { id: dto.fromOutletId } })
+        : Promise.resolve(null),
+      this.prisma.outlet?.findUnique
+        ? this.prisma.outlet.findUnique({ where: { id: scope.outletId! } })
+        : Promise.resolve(null),
     ]);
     if (!cashier) throw new BadRequestException(`Cashier Employee ID ${dto.cashierId} does not exist.`);
     if (!collector) throw new BadRequestException(`Cash Collector Employee ID ${dto.cashCollectorId} does not exist.`);
     if (!paymentType) throw new BadRequestException(`Payment Type ID ${dto.paymentTypeId || 1} does not exist.`);
+    if (dto.fromOutletId && typeof this.prisma.outlet?.findUnique === 'function' && !fromOutletRec) {
+      throw new BadRequestException(`From Outlet ID ${dto.fromOutletId} does not exist.`);
+    }
 
     const resolvedLines: Array<{
       currencyId: number;
@@ -1031,6 +1115,7 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId!,
+          fromOutletId: dto.fromOutletId || null,
           cashierId: cashier.id,
           cashCollectorId: collector.id,
           paymentTypeId: paymentType.id,
@@ -1147,7 +1232,13 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId!,
+          fromOutletId: dep.fromOutletId,
           cashierId: cashier.id,
+          cashierGlAccountId: (cashier as { glAccountId?: number | null }).glAccountId ?? null,
+          submittedCashierId: collector.id,
+          submittedCashierGlAccountId: (collector as { glAccountId?: number | null }).glAccountId ?? null,
+          fromOutletGlAccountId: (fromOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+          outletGlAccountId: (operatingOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
           paymentTypeGlAccountId: paymentType.glAccountId,
           isEnvelopeMode,
           envelopeNo: dep.envelopeNo,
@@ -1200,14 +1291,25 @@ export class CashDepositService {
       throw new BadRequestException('Outlet is required for Outlet Cash Collection.');
     }
 
-    const [cashier, collector, paymentType] = await Promise.all([
+    const resolvedFromOutletId =
+      dto.fromOutletId !== undefined ? dto.fromOutletId || null : existing.fromOutletId ?? null;
+    const [cashier, collector, paymentType, fromOutletRec, operatingOutletRec] = await Promise.all([
       this.prisma.employee.findUnique({ where: { id: dto.cashierId } }),
       this.prisma.employee.findUnique({ where: { id: dto.cashCollectorId } }),
       this.prisma.paymentType.findUnique({ where: { id: dto.paymentTypeId || existing.paymentTypeId } }),
+      resolvedFromOutletId && this.prisma.outlet?.findUnique
+        ? this.prisma.outlet.findUnique({ where: { id: resolvedFromOutletId } })
+        : Promise.resolve(null),
+      this.prisma.outlet?.findUnique
+        ? this.prisma.outlet.findUnique({ where: { id: scope.outletId! } })
+        : Promise.resolve(null),
     ]);
     if (!cashier) throw new BadRequestException(`Cashier Employee ID ${dto.cashierId} does not exist.`);
     if (!collector) throw new BadRequestException(`Cash Collector Employee ID ${dto.cashCollectorId} does not exist.`);
     if (!paymentType) throw new BadRequestException(`Payment Type ID ${dto.paymentTypeId || existing.paymentTypeId} does not exist.`);
+    if (resolvedFromOutletId && typeof this.prisma.outlet?.findUnique === 'function' && !fromOutletRec) {
+      throw new BadRequestException(`From Outlet ID ${resolvedFromOutletId} does not exist.`);
+    }
     if (!dto.currencies || dto.currencies.length === 0) {
       throw new BadRequestException('At least one currency line is required.');
     }
@@ -1346,6 +1448,7 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId!,
+          fromOutletId: resolvedFromOutletId,
           cashierId: cashier.id,
           cashCollectorId: collector.id,
           paymentTypeId: paymentType.id,
@@ -1451,7 +1554,13 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId!,
+          fromOutletId: updated.fromOutletId,
           cashierId: cashier.id,
+          cashierGlAccountId: (cashier as { glAccountId?: number | null }).glAccountId ?? null,
+          submittedCashierId: collector.id,
+          submittedCashierGlAccountId: (collector as { glAccountId?: number | null }).glAccountId ?? null,
+          fromOutletGlAccountId: (fromOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+          outletGlAccountId: (operatingOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
           paymentTypeGlAccountId: paymentType.glAccountId,
           isEnvelopeMode,
           envelopeNo: updated.envelopeNo,
@@ -1486,6 +1595,10 @@ export class CashDepositService {
       where: { id },
       include: {
         paymentType: true,
+        cashier: true,
+        cashCollector: true,
+        fromOutlet: true,
+        outlet: true,
         currencies: { include: { currency: true } },
       },
     });
@@ -1549,7 +1662,14 @@ export class CashDepositService {
           companyId: dep.companyId,
           branchId: dep.branchId,
           outletId: dep.outletId,
+          fromOutletId: dep.fromOutletId,
           cashierId: dep.cashierId,
+          cashierGlAccountId: (dep.cashier as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+          submittedCashierId: dep.cashCollectorId,
+          submittedCashierGlAccountId:
+            (dep.cashCollector as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+          fromOutletGlAccountId: (dep.fromOutlet as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+          outletGlAccountId: (dep.outlet as { glAccountId?: number | null } | null)?.glAccountId ?? null,
           paymentTypeGlAccountId: dep.paymentType?.glAccountId,
           isEnvelopeMode: (dep.collectionMode || 'envelope') === 'envelope',
           envelopeNo: dep.envelopeNo,
@@ -1880,7 +2000,7 @@ export class CashDepositService {
 
     const rows = await this.prisma.cashierPayment.findMany({
       where,
-      include: { company: true, branch: true, outlet: true, currency: true },
+      include: { company: true, branch: true, outlet: true, toOutlet: true, currency: true },
       orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
     });
 
@@ -1906,6 +2026,9 @@ export class CashDepositService {
         branch: p.branch.name,
         outletId: p.outletId,
         outlet: p.outlet.name,
+        toOutletId: p.toOutletId ?? null,
+        toOutlet: p.toOutlet?.name || '',
+        toOutletCode: p.toOutlet?.code || '',
         cashierLevel: p.cashierLevel || 'Assistant Cashier',
         payeeType: p.payeeType || 'Vendor',
         payeeEmployeeId: p.payeeEmployeeId || null,
@@ -2080,6 +2203,13 @@ export class CashDepositService {
         dto.payeeType ||
         (String(dto.cashAdvanceType || '').toLowerCase().includes('employee') ? 'Employee' : 'Vendor');
 
+      if (dto.toOutletId && tx.outlet?.findUnique) {
+        const toOutExists = await tx.outlet.findUnique({ where: { id: dto.toOutletId }, select: { id: true } });
+        if (!toOutExists) {
+          throw new BadRequestException(`To Outlet ID ${dto.toOutletId} does not exist.`);
+        }
+      }
+
       const payment = await tx.cashierPayment.create({
         data: {
           docNo,
@@ -2089,6 +2219,7 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId,
+          toOutletId: dto.toOutletId || null,
           cashierLevel: dto.cashierLevel || 'Assistant Cashier',
           payeeType: resolvedPayeeType,
           payeeEmployeeId: dto.payeeEmployeeId || null,
@@ -2121,11 +2252,17 @@ export class CashDepositService {
       });
 
       // Standard Accounting Double-Entry GL Posting & GL Balance Verification
+      // Dr Target To Outlet GL (To Outlet GL -> Operating Outlet GL -> CASHIER_ADVANCE_CLEARING)
+      // Cr Assistant Cashier GL (Cashier Employee GL -> Float Account GL -> ASSISTANT_CASHIER_CASH)
       if (!isDraft && this.glAccounting) {
+        const [cashierEmpGlId, targetOutletGlId] = await Promise.all([
+          this.resolveEmployeeGlAccountId(tx, resolvedCashierId),
+          this.resolveOutletGlAccountId(tx, payment.toOutletId, scope.outletId),
+        ]);
         const cashGl = await this.glAccounting.resolveGlAccount(
           {
             companyId: scope.companyId,
-            explicitGlAccountId: floatAcc?.glAccountId ?? null,
+            explicitGlAccountId: cashierEmpGlId ?? floatAcc?.glAccountId ?? null,
             mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
           },
           tx,
@@ -2148,10 +2285,12 @@ export class CashDepositService {
           openingFallbackByGlCurrency: openingMap,
           lines: [
             {
+              glAccountId: targetOutletGlId ?? undefined,
               mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
               currencyCode: cur.code,
               exRate: fxRate,
               debitAmount: deductDec,
+              outletId: payment.toOutletId ?? scope.outletId,
               cashierId: resolvedCashierId,
               floatAccountId: floatAcc?.id ?? null,
               description: `Payout to ${payment.vendorName} (${payment.paymentVoucherNo})`,
@@ -2161,6 +2300,7 @@ export class CashDepositService {
               currencyCode: cur.code,
               exRate: fxRate,
               creditAmount: deductDec,
+              outletId: scope.outletId,
               cashierId: resolvedCashierId,
               floatAccountId: floatAcc?.id ?? null,
               description: `Cash disbursed from ${cashGl.code} (${payment.paymentVoucherNo})`,
@@ -2411,6 +2551,15 @@ export class CashDepositService {
         }
       }
 
+      const resolvedToOutletId =
+        dto.toOutletId !== undefined ? dto.toOutletId || null : existing.toOutletId ?? null;
+      if (resolvedToOutletId && tx.outlet?.findUnique) {
+        const toOutExists = await tx.outlet.findUnique({ where: { id: resolvedToOutletId }, select: { id: true } });
+        if (!toOutExists) {
+          throw new BadRequestException(`To Outlet ID ${resolvedToOutletId} does not exist.`);
+        }
+      }
+
       const saved = await tx.cashierPayment.update({
         where: { id: editId },
         data: {
@@ -2420,6 +2569,7 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId,
+          toOutletId: resolvedToOutletId,
           cashierLevel: dto.cashierLevel || existing.cashierLevel || 'Assistant Cashier',
           cashierId: dto.cashierId !== undefined ? (dto.cashierId || null) : existing.cashierId,
           cashierName: dto.cashierName || existing.cashierName || user.fullName,
@@ -2460,10 +2610,14 @@ export class CashDepositService {
           tx,
         );
         if (saved.approvalStatus !== 'Draft') {
+          const [cashierEmpGlId, targetOutletGlId] = await Promise.all([
+            this.resolveEmployeeGlAccountId(tx, saved.cashierId),
+            this.resolveOutletGlAccountId(tx, saved.toOutletId, scope.outletId),
+          ]);
           const cashGl = await this.glAccounting.resolveGlAccount(
             {
               companyId: scope.companyId,
-              explicitGlAccountId: floatAcc?.glAccountId ?? null,
+              explicitGlAccountId: cashierEmpGlId ?? floatAcc?.glAccountId ?? null,
               mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
             },
             tx,
@@ -2481,9 +2635,11 @@ export class CashDepositService {
             enforceCashGlBalance: true,
             lines: [
               {
+                glAccountId: targetOutletGlId ?? undefined,
                 mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
                 currencyCode: cur.code,
                 debitAmount: toDecimal(dto.amount),
+                outletId: saved.toOutletId ?? scope.outletId,
                 cashierId: saved.cashierId,
                 floatAccountId: floatAcc?.id ?? null,
                 description: `Payout to ${saved.vendorName} (${saved.paymentVoucherNo})`,
@@ -2492,6 +2648,7 @@ export class CashDepositService {
                 glAccountId: cashGl.id,
                 currencyCode: cur.code,
                 creditAmount: toDecimal(dto.amount),
+                outletId: scope.outletId,
                 cashierId: saved.cashierId,
                 floatAccountId: floatAcc?.id ?? null,
                 description: `Cash disbursed from ${cashGl.code} (${saved.paymentVoucherNo})`,
@@ -3605,11 +3762,14 @@ export class CashDepositService {
         })),
       });
 
-      // Standard Accounting Double-Entry GL Posting: Dr Cash in Transit (1015) / Cr Assistant Cashier Cash (ASAC)
+      // Standard Accounting Double-Entry GL Posting: Dr Cash in Transit (1015) / Cr From Cashier GL (Employee GL -> Float GL -> ASAC)
       if (!isDraft && this.glAccounting) {
-        const floatRec = dto.floatAccountId && tx.floatAccount?.findUnique
-          ? await tx.floatAccount.findUnique({ where: { id: dto.floatAccountId } })
-          : null;
+        const [floatRec, fromCashierGlId] = await Promise.all([
+          dto.floatAccountId && tx.floatAccount?.findUnique
+            ? tx.floatAccount.findUnique({ where: { id: dto.floatAccountId } })
+            : Promise.resolve(null),
+          this.resolveEmployeeGlAccountId(tx, resolvedFromCashierId),
+        ]);
         const glLines = preparedLines
           .filter((l) => l.transfer.gt(0))
           .flatMap((l) => [
@@ -3623,7 +3783,7 @@ export class CashDepositService {
               description: `Cash Handover in Transit (${settlement.docNo}: ${dto.fromCashier} -> ${dto.toCashier})`,
             },
             {
-              glAccountId: floatRec?.glAccountId ?? null,
+              glAccountId: fromCashierGlId ?? floatRec?.glAccountId ?? null,
               mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
               currencyCode: l.currencyCode,
               exRate: l.rate,
@@ -3978,10 +4138,16 @@ export class CashDepositService {
       });
 
       // Standard Accounting Double-Entry GL Posting for Main Cash Collection Receipt:
-      // Linked to Settlement: Dr Main Cashier Cash (MCASH) [+ Dr/Cr Cash Over/Short (5190)] / Cr Cash in Transit (1015)
-      // Direct Vault Receipt: Dr Main Cashier Cash (MCASH) / Cr Outlet Cash Sales Clearing (1005)
+      // Linked to Settlement: Dr Main Cashier GL (Employee GL -> MCASH) [+ Dr/Cr Cash Over/Short (5190)] / Cr Cash in Transit (1015)
+      // Direct Vault Receipt: Dr Main Cashier GL (Employee GL -> MCASH) / Cr Outlet GL (Outlet GL -> 1005)
       if (!isDraft && this.glAccounting) {
+        const receivingMainCashierId = resolvedSettlement?.toCashierId ?? user.employeeId ?? null;
+        const [mainCashierGlId, directOutletGlId] = await Promise.all([
+          this.resolveEmployeeGlAccountId(tx, receivingMainCashierId),
+          !resolvedSettlement ? this.resolveOutletGlAccountId(tx, scope.outletId) : Promise.resolve(null),
+        ]);
         const glLines: Array<{
+          glAccountId?: number | null;
           mappingKey: GlMappingKey;
           currencyCode: string;
           exRate: Decimal;
@@ -3995,11 +4161,12 @@ export class CashDepositService {
           if (l.receiptAmount.lte(0) && l.settlementAmount.lte(0)) continue;
           if (l.receiptAmount.gt(0)) {
             glLines.push({
+              glAccountId: mainCashierGlId ?? undefined,
               mappingKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
               currencyCode: l.currencyCode,
               exRate: l.rate,
               debitAmount: l.receiptAmount,
-              cashierId: resolvedSettlement?.toCashierId ?? user.employeeId ?? null,
+              cashierId: receivingMainCashierId,
               description: `Main Cash Collection Receipt ${receipt.receiptVoucherNo}`,
             });
           }
@@ -4037,6 +4204,7 @@ export class CashDepositService {
             }
           } else if (l.receiptAmount.gt(0)) {
             glLines.push({
+              glAccountId: directOutletGlId ?? undefined,
               mappingKey: GL_MAPPING_KEYS.OUTLET_CASH_CLEARING,
               currencyCode: l.currencyCode,
               exRate: l.rate,
@@ -4141,6 +4309,8 @@ export class CashDepositService {
         company: true,
         branch: true,
         outlet: true,
+        toOutlet: true,
+        cashier: true,
         currency: true,
         floatAccount: { include: { assignedEmployee: true } },
       },
@@ -4169,9 +4339,12 @@ export class CashDepositService {
         branch: p.branch.name,
         outletId: p.outletId,
         outlet: p.outlet.name,
+        toOutletId: p.toOutletId ?? null,
+        toOutlet: p.toOutlet?.name || '',
+        toOutletCode: p.toOutlet?.code || '',
         cashierLevel: p.cashierLevel || 'Main Cashier',
-        cashierId: p.floatAccount?.assignedEmployeeId || null,
-        cashier: p.floatAccount?.assignedEmployee?.name || 'Main Cashier',
+        cashierId: p.cashierId ?? p.floatAccount?.assignedEmployeeId ?? null,
+        cashier: p.cashierName || p.cashier?.name || p.floatAccount?.assignedEmployee?.name || 'Main Cashier',
         payeeType: p.payeeType || 'Vendor',
         payeeEmployeeId: p.payeeEmployeeId || null,
         isReimbursed: p.isReimbursed || false,
@@ -4414,6 +4587,20 @@ export class CashDepositService {
             }
           }
         }
+        const resolvedMainToOutletId =
+          dto.toOutletId !== undefined ? dto.toOutletId || null : oldMainPay.toOutletId ?? null;
+        if (resolvedMainToOutletId && tx.outlet?.findUnique) {
+          const toOutExists = await tx.outlet.findUnique({ where: { id: resolvedMainToOutletId }, select: { id: true } });
+          if (!toOutExists) {
+            throw new BadRequestException(`To Outlet ID ${resolvedMainToOutletId} does not exist.`);
+          }
+        }
+        const resolvedEditMainCashierId =
+          dto.cashierId !== undefined
+            ? dto.cashierId || null
+            : oldMainPay.cashierId ?? floatAcc?.assignedEmployeeId ?? null;
+        const resolvedEditMainCashierName =
+          dto.cashierName || oldMainPay.cashierName || null;
         const refreshedMainFloat = floatAcc
           ? await tx.floatAccount.findUnique({ where: { id: floatAcc.id } })
           : null;
@@ -4426,6 +4613,9 @@ export class CashDepositService {
             companyId: scope.companyId,
             branchId: scope.branchId,
             outletId: scope.outletId,
+            toOutletId: resolvedMainToOutletId,
+            cashierId: resolvedEditMainCashierId,
+            cashierName: resolvedEditMainCashierName,
             currencyId: cur.id,
             cashierLevel: dto.cashierLevel || 'Main Cashier',
             payeeType: resolvedPayeeType,
@@ -4469,10 +4659,14 @@ export class CashDepositService {
             tx,
           );
           if (!isDraft) {
+            const [mainCashierEmpGlId, targetOutletGlId] = await Promise.all([
+              this.resolveEmployeeGlAccountId(tx, updated.cashierId ?? floatAcc?.assignedEmployeeId),
+              this.resolveOutletGlAccountId(tx, updated.toOutletId, scope.outletId),
+            ]);
             const mainGl = await this.glAccounting.resolveGlAccount(
               {
                 companyId: scope.companyId,
-                explicitGlAccountId: floatAcc?.glAccountId ?? null,
+                explicitGlAccountId: mainCashierEmpGlId ?? floatAcc?.glAccountId ?? null,
                 mappingKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
               },
               tx,
@@ -4490,10 +4684,13 @@ export class CashDepositService {
               enforceCashGlBalance: true,
               lines: [
                 {
+                  glAccountId: targetOutletGlId ?? undefined,
                   mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
                   currencyCode: cur.code,
                   exRate: fxRate,
                   debitAmount: deductDec,
+                  outletId: updated.toOutletId ?? scope.outletId,
+                  cashierId: updated.cashierId ?? null,
                   floatAccountId: floatAcc?.id ?? null,
                   description: `Main Cashier Payout to ${updated.vendorName} (${updated.paymentVoucherNo})`,
                 },
@@ -4502,6 +4699,8 @@ export class CashDepositService {
                   currencyCode: cur.code,
                   exRate: fxRate,
                   creditAmount: deductDec,
+                  outletId: scope.outletId,
+                  cashierId: updated.cashierId ?? null,
                   floatAccountId: floatAcc?.id ?? null,
                   description: `Vault Cash Disbursed from ${mainGl.code} (${updated.paymentVoucherNo})`,
                 },
@@ -4578,6 +4777,16 @@ export class CashDepositService {
           ? dto.paymentVoucherNo
           : `MPV-TREAS-${Date.now().toString().slice(-4)}`;
 
+      if (dto.toOutletId && tx.outlet?.findUnique) {
+        const toOutExists = await tx.outlet.findUnique({ where: { id: dto.toOutletId }, select: { id: true } });
+        if (!toOutExists) {
+          throw new BadRequestException(`To Outlet ID ${dto.toOutletId} does not exist.`);
+        }
+      }
+
+      const resolvedCreateMainCashierId = dto.cashierId || floatAcc?.assignedEmployeeId || null;
+      const resolvedCreateMainCashierName = dto.cashierName || null;
+
       const created = await tx.mainCashierPayment.create({
         data: {
           docNo,
@@ -4587,6 +4796,9 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId,
+          toOutletId: dto.toOutletId || null,
+          cashierId: resolvedCreateMainCashierId,
+          cashierName: resolvedCreateMainCashierName,
           currencyId: cur.id,
           cashierLevel: dto.cashierLevel || 'Main Cashier',
           payeeType: resolvedPayeeType,
@@ -4617,10 +4829,14 @@ export class CashDepositService {
       });
 
       if (!isDraft && this.glAccounting) {
+        const [mainCashierEmpGlId, targetOutletGlId] = await Promise.all([
+          this.resolveEmployeeGlAccountId(tx, created.cashierId ?? floatAcc?.assignedEmployeeId),
+          this.resolveOutletGlAccountId(tx, created.toOutletId, scope.outletId),
+        ]);
         const mainGl = await this.glAccounting.resolveGlAccount(
           {
             companyId: scope.companyId,
-            explicitGlAccountId: floatAcc?.glAccountId ?? null,
+            explicitGlAccountId: mainCashierEmpGlId ?? floatAcc?.glAccountId ?? null,
             mappingKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
           },
           tx,
@@ -4643,10 +4859,13 @@ export class CashDepositService {
           openingFallbackByGlCurrency: openingMap,
           lines: [
             {
+              glAccountId: targetOutletGlId ?? undefined,
               mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
               currencyCode: cur.code,
               exRate: fxRate,
               debitAmount: deductDec,
+              outletId: created.toOutletId ?? scope.outletId,
+              cashierId: created.cashierId ?? null,
               floatAccountId: floatAcc?.id ?? null,
               description: `Main Cashier Payout to ${created.vendorName} (${created.paymentVoucherNo})`,
             },
@@ -4655,6 +4874,8 @@ export class CashDepositService {
               currencyCode: cur.code,
               exRate: fxRate,
               creditAmount: deductDec,
+              outletId: scope.outletId,
+              cashierId: created.cashierId ?? null,
               floatAccountId: floatAcc?.id ?? null,
               description: `Vault Cash Disbursed from ${mainGl.code} (${created.paymentVoucherNo})`,
             },
@@ -5010,8 +5231,9 @@ export class CashDepositService {
         })),
       });
 
-      // Standard Accounting Double-Entry GL Posting: Dr Deposit Control Clearing (1030) / Cr Main Cashier Cash (MCASH)
+      // Standard Accounting Double-Entry GL Posting: Dr Deposit Control Clearing (1030) / Cr Main Cashier GL (Employee GL -> MCASH)
       if (!isDraft && this.glAccounting) {
+        const fromMainCashierGlId = await this.resolveEmployeeGlAccountId(tx, resolvedFromCashierId);
         const glLines = preparedLines
           .filter((l) => l.transfer.gt(0))
           .flatMap((l) => [
@@ -5025,6 +5247,7 @@ export class CashDepositService {
               description: `Main Cashier Bank Deposit Clearing (${docNo} -> ${dto.toBank})`,
             },
             {
+              glAccountId: fromMainCashierGlId ?? undefined,
               mappingKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
               currencyCode: l.currencyCode,
               exRate: l.rate,
@@ -5541,9 +5764,14 @@ export class CashDepositService {
 
       // Standard Accounting Double-Entry GL Posting for Bank Deposit or Carry Forward (skip Draft)
       if (!isDraft && this.glAccounting) {
-        const bankAccRec = dto.bankAccountId && tx.bankAccount?.findUnique
-          ? await tx.bankAccount.findUnique({ where: { id: dto.bankAccountId } })
-          : null;
+        const [bankAccRec, carryCashierGlId] = await Promise.all([
+          dto.bankAccountId && tx.bankAccount?.findUnique
+            ? tx.bankAccount.findUnique({ where: { id: dto.bankAccountId } })
+            : Promise.resolve(null),
+          !isBank
+            ? this.resolveEmployeeGlAccountId(tx, user.employeeId)
+            : Promise.resolve(null),
+        ]);
         const postedJe = await this.glAccounting.postJournalEntry({
           postingDate: bankDep.depositDate,
           companyId: scope.companyId,
@@ -5581,6 +5809,7 @@ export class CashDepositService {
                 description: `Carry Forward Next Day Opening Vault (${bankDep.docNo})`,
               },
               {
+                glAccountId: carryCashierGlId ?? undefined,
                 mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
                 currencyCode: cur.code,
                 creditAmount: totalAmount,
@@ -6129,6 +6358,8 @@ export class CashDepositService {
         settleBaseAmount: Decimal;
         amountBaseAmount: Decimal;
         floatAccountId: number | null;
+        targetOutletGlAccountId?: number | null;
+        cashierGlAccountId?: number | null;
         remark: string;
       }> = [];
 
@@ -6273,6 +6504,10 @@ export class CashDepositService {
           totalAmountBase = totalAmountBase.plus(amtBase);
           totalSettledBase = totalSettledBase.plus(settleBase);
 
+          const [payTargetOutletGlId, payCashierGlId] = await Promise.all([
+            this.resolveOutletGlAccountId(tx, p.toOutletId, p.outletId),
+            this.resolveEmployeeGlAccountId(tx, p.cashierId),
+          ]);
           preparedItems.push({
             sourceTable: 'cashier_payment',
             sourcePaymentId: p.id,
@@ -6287,6 +6522,8 @@ export class CashDepositService {
             settleBaseAmount: settleBase,
             amountBaseAmount: amtBase,
             floatAccountId: p.floatAccountId,
+            targetOutletGlAccountId: payTargetOutletGlId,
+            cashierGlAccountId: payCashierGlId,
             remark: item.remark || p.narration || '',
           });
         } else {
@@ -6313,10 +6550,14 @@ export class CashDepositService {
           totalAmountBase = totalAmountBase.plus(amtBase);
           totalSettledBase = totalSettledBase.plus(settleBase);
 
+          const [mainTargetOutletGlId, mainCashierGlId] = await Promise.all([
+            this.resolveOutletGlAccountId(tx, p.toOutletId, p.outletId),
+            this.resolveEmployeeGlAccountId(tx, p.cashierId),
+          ]);
           preparedItems.push({
             sourceTable: 'main_cashier_payment',
             sourcePaymentId: p.id,
-            cashierName: p.requesterName,
+            cashierName: p.cashierName || p.requesterName,
             cashierAccount: p.floatAccountName || 'Main Cash Control Account',
             currencyCode: p.currency.code,
             paymentDocNo: p.paymentVoucherNo || p.docNo,
@@ -6327,6 +6568,8 @@ export class CashDepositService {
             settleBaseAmount: settleBase,
             amountBaseAmount: amtBase,
             floatAccountId: p.floatAccountId,
+            targetOutletGlAccountId: mainTargetOutletGlId,
+            cashierGlAccountId: mainCashierGlId,
             remark: item.remark || p.narration || '',
           });
         }
@@ -6458,8 +6701,8 @@ export class CashDepositService {
                   : GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH;
               const salesCashDepositPortion = roundMoney(i.settleAmount.minus(actualFloatReplenish));
               // Standard Accounting:
-              // 1. Sales-cash payout reimbursement deposits into Deposit Control Clearing (Dr 1030) and clears Cashier Payout & Advance Clearing (Cr 1210),
-              //    so Cashier Cash GL (ASAC/MCASH) stays equal to actual physical cash on hand AND Deposit Control Receive matches Outlet Sales!
+              // 1. Sales-cash payout reimbursement deposits into Deposit Control Clearing (Dr 1030) and credits the exact
+              //    Outlet GL / Cashier Advance Clearing account debited by the original payment voucher so clearing balances to 0!
               if (salesCashDepositPortion.gt(0)) {
                 glLines.push(
                   {
@@ -6470,6 +6713,7 @@ export class CashDepositService {
                     description: `Payout Reimbursement Deposit via ${dto.bankAccountName} (${i.paymentDocNo})`,
                   },
                   {
+                    glAccountId: i.targetOutletGlAccountId ?? undefined,
                     mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
                     currencyCode: i.currencyCode,
                     creditAmount: salesCashDepositPortion,
@@ -6478,11 +6722,11 @@ export class CashDepositService {
                   },
                 );
               }
-              // 2. Funded imprest float replenishment (only when baseLimit > 0) restores Cash GL (Dr ASAC/MCASH) & clears Advance Clearing (Cr 1210).
+              // 2. Funded imprest float replenishment (only when baseLimit > 0) restores Cashier/Float Cash GL & clears Outlet/Advance Clearing.
               if (actualFloatReplenish.gt(0)) {
                 glLines.push(
                   {
-                    glAccountId: floatGlAccountId,
+                    glAccountId: i.cashierGlAccountId ?? floatGlAccountId,
                     mappingKey: targetCashMapping,
                     currencyCode: i.currencyCode,
                     debitAmount: actualFloatReplenish,
@@ -6490,6 +6734,7 @@ export class CashDepositService {
                     description: `Imprest Float Replenishment (${i.paymentDocNo})`,
                   },
                   {
+                    glAccountId: i.targetOutletGlAccountId ?? undefined,
                     mappingKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
                     currencyCode: i.currencyCode,
                     creditAmount: actualFloatReplenish,

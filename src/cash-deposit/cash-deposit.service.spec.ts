@@ -2840,4 +2840,285 @@ describe('CashDepositService', () => {
       service.saveMainCashierPayment(outletCashier, { ...baseDto, amount: 500, approvalStatus: 'Submitted' }, 78),
     ).resolves.toBeDefined();
   });
+
+  it('TC-CC-15: links Outlet & Cashier COA into Standard Double-Entry GL for Collection (From Outlet) and Payments (To Outlet)', async () => {
+    const postJournalEntry = jest.fn().mockResolvedValue({ entry: { id: 1, entryNo: 'JE-2026-0001' }, lines: [] });
+    const reverseBySource = jest.fn().mockResolvedValue([]);
+    const resolveGlAccount = jest.fn(async (params: { explicitGlAccountId?: number | null; mappingKey?: string }) => ({
+      id: params.explicitGlAccountId ?? 999,
+      code: params.explicitGlAccountId ? `GL-${params.explicitGlAccountId}` : (params.mappingKey || 'DEFAULT'),
+      name: 'Resolved Account',
+      allowNegativeBalance: false,
+    }));
+
+    const employeesById: Record<number, { id: number; empNo: string; name: string; glAccountId: number | null }> = {
+      10: { id: 10, empNo: 'AC-01', name: 'Assistant Cashier', glAccountId: 101 },
+      20: { id: 20, empNo: 'OC-01', name: 'Airport Submitted Cashier', glAccountId: 201 },
+      21: { id: 21, empNo: 'OC-02', name: 'Unlinked Outlet Cashier', glAccountId: null },
+      30: { id: 30, empNo: 'MC-01', name: 'Main Cashier', glAccountId: 102 },
+    };
+    const outletsById: Record<number, { id: number; code: string; name: string; branchId: number; glAccountId: number | null }> = {
+      1: { id: 1, code: 'HO', name: 'HO Outlet', branchId: 1, glAccountId: 300 },
+      2: { id: 2, code: 'AT2', name: 'Airport T2', branchId: 1, glAccountId: 301 },
+      3: { id: 3, code: 'SUB', name: 'Hulhumale', branchId: 1, glAccountId: 302 },
+    };
+
+    const usdCur = { id: 1, code: 'USD', name: 'US Dollar', symbol: '$' };
+    const createdDepositRow = {
+      id: 501,
+      docNo: 'CCD-2026-0001',
+      docDate: new Date('2026-12-15T00:00:00Z'),
+      collectionDate: new Date('2026-12-15T00:00:00Z'),
+      collectionTime: '10:00 AM',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      fromOutletId: 2,
+      cashierId: 10,
+      cashCollectorId: 20,
+      paymentTypeId: 1,
+      envelopeNo: 'ENV-101',
+      collectionMode: 'manual',
+      sourceReconId: null,
+      receiveFrom: 'Airport Submitted Cashier',
+      baseCurrencyCode: 'USD',
+      totalSubmittedBase: new Prisma.Decimal(0),
+      totalBaseAmount: new Prisma.Decimal(1000),
+      totalDifferenceBase: new Prisma.Decimal(0),
+      differenceNarration: null,
+      isReconciled: false,
+      status: 'Submitted',
+      remark: '',
+      company: { name: 'Head Office' },
+      branch: { name: 'HO Branch' },
+      outlet: outletsById[1],
+      fromOutlet: outletsById[2],
+      cashier: employeesById[10],
+      cashCollector: employeesById[20],
+      paymentType: { id: 1, name: 'Cash', glAccountId: null },
+      currencies: [{ id: 1, currency: usdCur, submittedAmount: new Prisma.Decimal(0), amount: new Prisma.Decimal(1000), difference: new Prisma.Decimal(0), exRate: new Prisma.Decimal(1), baseAmount: new Prisma.Decimal(1000) }],
+      denominations: [],
+    };
+
+    const txMock = {
+      outlet: { findUnique: jest.fn(async ({ where }: { where: { id: number } }) => outletsById[where.id] ?? null) },
+      employee: { findUnique: jest.fn(async ({ where }: { where: { id: number } }) => employeesById[where.id] ?? null) },
+      floatAccount: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
+      cashDeposit: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn(async ({ data }: { data: any }) => ({ id: 501, ...data })),
+        update: jest.fn(async ({ data }: { data: any }) => ({ id: 501, ...data })),
+      },
+      cashDepositCurrency: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      cashDepositDenomination: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      cashierPayment: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn(async ({ data }: { data: any }) => ({
+          id: 601,
+          ...data,
+          company: { name: 'Head Office' },
+          branch: { name: 'HO Branch' },
+          outlet: outletsById[1],
+          currency: usdCur,
+        })),
+        update: jest.fn(),
+      },
+      mainCashierPayment: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn(async ({ data }: { data: any }) => ({ id: 701, ...data })),
+        update: jest.fn(),
+      },
+    };
+
+    const scopeMocks = makeScopeMocks();
+    const prisma = {
+      ...scopeMocks,
+      outlet: { ...scopeMocks.outlet, ...txMock.outlet },
+      employee: txMock.employee,
+      paymentType: { findUnique: jest.fn().mockResolvedValue({ id: 1, name: 'Cash', glAccountId: null }) },
+      currency: { findUnique: jest.fn().mockResolvedValue(usdCur) },
+      cashDeposit: { findUnique: jest.fn().mockResolvedValue(createdDepositRow) },
+      documentAttachment: { findMany: jest.fn().mockResolvedValue([]) },
+      auditLog: { findMany: jest.fn().mockResolvedValue([]) },
+      approvalInstance: { findMany: jest.fn().mockResolvedValue([]) },
+      mainCashierPayment: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 701,
+            docNo: 'MPAY-2026-0001',
+            docDate: new Date('2026-12-15T00:00:00Z'),
+            paymentVoucherNo: 'MPV-1',
+            paymentDate: new Date('2026-12-15T00:00:00Z'),
+            companyId: 1,
+            branchId: 1,
+            outletId: 1,
+            toOutletId: 3,
+            cashierId: 30,
+            cashierName: 'Main Cashier',
+            cashierLevel: 'Main Cashier',
+            payeeType: 'Vendor',
+            payeeEmployeeId: null,
+            isReimbursed: false,
+            reimbursedAmount: new Prisma.Decimal(0),
+            vendorName: 'Supplier B',
+            cashAdvanceType: 'Gen Purchase',
+            amount: new Prisma.Decimal(300),
+            baseCurrencyCode: 'USD',
+            baseAmount: new Prisma.Decimal(300),
+            departmentName: 'Treasury',
+            requesterName: 'Main Cashier',
+            floatAccountId: null,
+            floatAccountName: 'Main Float',
+            totalBalanceInHand: new Prisma.Decimal(700),
+            balanceCurrency: 'USD',
+            approvalStatus: 'Submitted',
+            approvedByName: 'Pending',
+            receiptNumber: 'RCT-1',
+            narration: '',
+            denominations: {},
+            company: { name: 'Head Office' },
+            branch: { name: 'HO Branch' },
+            outlet: outletsById[1],
+            toOutlet: outletsById[3],
+            cashier: employeesById[30],
+            currency: usdCur,
+            floatAccount: null,
+          },
+        ]),
+      },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'USD', symbol: '$', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: number | Decimal) => ({
+        baseCurrency: 'USD',
+        baseSymbol: '$',
+        rate: new Decimal(1),
+        baseAmount: new Decimal(amt),
+      })),
+    } as unknown as ExchangeRateResolverService;
+
+    const glAccounting = {
+      postJournalEntry,
+      reverseBySource,
+      resolveGlAccount,
+      getAccountBalance: jest.fn().mockResolvedValue({ netBalance: 1000, netBalanceBase: 1000 }),
+    } as unknown as GlAccountingService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      { initiateApproval: jest.fn().mockResolvedValue({ autoApproved: false }) } as unknown as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('DOC-2026-0001') } as unknown as NumberSeriesGeneratorService,
+      undefined,
+      glAccounting,
+    );
+
+    jest.spyOn(service, 'getBalanceInHand').mockResolvedValue({
+      balanceInHand: 1000,
+      currency: 'USD',
+      rows: [{ currency: 'USD', closingBalance: 1000 }],
+    } as any);
+
+    // 1a. Outlet Cash Collection with linked Submitted Cashier GL (201) & Collector Cashier GL (101)
+    await service.createDeposit(outletCashier, {
+      docDate: '2026-12-15',
+      collectionDate: '2026-12-15',
+      collectionMode: 'manual',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      fromOutletId: 2,
+      cashierId: 10,
+      cashCollectorId: 20,
+      envelopeNo: 'ENV-101',
+      status: 'Submitted',
+      currencies: [{ currency: 'USD', amount: 1000 }],
+    });
+
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    const col1Lines = postJournalEntry.mock.calls[0][0].lines;
+    expect(col1Lines[0].glAccountId).toBe(101); // Dr Assistant Cashier (Collector) GL
+    expect(col1Lines[0].debitAmount.toNumber()).toBe(1000);
+    expect(col1Lines[1].glAccountId).toBe(201); // Cr Submitted Cashier GL
+    expect(col1Lines[1].creditAmount.toNumber()).toBe(1000);
+    expect(col1Lines[1].outletId).toBe(2); // Tagged to From Outlet
+
+    // 1b. Outlet Cash Collection when Submitted Cashier has NO GL -> falls back to From Outlet GL (301)
+    postJournalEntry.mockClear();
+    await service.createDeposit(outletCashier, {
+      docDate: '2026-12-15',
+      collectionDate: '2026-12-15',
+      collectionMode: 'manual',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      fromOutletId: 2,
+      cashierId: 10,
+      cashCollectorId: 21,
+      envelopeNo: 'ENV-102',
+      status: 'Submitted',
+      currencies: [{ currency: 'USD', amount: 500 }],
+    });
+
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    const col2Lines = postJournalEntry.mock.calls[0][0].lines;
+    expect(col2Lines[0].glAccountId).toBe(101); // Dr Assistant Cashier GL
+    expect(col2Lines[1].glAccountId).toBe(301); // Cr From Outlet GL fallback
+
+    // 2. Assistant Cashier Payment with To Outlet (3 -> GL 302) & Cashier (10 -> GL 101)
+    postJournalEntry.mockClear();
+    await service.createCashierPayment(outletCashier, {
+      docDate: '2026-12-15',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      toOutletId: 3,
+      cashierId: 10,
+      cashierName: 'Assistant Cashier',
+      transactionCurrency: 'USD',
+      vendor: 'Supplier A',
+      cashAdvanceType: 'Gen Purchase',
+      amount: 200,
+      approvalStatus: 'Submitted',
+    });
+
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    const payLines = postJournalEntry.mock.calls[0][0].lines;
+    expect(payLines[0].glAccountId).toBe(302); // Dr To Outlet GL
+    expect(payLines[0].debitAmount.toNumber()).toBe(200);
+    expect(payLines[0].outletId).toBe(3);
+    expect(payLines[1].glAccountId).toBe(101); // Cr Assistant Cashier GL
+    expect(payLines[1].creditAmount.toNumber()).toBe(200);
+
+    // 3. Main Cashier Payment with To Outlet (3 -> GL 302) & Main Cashier (30 -> GL 102)
+    postJournalEntry.mockClear();
+    const mainCreated = await service.saveMainCashierPayment(outletCashier, {
+      docDate: '2026-12-15',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      toOutletId: 3,
+      cashierId: 30,
+      cashierName: 'Main Cashier',
+      cashierLevel: 'Main Cashier',
+      transactionCurrency: 'USD',
+      vendor: 'Supplier B',
+      cashAdvanceType: 'Gen Purchase',
+      amount: 300,
+      approvalStatus: 'Submitted',
+    });
+
+    expect(mainCreated?.toOutletId).toBe(3);
+    expect(mainCreated?.toOutlet).toBe('Hulhumale');
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    const mainPayLines = postJournalEntry.mock.calls[0][0].lines;
+    expect(mainPayLines[0].glAccountId).toBe(302); // Dr To Outlet GL
+    expect(mainPayLines[0].debitAmount.toNumber()).toBe(300);
+    expect(mainPayLines[0].outletId).toBe(3);
+    expect(mainPayLines[1].glAccountId).toBe(102); // Cr Main Cashier GL
+    expect(mainPayLines[1].creditAmount.toNumber()).toBe(300);
+  });
 });

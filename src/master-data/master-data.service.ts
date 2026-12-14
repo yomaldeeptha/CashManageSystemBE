@@ -214,13 +214,15 @@ export class MasterDataService {
             ...(query?.branchId ? { branchId: Number(query.branchId) } : {}),
             ...(query?.companyId ? { branch: { companyId: Number(query.companyId) } } : {}),
           },
-          include: { branch: true },
+          include: { branch: true, glAccount: true },
           orderBy: { id: 'asc' },
         });
         rows = list.map((o) => ({
           id: o.id,
           branchId: o.branchId,
           companyId: o.branch.companyId,
+          glAccountId: o.glAccountId,
+          glAccountCode: o.glAccount ? `${o.glAccount.code} - ${o.glAccount.name}` : '',
           code: o.code,
           name: o.name,
           branch: o.branch.name,
@@ -302,7 +304,7 @@ export class MasterDataService {
       case 'employees': {
         const list = await this.prisma.employee.findMany({
           where: query?.departmentId ? { departmentId: Number(query.departmentId) } : undefined,
-          include: { department: true, outlet: true, jobRole: true },
+          include: { department: true, outlet: true, jobRole: true, glAccount: true },
           orderBy: { id: 'asc' },
         });
         rows = list.map((e) => ({
@@ -310,11 +312,14 @@ export class MasterDataService {
           jobRoleId: e.jobRoleId,
           departmentId: e.departmentId,
           outletId: e.outletId,
+          glAccountId: e.glAccountId,
+          glAccountCode: e.glAccount ? `${e.glAccount.code} - ${e.glAccount.name}` : '',
           empNo: e.empNo,
           name: e.name,
           jobRole: e.jobRole?.name || '',
           jobRoleCode: e.jobRole?.code || '',
           department: e.department.name,
+          outlet: e.outlet?.name || '',
           designation: e.designation,
           email: e.email || '',
           phone: e.phone || '',
@@ -841,10 +846,24 @@ export class MasterDataService {
             },
           });
           break;
-        case 'outlet':
+        case 'outlet': {
+          const parsedOutletGlId =
+            payload.glAccountId !== undefined && payload.glAccountId !== '' && payload.glAccountId !== null
+              ? this.num(payload.glAccountId)
+              : null;
+          if (parsedOutletGlId) {
+            const glRec = await tx.glAccount.findUnique({ where: { id: parsedOutletGlId } });
+            if (!glRec) {
+              throw new BadRequestException(`GL Account #${parsedOutletGlId} does not exist.`);
+            }
+            if (glRec.isHeader) {
+              throw new BadRequestException(`GL Account "${glRec.code} - ${glRec.name}" is a header account. Please link a posting-level account.`);
+            }
+          }
           created = await tx.outlet.create({
             data: {
               branchId: this.num(payload.branchId, 1),
+              glAccountId: parsedOutletGlId,
               code: this.str(payload.code).toUpperCase(),
               name: this.str(payload.name),
               outletType: this.str(payload.type, 'Dine-in & GrabGo'),
@@ -855,6 +874,7 @@ export class MasterDataService {
             },
           });
           break;
+        }
         case 'department':
           created = await tx.department.create({
             data: {
@@ -921,6 +941,19 @@ export class MasterDataService {
               throw new BadRequestException(`Job Role #${parsedJobRoleId} does not exist.`);
             }
           }
+          const parsedEmpGlId =
+            payload.glAccountId !== undefined && payload.glAccountId !== '' && payload.glAccountId !== null
+              ? this.num(payload.glAccountId)
+              : null;
+          if (parsedEmpGlId) {
+            const glRec = await tx.glAccount.findUnique({ where: { id: parsedEmpGlId } });
+            if (!glRec) {
+              throw new BadRequestException(`GL Account #${parsedEmpGlId} does not exist.`);
+            }
+            if (glRec.isHeader) {
+              throw new BadRequestException(`GL Account "${glRec.code} - ${glRec.name}" is a header account. Please link a posting-level account.`);
+            }
+          }
           const rawDesignation = this.str(payload.designation);
           created = await tx.employee.create({
             data: {
@@ -929,6 +962,7 @@ export class MasterDataService {
               jobRoleId: parsedJobRoleId,
               departmentId: this.num(payload.departmentId, 1),
               outletId: payload.outletId ? this.num(payload.outletId) : null,
+              glAccountId: parsedEmpGlId,
               designation: rawDesignation || linkedJobRole?.name || 'Staff',
               email: this.str(payload.email ?? payload.contact) || null,
               phone: this.str(payload.phone) || null,
@@ -1441,11 +1475,26 @@ export class MasterDataService {
             },
           });
           break;
-        case 'outlet':
+        case 'outlet': {
+          let nextOutletGlId: number | null | undefined;
+          if (payload.glAccountId !== undefined) {
+            nextOutletGlId =
+              payload.glAccountId !== '' && payload.glAccountId !== null ? this.num(payload.glAccountId) : null;
+            if (nextOutletGlId) {
+              const glRec = await tx.glAccount.findUnique({ where: { id: nextOutletGlId } });
+              if (!glRec) {
+                throw new BadRequestException(`GL Account #${nextOutletGlId} does not exist.`);
+              }
+              if (glRec.isHeader) {
+                throw new BadRequestException(`GL Account "${glRec.code} - ${glRec.name}" is a header account. Please link a posting-level account.`);
+              }
+            }
+          }
           updatedRecord = await tx.outlet.update({
             where: { id },
             data: {
               ...(payload.branchId !== undefined ? { branchId: this.num(payload.branchId) } : {}),
+              ...(nextOutletGlId !== undefined ? { glAccountId: nextOutletGlId } : {}),
               ...(payload.code !== undefined ? { code: this.str(payload.code).toUpperCase() } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.type !== undefined ? { outletType: this.str(payload.type) } : {}),
@@ -1460,6 +1509,7 @@ export class MasterDataService {
             },
           });
           break;
+        }
         case 'department': {
           const oldHead = String((oldRecord as { headOfDepartment?: string | null }).headOfDepartment || '');
           let nextHead: string | undefined;
@@ -1559,6 +1609,21 @@ export class MasterDataService {
                 ? linkedJobRole.name
                 : undefined;
 
+          let nextEmpGlId: number | null | undefined;
+          if (payload.glAccountId !== undefined) {
+            nextEmpGlId =
+              payload.glAccountId !== '' && payload.glAccountId !== null ? this.num(payload.glAccountId) : null;
+            if (nextEmpGlId) {
+              const glRec = await tx.glAccount.findUnique({ where: { id: nextEmpGlId } });
+              if (!glRec) {
+                throw new BadRequestException(`GL Account #${nextEmpGlId} does not exist.`);
+              }
+              if (glRec.isHeader) {
+                throw new BadRequestException(`GL Account "${glRec.code} - ${glRec.name}" is a header account. Please link a posting-level account.`);
+              }
+            }
+          }
+
           updatedRecord = await tx.employee.update({
             where: { id },
             data: {
@@ -1571,6 +1636,7 @@ export class MasterDataService {
               ...(payload.outletId !== undefined
                 ? { outletId: payload.outletId ? this.num(payload.outletId) : null }
                 : {}),
+              ...(nextEmpGlId !== undefined ? { glAccountId: nextEmpGlId } : {}),
               ...(resolvedDesignation !== undefined ? { designation: resolvedDesignation } : {}),
               ...(payload.email !== undefined
                 ? { email: this.str(payload.email) || null }

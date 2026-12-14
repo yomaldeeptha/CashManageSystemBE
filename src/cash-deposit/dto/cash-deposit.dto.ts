@@ -73,6 +73,11 @@ export class CreateCashDepositDto {
   @IsInt()
   outletId!: number;
 
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  fromOutletId?: number;
+
   @Type(() => Number)
   @IsInt()
   cashierId!: number;
@@ -146,6 +151,11 @@ export class CreateCashierPaymentDto {
   @Type(() => Number)
   @IsInt()
   outletId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  toOutletId?: number;
 
   @IsOptional()
   @IsString()
