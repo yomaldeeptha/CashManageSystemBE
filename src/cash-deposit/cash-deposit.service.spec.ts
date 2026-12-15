@@ -1460,12 +1460,14 @@ describe('CashDepositService', () => {
     expect(service.getSettlementAutoLoad).toHaveBeenCalledWith(
       outletCashier,
       expect.objectContaining({
-        companyId: 1,
         fromCashierId: 1,
         fromCashier: 'Pramuditha',
         cashierLevel: 'Assistant Cashier',
       }),
     );
+    expect(
+      (service.getSettlementAutoLoad as jest.Mock).mock.calls[0][1].companyId,
+    ).toBeUndefined();
     expect(bal.currency).toBe('MVR');
     expect(bal.balanceInHand).toBe(2243.61);
     expect(bal.totalBalanceLocal).toBe(2243.61);
@@ -1574,11 +1576,11 @@ describe('CashDepositService', () => {
     expect(autoSpy).toHaveBeenLastCalledWith(
       outletCashier,
       expect.objectContaining({
-        companyId: 1,
         cashierLevel: 'Main Cashier',
         companyWideMainVault: true,
       }),
     );
+    expect(autoSpy.mock.calls[1]?.[1]?.companyId).toBeUndefined();
     expect(bal.currency).toBe('USD');
     expect(bal.balanceInHand).toBe(18000);
     expect(bal.rows).toHaveLength(2);
@@ -3398,5 +3400,217 @@ describe('CashDepositService', () => {
     expect(owLines[2].debitAmount.toNumber()).toBe(600);
     expect(owLines[3]).toMatchObject({ glAccountId: 400, bankAccountId: 10 });
     expect(owLines[3].creditAmount.toNumber()).toBe(600);
+  });
+
+  it('TC-CC-17: Cashier Payment & Cashier Settlement sum Balance in Hand across ALL companies for the cashier (not restricted to a single company)', async () => {
+    const usd = { id: 1, code: 'USD', name: 'US Dollar', symbol: '$', isBase: true };
+    const mvr = { id: 2, code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf', isBase: false };
+
+    const cashDepositFindMany = jest.fn().mockResolvedValue([
+      // Collection under Company 1 (BFM): $500 USD
+      {
+        id: 101,
+        companyId: 1,
+        collectionDate: new Date('2026-12-15T00:00:00Z'),
+        currencies: [{ currency: usd, amount: new Prisma.Decimal(500) }],
+        denominations: [],
+      },
+      // Collection under Company 2 (SUB): $300 USD
+      {
+        id: 102,
+        companyId: 2,
+        collectionDate: new Date('2026-12-15T00:00:00Z'),
+        currencies: [{ currency: usd, amount: new Prisma.Decimal(300) }],
+        denominations: [],
+      },
+    ]);
+    const cashierPaymentFindMany = jest.fn().mockResolvedValue([
+      // Payment under Company 2 (SUB): $100 USD
+      {
+        id: 201,
+        companyId: 2,
+        paymentDate: new Date('2026-12-15T00:00:00Z'),
+        floatAccountId: null,
+        isReimbursed: false,
+        currency: usd,
+        amount: new Prisma.Decimal(100),
+      },
+    ]);
+    const cashierSettlementFindMany = jest.fn().mockResolvedValue([]);
+    const floatAccountFindMany = jest.fn().mockResolvedValue([
+      // Float in Company 1 (BFM): $50 USD
+      {
+        id: 11,
+        name: 'BFM Assistant Float',
+        currencyId: 1,
+        assignedEmployeeId: 2,
+        baseLimit: new Prisma.Decimal(50),
+        currentBalance: new Prisma.Decimal(50),
+        currency: usd,
+        outlet: { id: 1, branch: { id: 1, companyId: 1 } },
+      },
+      // Float in Company 2 (SUB): $75 USD
+      {
+        id: 12,
+        name: 'SUB Assistant Float',
+        currencyId: 1,
+        assignedEmployeeId: 2,
+        baseLimit: new Prisma.Decimal(75),
+        currentBalance: new Prisma.Decimal(75),
+        currency: usd,
+        outlet: { id: 2, branch: { id: 2, companyId: 2 } },
+      },
+    ]);
+
+    const receiptFindMany = jest.fn().mockResolvedValue([
+      {
+        id: 301,
+        companyId: 1,
+        receiptDate: new Date('2026-12-15T00:00:00Z'),
+        lines: [{ currency: usd, receiptAmount: new Prisma.Decimal(1000), denominations: {} }],
+      },
+      {
+        id: 302,
+        companyId: 2,
+        receiptDate: new Date('2026-12-15T00:00:00Z'),
+        lines: [{ currency: usd, receiptAmount: new Prisma.Decimal(500), denominations: {} }],
+      },
+    ]);
+    const mainPaymentFindMany = jest.fn().mockResolvedValue([
+      {
+        id: 401,
+        companyId: 6,
+        paymentDate: new Date('2026-12-15T00:00:00Z'),
+        floatAccountId: null,
+        isReimbursed: false,
+        currency: usd,
+        amount: new Prisma.Decimal(200),
+      },
+    ]);
+    const mainSettlementFindMany = jest.fn().mockResolvedValue([]);
+
+    const prisma = {
+      ...makeScopeMocks(),
+      employee: {
+        findUnique: jest.fn(({ where }: { where: { id: number } }) =>
+          Promise.resolve(
+            where.id === 3
+              ? { id: 3, name: 'Main Cashier', empNo: 'EMP-03', glAccountId: 102 }
+              : { id: 2, name: 'Assistant Cashier', empNo: 'EMP-02', glAccountId: 101 },
+          ),
+        ),
+      },
+      user: { findMany: jest.fn().mockResolvedValue([{ id: 6 }]) },
+      currency: { findMany: jest.fn().mockResolvedValue([usd, mvr]) },
+      floatAccount: { findMany: floatAccountFindMany },
+      cashierSettlement: { findMany: cashierSettlementFindMany },
+      cashDeposit: { findMany: cashDepositFindMany },
+      cashierPayment: { findMany: cashierPaymentFindMany },
+      mainCashierSettlement: { findMany: mainSettlementFindMany },
+      cashCollectionReceipt: { findMany: receiptFindMany },
+      mainCashierPayment: { findMany: mainPaymentFindMany },
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({
+        code: 'USD',
+        symbol: '$',
+        operationalCurrency: 'MVR',
+        operationalSymbol: 'Rf',
+      }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+      resolveRate: jest.fn().mockResolvedValue(new Decimal('15.42')),
+    } as unknown as ExchangeRateResolverService;
+
+    const getAccountBalance = jest.fn().mockResolvedValue({
+      glAccountId: 101,
+      code: 'ASAC-01',
+      name: 'Assistant Cashier Cash',
+      netBalance: 825,
+      netBalanceBase: 825,
+    });
+    const glAccounting = {
+      resolveGlAccount: jest.fn().mockResolvedValue({
+        id: 101,
+        code: 'ASAC-01',
+        name: 'Assistant Cashier Cash',
+        allowNegativeBalance: false,
+      }),
+      getAccountBalance,
+    } as unknown as GlAccountingService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+      undefined,
+      glAccounting,
+    );
+
+    // 1. Assistant Cashier Settlement auto-load opened under Company 6 (Head Office) MUST NOT filter by companyId=6
+    const assistSet = await service.getSettlementAutoLoad(outletCashier, {
+      companyId: 6,
+      fromCashierId: 2,
+      fromDate: '2026-12-15',
+      toDate: '2026-12-15',
+      cashierLevel: 'Assistant Cashier',
+    });
+    // Ensure Prisma queries omitted single-company filter
+    expect(cashDepositFindMany.mock.calls[0][0].where.companyId).toBeUndefined();
+    expect(cashierPaymentFindMany.mock.calls[0][0].where.companyId).toBeUndefined();
+    expect(cashierSettlementFindMany.mock.calls[0][0].where.companyId).toBeUndefined();
+    const assistUsd = assistSet.rows.find((r) => r.currency === 'USD');
+    // Floats ($50 + $75 = $125 opening) + Collections ($500 + $300 = $800) - CashOut ($100) = $825 closing
+    expect(assistUsd).toEqual(
+      expect.objectContaining({
+        currency: 'USD',
+        openingBalance: 125,
+        collection: 800,
+        cashOut: 100,
+        closingBalance: 825,
+      }),
+    );
+
+    // 2. Assistant Cashier Balance in Hand (for Cashier Payment) opened under Company 6 MUST return $825 and cross-company GL balance
+    const assistBal = await service.getBalanceInHand(outletCashier, {
+      currency: 'USD',
+      companyId: 6,
+      cashierId: 2,
+      cashierName: 'Assistant Cashier',
+      cashierLevel: 'Assistant Cashier',
+    });
+    expect(assistBal.balanceInHand).toBe(825);
+    expect(assistBal.glAccount?.glBalanceInCurrency).toBe(825);
+    // GL balance query MUST NOT restrict by single companyId
+    expect(getAccountBalance).toHaveBeenCalledWith(
+      expect.objectContaining({ glAccountId: 101, currencyCode: 'USD' }),
+    );
+    expect(getAccountBalance.mock.calls[0][0].companyId).toBeUndefined();
+
+    // 3. Main Cashier Settlement auto-load opened under Company 6 MUST sum all companies ($1000 + $500 - $200 = $1300)
+    floatAccountFindMany.mockResolvedValueOnce([]);
+    const mainSet = await service.getSettlementAutoLoad(outletCashier, {
+      companyId: 6,
+      fromCashierId: 3,
+      fromCashier: 'Main Cashier',
+      fromDate: '2026-12-15',
+      toDate: '2026-12-15',
+      cashierLevel: 'Main Cashier',
+    });
+    expect(receiptFindMany.mock.calls[0][0].where.companyId).toBeUndefined();
+    expect(mainPaymentFindMany.mock.calls[0][0].where.companyId).toBeUndefined();
+    expect(mainSettlementFindMany.mock.calls[0][0].where.companyId).toBeUndefined();
+    const mainUsd = mainSet.rows.find((r) => r.currency === 'USD');
+    expect(mainUsd).toEqual(
+      expect.objectContaining({
+        currency: 'USD',
+        openingBalance: 0,
+        collection: 1500,
+        cashOut: 200,
+        closingBalance: 1300,
+      }),
+    );
   });
 });

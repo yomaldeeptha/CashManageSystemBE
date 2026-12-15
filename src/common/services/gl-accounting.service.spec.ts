@@ -566,4 +566,69 @@ describe('GlAccountingService (Standard Double-Entry Accounting Engine)', () => 
     expect(tb.totalClosingDebit).toBe(2500);
     expect(tb.totalClosingCredit).toBe(2500);
   });
+
+  it('evaluates Cash GL balance across ALL companies when checkCashGlAcrossCompanies is true', async () => {
+    const aggregate = jest.fn(({ where }: { where: { journalEntry?: { companyId?: number } } }) => {
+      // Company 6 alone has 0, but across all companies (companyId omitted) the cashier holds 800 USD
+      const amt = where.journalEntry?.companyId === 6 ? 0 : 800;
+      return Promise.resolve({
+        _sum: { debitAmount: amt, creditAmount: 0, debitBase: amt * 15.41, creditBase: 0 },
+        _count: { id: amt > 0 ? 2 : 0 },
+      });
+    });
+
+    const prisma = {
+      glAccount: {
+        findUnique: jest.fn(({ where }: { where: { id: number } }) =>
+          Promise.resolve(where.id === 1 ? asacAccount : advanceAccount),
+        ),
+      },
+      accountingPeriod: { findFirst: jest.fn().mockResolvedValue(null) },
+      glJournalEntry: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 901, entryNo: 'GLJ-2026-0001' }),
+      },
+      glJournalLine: {
+        aggregate,
+        createMany: jest.fn().mockResolvedValue({ count: 2 }),
+      },
+    } as unknown as PrismaService;
+
+    const service = new GlAccountingService(prisma, makeFx(), makeNumberSeries());
+
+    // Without checkCashGlAcrossCompanies -> blocked because Company 6 alone has 0
+    await expect(
+      service.postJournalEntry({
+        postingDate: '2026-12-15',
+        companyId: 6,
+        sourceEntityType: 'cashier_payment',
+        sourceEntityId: 1,
+        sourceDocNo: 'CPAY-001',
+        enforceCashGlBalance: true,
+        lines: [
+          { glAccountId: 8, currencyCode: 'USD', debitAmount: 650 },
+          { glAccountId: 1, currencyCode: 'USD', creditAmount: 650 },
+        ],
+      }),
+    ).rejects.toThrow(/Insufficient GL balance/i);
+
+    // With checkCashGlAcrossCompanies: true -> queries without companyId filter and allows $650 <= $800
+    aggregate.mockClear();
+    const posted = await service.postJournalEntry({
+      postingDate: '2026-12-15',
+      companyId: 6,
+      sourceEntityType: 'cashier_payment',
+      sourceEntityId: 1,
+      sourceDocNo: 'CPAY-001',
+      enforceCashGlBalance: true,
+      checkCashGlAcrossCompanies: true,
+      lines: [
+        { glAccountId: 8, currencyCode: 'USD', debitAmount: 650 },
+        { glAccountId: 1, currencyCode: 'USD', creditAmount: 650 },
+      ],
+    });
+    expect(posted?.entry.id).toBe(901);
+    expect(aggregate).toHaveBeenCalledTimes(1);
+    expect(aggregate.mock.calls[0]?.[0]?.where?.journalEntry?.companyId).toBeUndefined();
+  });
 });

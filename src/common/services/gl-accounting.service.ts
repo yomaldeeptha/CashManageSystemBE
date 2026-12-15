@@ -287,6 +287,8 @@ export interface PostJournalEntryInput {
   isYearEndClosing?: boolean;
   allowControlAccountOverride?: boolean;
   enforceCashGlBalance?: boolean;
+  /** When true, checks credited Cash/Bank GL balance summed across all companies (for multi-company cashiers) */
+  checkCashGlAcrossCompanies?: boolean;
   /** Optional non-GL opening balance fallback for legacy seeded floats without opening JE */
   openingFallbackByGlCurrency?: Map<string, Decimal>;
   lines: GlPostingLineInput[];
@@ -488,6 +490,7 @@ export class GlAccountingService {
       requiredAmount: Decimal | number;
       cashierId?: number;
       extraAvailableBalance?: Decimal | number;
+      acrossAllCompanies?: boolean;
     },
     tx?: Prisma.TransactionClient,
   ) {
@@ -506,7 +509,7 @@ export class GlAccountingService {
     const bal = await this.getAccountBalance(
       {
         glAccountId: account.id,
-        companyId: params.companyId,
+        ...(params.acrossAllCompanies ? {} : { companyId: params.companyId }),
         currencyCode: params.currencyCode,
       },
       tx,
@@ -791,6 +794,7 @@ export class GlAccountingService {
             currencyCode: item.currencyCode,
             requiredAmount: item.netCredit,
             extraAvailableBalance: extraFallback,
+            acrossAllCompanies: Boolean(input.checkCashGlAcrossCompanies),
           },
           input.tx,
         );

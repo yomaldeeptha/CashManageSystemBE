@@ -466,6 +466,7 @@ export class CashDepositService {
     query?: {
       currency?: string;
       companyId?: number;
+      companyOnly?: boolean;
       floatAccountId?: number;
       cashierLevel?: string;
       cashierId?: number;
@@ -480,16 +481,17 @@ export class CashDepositService {
     const isMain = String(query?.cashierLevel || '').toLowerCase().includes('main');
 
     // When a specific cashier is identified OR when computing Main Cashier level balance,
-    // compute exact live balance across prior settlements, assigned floats, collections/receipts,
-    // and payments via getSettlementAutoLoad.
+    // compute exact live balance across ALL companies (prior settlements, assigned floats,
+    // collections/receipts, and payments) via getSettlementAutoLoad.
     const hasCashierTarget = Boolean(
       (query?.cashierId && Number.isFinite(query.cashierId)) ||
       (query?.cashierName && query.cashierName.trim()),
     );
+    const restrictToSingleCompany = Boolean(query?.companyOnly && query?.companyId);
     if (hasCashierTarget || isMain) {
       const todayIso = formatIsoDate(new Date()) || undefined;
       let auto = await this.getSettlementAutoLoad(user, {
-        companyId: query?.companyId,
+        ...(restrictToSingleCompany ? { companyId: query?.companyId, companyOnly: true } : {}),
         fromCashierId: hasCashierTarget ? query?.cashierId : undefined,
         fromCashier: hasCashierTarget ? query?.cashierName?.trim() : undefined,
         fromDate: todayIso,
@@ -499,13 +501,13 @@ export class CashDepositService {
       });
 
       // For Main Cashier Payments: if the targeted user (e.g. an Admin or unlinked employee)
-      // has zero personal rows/balance, fall back to the company-scoped Main Cashier vault balance
-      // (Main Cash Collection Receipts + Main Floats - Main Cashier Payments - Main Settlements).
+      // has zero personal rows/balance, fall back to the consolidated Main Cashier vault balance
+      // across all companies (Main Cash Collection Receipts + Main Floats - Main Cashier Payments - Main Settlements).
       if (isMain && hasCashierTarget) {
         const hasAnyPositiveRow = (auto.rows || []).some((r) => toDecimal(r.closingBalance).gt(0));
         if (!hasAnyPositiveRow) {
           const vaultAuto = await this.getSettlementAutoLoad(user, {
-            companyId: query?.companyId,
+            ...(restrictToSingleCompany ? { companyId: query?.companyId, companyOnly: true } : {}),
             fromDate: todayIso,
             toDate: todayIso,
             cashierLevel: 'Main Cashier',
@@ -550,7 +552,7 @@ export class CashDepositService {
       const totalBase = toDecimal(auto.totalClosingBase ?? 0);
       const totalLocal = toDecimal(auto.totalClosingLocal ?? roundMoney(totalBase.times(baseToLocalRate)));
 
-      // Attach live Standard Accounting GL Balance for the relevant Cash GL account
+      // Attach live Standard Accounting GL Balance for the relevant Cash GL account (summed across all companies by default)
       let glSummary: {
         glAccountId: number;
         glAccountCode: string;
@@ -558,17 +560,17 @@ export class CashDepositService {
         glBalanceInCurrency: number;
         glBalanceBase: number;
       } | null = null;
-      if (this.glAccounting && query?.companyId) {
+      if (this.glAccounting) {
         try {
           const employeeGlAccountId = await this.resolveEmployeeGlAccountId(this.prisma, auto.fromCashierId);
           const glAcc = await this.glAccounting.resolveGlAccount({
-            companyId: query.companyId,
+            companyId: query?.companyId ?? null,
             explicitGlAccountId: employeeGlAccountId ?? explicitFloatGlAccountId,
             mappingKey: isMain ? GL_MAPPING_KEYS.MAIN_CASHIER_CASH : GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
           });
           const glBal = await this.glAccounting.getAccountBalance({
             glAccountId: glAcc.id,
-            companyId: query.companyId,
+            ...(restrictToSingleCompany ? { companyId: query?.companyId } : {}),
             currencyCode: requestedCurrency,
           });
           glSummary = {
@@ -2282,6 +2284,7 @@ export class CashDepositService {
           memo: `Assistant Cashier Payment ${payment.paymentVoucherNo} — ${payment.vendorName} (${payment.cashAdvanceType})`,
           userId: user.id,
           enforceCashGlBalance: true,
+          checkCashGlAcrossCompanies: true,
           openingFallbackByGlCurrency: openingMap,
           lines: [
             {
@@ -2633,6 +2636,7 @@ export class CashDepositService {
             memo: `Updated Assistant Cashier Payment ${saved.paymentVoucherNo} — ${saved.vendorName}`,
             userId: user.id,
             enforceCashGlBalance: true,
+            checkCashGlAcrossCompanies: true,
             lines: [
               {
                 glAccountId: targetOutletGlId ?? undefined,
@@ -2910,6 +2914,7 @@ export class CashDepositService {
     user: AuthenticatedUser,
     query?: {
       companyId?: number;
+      companyOnly?: boolean;
       fromCashierId?: number;
       fromCashier?: string;
       fromDate?: string;
@@ -2918,7 +2923,8 @@ export class CashDepositService {
       companyWideMainVault?: boolean;
     },
   ) {
-    const scope = await getEffectiveScope(this.prisma, user);
+    const restrictToSingleCompany = Boolean(query?.companyOnly && query?.companyId);
+    const scope = restrictToSingleCompany ? await getEffectiveScope(this.prisma, user) : null;
     const fromDate = parseDateOnly(query?.fromDate);
     const toDate = parseDateOnly(query?.toDate || query?.fromDate);
     if (toDate.getTime() < fromDate.getTime()) {
@@ -3068,7 +3074,7 @@ export class CashDepositService {
         : [];
 
     const filteredAssignedFloats = assignedFloats.filter((f) => {
-      if (query?.companyId && f.outlet?.branch?.companyId) {
+      if (restrictToSingleCompany && query?.companyId && f.outlet?.branch?.companyId) {
         return f.outlet.branch.companyId === Number(query.companyId);
       }
       return true;
@@ -3130,12 +3136,14 @@ export class CashDepositService {
           status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
           OR: settlementCashierOr,
         };
-        applyEntityScopeToWhere(
-          settlementWhere as Record<string, unknown>,
-          scope,
-          { companyId: query?.companyId },
-          { includeOutlet: true },
-        );
+        if (restrictToSingleCompany && scope) {
+          applyEntityScopeToWhere(
+            settlementWhere as Record<string, unknown>,
+            scope,
+            { companyId: query?.companyId },
+            { includeOutlet: true, allowNullOutlet: true },
+          );
+        }
         const settlements = await this.prisma.cashierSettlement.findMany({
           where: settlementWhere,
           include: { lines: { include: { currency: true } } },
@@ -3172,12 +3180,14 @@ export class CashDepositService {
         collectionDate: { lte: toDate },
         status: { notIn: ['Draft', 'Rejected', 'Cancelled', 'Reversed'] },
       };
-      applyEntityScopeToWhere(
-        depositWhere as Record<string, unknown>,
-        scope,
-        { companyId: query?.companyId },
-        { includeOutlet: true },
-      );
+      if (restrictToSingleCompany && scope) {
+        applyEntityScopeToWhere(
+          depositWhere as Record<string, unknown>,
+          scope,
+          { companyId: query?.companyId },
+          { includeOutlet: true },
+        );
+      }
       if (resolvedEmployee) {
         depositWhere.cashierId = resolvedEmployee.id;
       } else if (matchedUserIds.length > 0) {
@@ -3238,12 +3248,14 @@ export class CashDepositService {
           approvalStatus: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
           OR: paymentCashierOr,
         };
-        applyEntityScopeToWhere(
-          payWhere as Record<string, unknown>,
-          scope,
-          { companyId: query?.companyId },
-          { includeOutlet: true },
-        );
+        if (restrictToSingleCompany && scope) {
+          applyEntityScopeToWhere(
+            payWhere as Record<string, unknown>,
+            scope,
+            { companyId: query?.companyId },
+            { includeOutlet: true, allowNullOutlet: true },
+          );
+        }
 
         const payments = await this.prisma.cashierPayment.findMany({
           where: payWhere,
@@ -3304,12 +3316,14 @@ export class CashDepositService {
           status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
           ...(mainSetOr.length > 0 ? { OR: mainSetOr } : {}),
         };
-        applyEntityScopeToWhere(
-          mainSetWhere as Record<string, unknown>,
-          scope,
-          { companyId: query?.companyId },
-          { includeOutlet: true },
-        );
+        if (restrictToSingleCompany && scope) {
+          applyEntityScopeToWhere(
+            mainSetWhere as Record<string, unknown>,
+            scope,
+            { companyId: query?.companyId },
+            { includeOutlet: true, allowNullOutlet: true },
+          );
+        }
         const mainSettlements = await this.prisma.mainCashierSettlement.findMany({
           where: mainSetWhere,
           include: { lines: { include: { currency: true } } },
@@ -3346,12 +3360,14 @@ export class CashDepositService {
         receiptDate: { lte: toDate },
         postedStatus: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
       };
-      applyEntityScopeToWhere(
-        receiptWhere as Record<string, unknown>,
-        scope,
-        { companyId: query?.companyId },
-        { includeOutlet: true },
-      );
+      if (restrictToSingleCompany && scope) {
+        applyEntityScopeToWhere(
+          receiptWhere as Record<string, unknown>,
+          scope,
+          { companyId: query?.companyId },
+          { includeOutlet: true, allowNullOutlet: true },
+        );
+      }
       if (!companyWideMain) {
         const receiptCashierOr: Prisma.CashCollectionReceiptWhereInput[] = [];
         if (matchedUserIds.length > 0) {
@@ -3405,22 +3421,28 @@ export class CashDepositService {
       const mainPayWhere: Prisma.MainCashierPaymentWhereInput = {
         approvalStatus: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
       };
-      applyEntityScopeToWhere(
-        mainPayWhere as Record<string, unknown>,
-        scope,
-        { companyId: query?.companyId },
-        { includeOutlet: true },
-      );
+      if (restrictToSingleCompany && scope) {
+        applyEntityScopeToWhere(
+          mainPayWhere as Record<string, unknown>,
+          scope,
+          { companyId: query?.companyId },
+          { includeOutlet: true, allowNullOutlet: true },
+        );
+      }
       if (!companyWideMain) {
         const mainPayOr: Prisma.MainCashierPaymentWhereInput[] = [];
         if (matchedUserIds.length > 0) {
           mainPayOr.push({ createdById: { in: matchedUserIds } });
         }
         if (resolvedEmployee) {
+          mainPayOr.push({ cashierId: resolvedEmployee.id });
+          mainPayOr.push({ cashierName: { equals: resolvedEmployee.name, mode: 'insensitive' } });
           mainPayOr.push({ floatAccount: { assignedEmployeeId: resolvedEmployee.id } });
           // Include central Main Cashier payments drawn on unassigned Main Cashier float accounts
           mainPayOr.push({ floatAccountId: null });
           mainPayOr.push({ floatAccount: { assignedEmployeeId: null } });
+        } else if (resolvedCashierName) {
+          mainPayOr.push({ cashierName: { equals: resolvedCashierName, mode: 'insensitive' } });
         }
         if (mainPayOr.length > 0) {
           mainPayWhere.OR = mainPayOr;
@@ -3805,6 +3827,7 @@ export class CashDepositService {
             memo: `Cashier Settlement ${settlement.docNo} (${dto.fromCashier} -> ${dto.toCashier})`,
             userId: user.id,
             enforceCashGlBalance: true,
+            checkCashGlAcrossCompanies: true,
             lines: glLines,
             tx,
           });
@@ -4225,6 +4248,7 @@ export class CashDepositService {
             memo: `Main Cash Collection Receipt ${receipt.receiptVoucherNo}${resolvedSettlement ? ` (Settlement ${resolvedSettlement.docNo})` : ''}`,
             userId: user.id,
             enforceCashGlBalance: isLinkedSettlement,
+            checkCashGlAcrossCompanies: true,
             lines: glLines,
             tx,
           });
@@ -4682,6 +4706,7 @@ export class CashDepositService {
               memo: `Updated Main Cashier Payment ${updated.paymentVoucherNo} — ${updated.vendorName}`,
               userId: user.id,
               enforceCashGlBalance: true,
+              checkCashGlAcrossCompanies: true,
               lines: [
                 {
                   glAccountId: targetOutletGlId ?? undefined,
@@ -4856,6 +4881,7 @@ export class CashDepositService {
           memo: `Main Cashier Payment ${created.paymentVoucherNo} — ${created.vendorName} (${created.cashAdvanceType})`,
           userId: user.id,
           enforceCashGlBalance: true,
+          checkCashGlAcrossCompanies: true,
           openingFallbackByGlCurrency: openingMap,
           lines: [
             {
@@ -5268,6 +5294,7 @@ export class CashDepositService {
             memo: `Main Cashier Settlement ${docNo} (${dto.fromCashier} -> ${dto.toBank})`,
             userId: user.id,
             enforceCashGlBalance: true,
+            checkCashGlAcrossCompanies: true,
             lines: glLines,
             tx,
           });
