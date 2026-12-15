@@ -416,13 +416,16 @@ export class MasterDataService {
       case 'bankAccount':
       case 'bankAccounts': {
         const list = await this.prisma.bankAccount.findMany({
-          include: { bank: true, currency: true, glAccount: true },
+          include: { bank: true, currency: true, outlet: true, glAccount: true },
           orderBy: { id: 'asc' },
         });
         rows = list.map((a) => ({
           id: a.id,
           bankId: a.bankId,
+          bankName: a.bank?.name || '',
           currencyId: a.currencyId,
+          outletId: a.outletId,
+          outlet: a.outlet?.name || '',
           glAccountId: a.glAccountId,
           glAccountCode: a.glAccount ? `${a.glAccount.code} - ${a.glAccount.name}` : '',
           accountNo: a.accountNo,
@@ -1053,10 +1056,15 @@ export class MasterDataService {
           break;
         case 'bankAccount': {
           const currencyId = await this.resolveCurrencyId(payload.currencyId || payload.currency);
+          const parsedBankOutletId =
+            payload.outletId !== undefined && payload.outletId !== '' && payload.outletId !== null
+              ? this.num(payload.outletId)
+              : null;
           created = await tx.bankAccount.create({
             data: {
               bankId: this.num(payload.bankId, 1),
               currencyId,
+              outletId: parsedBankOutletId,
               glAccountId: payload.glAccountId ? this.num(payload.glAccountId) : null,
               accountNo: this.str(payload.accountNo),
               name: this.str(payload.name),
@@ -1771,6 +1779,14 @@ export class MasterDataService {
             data: {
               ...(payload.bankId !== undefined ? { bankId: this.num(payload.bankId) } : {}),
               ...(bankAccCurrencyId !== undefined ? { currencyId: bankAccCurrencyId } : {}),
+              ...(payload.outletId !== undefined
+                ? {
+                  outletId:
+                    payload.outletId === '' || payload.outletId === null
+                      ? null
+                      : this.num(payload.outletId),
+                }
+                : {}),
               ...(payload.glAccountId !== undefined
                 ? {
                   glAccountId:

@@ -1,5 +1,6 @@
 import {
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -594,11 +595,24 @@ export class CreateOutletBankDepositDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
+  fromBankAccountId?: number;
+
+  @IsOptional()
+  @IsString()
+  fromBankAccountName?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
   bankAccountId?: number;
 
   @IsOptional()
   @IsString()
   depositAccount?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  useOutletWiseBank?: boolean;
 
   @IsIn(['bank', 'carry_forward'])
   processFlowDecision!: 'bank' | 'carry_forward';

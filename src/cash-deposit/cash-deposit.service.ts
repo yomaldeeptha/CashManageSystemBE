@@ -5331,32 +5331,93 @@ export class CashDepositService {
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+    const SETTLEABLE_STATUSES = ['Submitted', 'Approved', 'Handover Verified'];
+
     const where: Prisma.CashDepositWhereInput = {
-      status: 'Approved',
+      status: { in: SETTLEABLE_STATUSES },
     };
-    applyEntityScopeToWhere(
-      where as Record<string, unknown>,
-      scope,
-      { companyId: query?.companyId, outletId: query?.outletId },
-      { includeBranch: true, includeOutlet: true },
-    );
+
+    // Respect user scope without artificially hiding collections from other outlets when unrestricted
+    if (!scope.unrestricted) {
+      if (query?.companyId) {
+        if (!scope.companyIds.includes(Number(query.companyId))) {
+          throw new ForbiddenException('You do not have access to the requested company.');
+        }
+        where.companyId = Number(query.companyId);
+      } else if (scope.companyIds.length > 0) {
+        where.companyId = { in: scope.companyIds };
+      }
+      if (scope.outletIds.length > 0) {
+        where.OR = [
+          { outletId: { in: scope.outletIds } },
+          { fromOutletId: { in: scope.outletIds } },
+        ];
+      }
+    } else if (query?.companyId) {
+      where.companyId = Number(query.companyId);
+    }
+
+    if (query?.outletId && query.outletId !== 'all') {
+      const targetOutletId = Number(query.outletId);
+      if (Number.isInteger(targetOutletId) && targetOutletId > 0) {
+        if (!scope.unrestricted && scope.outletIds.length > 0 && !scope.outletIds.includes(targetOutletId)) {
+          throw new ForbiddenException('You do not have access to the requested outlet.');
+        }
+        where.AND = [
+          {
+            OR: [{ outletId: targetOutletId }, { fromOutletId: targetOutletId }],
+          },
+        ];
+      }
+    }
+
     if (query?.fromDate || query?.toDate) {
       where.collectionDate = {};
       if (query.fromDate) where.collectionDate.gte = parseDateOnly(query.fromDate);
       if (query.toDate) where.collectionDate.lte = parseDateOnly(query.toDate);
     }
 
-    const deposits = await this.prisma.cashDeposit.findMany({
-      where,
-      include: {
-        outlet: true,
-        cashier: true,
-        bankDepositItems: {
-          where: { bankDeposit: { status: { notIn: ['Draft', 'Rejected', 'Cancelled'] } } },
+    const [deposits, outletBanks] = await Promise.all([
+      this.prisma.cashDeposit.findMany({
+        where,
+        include: {
+          company: true,
+          outlet: true,
+          fromOutlet: true,
+          cashier: true,
+          cashCollector: true,
+          currencies: { include: { currency: true } },
+          bankDepositItems: {
+            where: { bankDeposit: { status: { notIn: ['Draft', 'Rejected', 'Cancelled'] } } },
+          },
         },
-      },
-      orderBy: [{ collectionDate: 'asc' }, { id: 'asc' }],
-    });
+        orderBy: [{ collectionDate: 'desc' }, { id: 'desc' }],
+      }),
+      typeof this.prisma.bankAccount?.findMany === 'function'
+        ? this.prisma.bankAccount.findMany({
+          where: { isActive: true, outletId: { not: null } },
+          include: { glAccount: true, bank: true },
+          orderBy: { id: 'asc' },
+        })
+        : Promise.resolve([]),
+    ]);
+
+    const outletBankByOutletId = new Map<
+      number,
+      { id: number; name: string; accountNo: string; glAccountId: number | null; glCode: string; glName: string }
+    >();
+    for (const ba of outletBanks) {
+      if (ba.outletId && !outletBankByOutletId.has(ba.outletId)) {
+        outletBankByOutletId.set(ba.outletId, {
+          id: ba.id,
+          name: ba.name,
+          accountNo: ba.accountNo,
+          glAccountId: ba.glAccountId ?? null,
+          glCode: ba.glAccount?.code || '',
+          glName: ba.glAccount?.name || '',
+        });
+      }
+    }
 
     return deposits
       .map((d) => {
@@ -5366,16 +5427,35 @@ export class CashDepositService {
           0,
         );
         const remainingBalance = Math.max(0, toNumber(collectionAmount - previouslySettled));
+        const sourceOutletId = d.fromOutletId ?? d.outletId;
+        const sourceOutletName = d.fromOutlet?.name || d.outlet.name;
+        const matchedBank = outletBankByOutletId.get(sourceOutletId) || outletBankByOutletId.get(d.outletId) || null;
         return {
           id: d.id,
           cashDepositId: d.id,
           docNo: d.docNo,
           collectionDate: formatIsoDate(d.collectionDate),
+          companyId: d.companyId,
+          company: d.company?.name || '',
           outletId: d.outletId,
           outlet: d.outlet.name,
+          fromOutletId: d.fromOutletId ?? null,
+          fromOutlet: d.fromOutlet?.name || '',
+          sourceOutletId,
+          sourceOutlet: sourceOutletName,
           cashier: d.cashier.name,
+          submittedCashier: d.cashCollector?.name || '',
           envelopeNo: d.envelopeNo,
           currency: d.baseCurrencyCode || baseInfo.code,
+          currencies: (d.currencies || []).map((c) => ({
+            currency: c.currency.code,
+            amount: toNumber(c.amount),
+            baseAmount: toNumber(c.baseAmount),
+          })),
+          outletBankAccountId: matchedBank?.id ?? null,
+          outletBankAccountName: matchedBank?.name || '',
+          outletBankGlCode: matchedBank?.glCode || '',
+          outletBankGlName: matchedBank?.glName || '',
           collectionAmount,
           previouslySettled: toNumber(previouslySettled),
           remainingBalance,
@@ -5403,12 +5483,25 @@ export class CashDepositService {
         { docNo: { contains: query.search, mode: 'insensitive' } },
         { depositBankRefNo: { contains: query.search, mode: 'insensitive' } },
         { depositAccountName: { contains: query.search, mode: 'insensitive' } },
+        { fromBankAccountName: { contains: query.search, mode: 'insensitive' } },
       ];
     }
 
     const rows = await this.prisma.outletBankDeposit.findMany({
       where,
-      include: { company: true, branch: true, outlet: true, currency: true, collectionItems: true },
+      include: {
+        company: true,
+        branch: true,
+        outlet: true,
+        currency: true,
+        fromBankAccount: true,
+        bankAccount: { include: { outlet: true, glAccount: true } },
+        collectionItems: {
+          include: {
+            cashDeposit: { include: { fromOutlet: true, outlet: true } },
+          },
+        },
+      },
       orderBy: [{ depositDate: 'desc' }, { id: 'desc' }],
     });
 
@@ -5435,7 +5528,15 @@ export class CashDepositService {
         outlet: d.outlet?.name || '',
         depositBankRefNo: d.depositBankRefNo,
         currency: d.currency.code,
+        fromBankAccountId: d.fromBankAccountId ?? null,
+        fromBankAccountName: d.fromBankAccountName || d.fromBankAccount?.name || '',
+        bankAccountId: d.bankAccountId ?? null,
+        toBankAccountId: d.bankAccountId ?? null,
         depositAccount: d.depositAccountName,
+        toBankAccountName: d.depositAccountName,
+        toBankOutlet: d.bankAccount?.outlet?.name || '',
+        toBankGlCode: d.bankAccount?.glAccount?.code || '',
+        useOutletWiseBank: Boolean(d.useOutletWiseBank),
         processFlowDecision: d.processFlowDecision,
         totalCollectionAmount: toNumber(d.totalCollectionAmount),
         settledAmount: toNumber(d.settledAmount),
@@ -5447,8 +5548,11 @@ export class CashDepositService {
         approvalStageName: meta?.approvalStageName ?? null,
         remark: d.remark || '',
         collectionDocs: d.collectionItems.map((i) => ({
+          cashDepositId: i.cashDepositId,
           docNo: i.collectionDocNo,
           date: formatIsoDate(i.collectionDate),
+          outlet: i.cashDeposit?.outlet?.name || d.outlet?.name || '',
+          fromOutlet: i.cashDeposit?.fromOutlet?.name || '',
           collectionAmount: toNumber(i.collectionAmount),
           settledAmount: toNumber(i.settledAmount),
           balance: toNumber(i.balance),
@@ -5463,8 +5567,10 @@ export class CashDepositService {
       branchId: dto.branchId,
       outletId: dto.outletId,
     });
+    const userScope = await getEffectiveScope(this.prisma, user);
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
     const cur = await this.getCurrencyByCode(dto.currency || baseInfo.code);
+    const SETTLEABLE_STATUSES = ['Submitted', 'Approved', 'Handover Verified'];
 
     const requestedIds =
       dto.items && dto.items.length > 0
@@ -5478,16 +5584,28 @@ export class CashDepositService {
       }
     }
 
+    const linkedWhere: Prisma.CashDepositWhereInput = {
+      id: { in: requestedIds },
+    };
+    if (!userScope.unrestricted) {
+      if (userScope.companyIds.length > 0) {
+        linkedWhere.companyId = { in: userScope.companyIds };
+      }
+      if (userScope.outletIds.length > 0) {
+        linkedWhere.OR = [
+          { outletId: { in: userScope.outletIds } },
+          { fromOutletId: { in: userScope.outletIds } },
+        ];
+      }
+    }
+
     const linkedDeposits =
       requestedIds.length > 0
         ? await this.prisma.cashDeposit.findMany({
-          where: {
-            id: { in: requestedIds },
-            companyId: scope.companyId,
-            branchId: scope.branchId,
-            ...(scope.outletId ? { outletId: scope.outletId } : {}),
-          },
+          where: linkedWhere,
           include: {
+            outlet: true,
+            fromOutlet: true,
             bankDepositItems: {
               where: { bankDeposit: { status: { notIn: ['Draft', 'Rejected', 'Cancelled'] } } },
             },
@@ -5501,10 +5619,10 @@ export class CashDepositService {
           'One or more selected Cash Deposit slips were not found in your authorized entity scope.',
         );
       }
-      const unapproved = linkedDeposits.filter((d) => d.status !== 'Approved');
+      const unapproved = linkedDeposits.filter((d) => !SETTLEABLE_STATUSES.includes(d.status));
       if (unapproved.length > 0) {
         throw new BadRequestException(
-          `Only Approved Cash Deposits may be deposited to bank. Invalid slips: ${unapproved.map((d) => `${d.docNo} (${d.status})`).join(', ')}.`,
+          `Only Submitted or Approved Cash Deposits may be settled to bank. Invalid slips: ${unapproved.map((d) => `${d.docNo} (${d.status})`).join(', ')}.`,
         );
       }
     }
@@ -5566,40 +5684,97 @@ export class CashDepositService {
 
     const isDraft = dto.status === 'Draft';
     const isBank = dto.processFlowDecision === 'bank';
+    const useOutletWiseBank = Boolean(dto.useOutletWiseBank && isBank);
+
+    if (
+      isBank &&
+      !useOutletWiseBank &&
+      dto.fromBankAccountId &&
+      dto.bankAccountId &&
+      Number(dto.fromBankAccountId) === Number(dto.bankAccountId)
+    ) {
+      throw new BadRequestException(
+        'From Bank Account and To Bank Account cannot be the same bank account.',
+      );
+    }
+
     const bankRefNo =
       (dto.depositBankRefNo || '').trim() ||
       (isDraft ? `DRF-${Date.now().toString().slice(-6)}` : isBank ? '' : `CF-${Date.now().toString().slice(-6)}`);
     if (!isDraft && isBank && !bankRefNo) {
       throw new BadRequestException('Bank deposit slip reference number is required for Bank Deposit.');
     }
+
+    const [resolvedFromBank, resolvedToBank] = await Promise.all([
+      isBank && dto.fromBankAccountId && typeof this.prisma.bankAccount?.findUnique === 'function'
+        ? this.prisma.bankAccount.findUnique({
+          where: { id: dto.fromBankAccountId },
+          include: { glAccount: true, outlet: true },
+        })
+        : Promise.resolve(null),
+      isBank && dto.bankAccountId && typeof this.prisma.bankAccount?.findUnique === 'function'
+        ? this.prisma.bankAccount.findUnique({
+          where: { id: dto.bankAccountId },
+          include: { glAccount: true, outlet: true },
+        })
+        : isBank && dto.depositAccount && typeof this.prisma.bankAccount?.findFirst === 'function'
+          ? this.prisma.bankAccount.findFirst({
+            where: { name: { equals: dto.depositAccount, mode: 'insensitive' }, isActive: true },
+            include: { glAccount: true, outlet: true },
+          })
+          : Promise.resolve(null),
+    ]);
+
+    if (isBank && dto.fromBankAccountId && typeof this.prisma.bankAccount?.findUnique === 'function' && !resolvedFromBank) {
+      throw new BadRequestException(`From Bank Account #${dto.fromBankAccountId} not found.`);
+    }
+    if (isBank && dto.bankAccountId && typeof this.prisma.bankAccount?.findUnique === 'function' && !resolvedToBank) {
+      throw new BadRequestException(`To Bank Account #${dto.bankAccountId} not found.`);
+    }
+
+    const fromBankAccountName = isBank
+      ? resolvedFromBank?.name || dto.fromBankAccountName || 'Deposit Control Clearing A/C (1030)'
+      : null;
+
     const depositAccountName = isBank
-      ? dto.depositAccount || 'Corporate General Bank Account'
+      ? useOutletWiseBank
+        ? 'Outlet-Wise Bank Accounts (Auto-Routed)'
+        : resolvedToBank?.name || dto.depositAccount || 'Corporate General Bank Account'
       : 'Carried Forward Next Day Vault Float';
+
     const status = isDraft ? 'Draft' : isBank ? 'Completed Deposit' : 'Carried Forward Opening';
 
     const glAccounting = isBank
       ? [
         {
-          account: 'Common Bank Clearing Account #1015-00',
-          type: 'Credit (-)',
-          amount: toNumber(totalAmount),
-        },
-        {
-          account: `${depositAccountName} #1020-01`,
+          account: resolvedToBank?.glAccount
+            ? `${resolvedToBank.glAccount.code} - ${resolvedToBank.glAccount.name}`
+            : depositAccountName,
           type: 'Debit (+)',
           amount: toNumber(totalAmount),
+          currency: cur.code,
+        },
+        {
+          account: resolvedFromBank?.glAccount
+            ? `${resolvedFromBank.glAccount.code} - ${resolvedFromBank.glAccount.name}`
+            : fromBankAccountName || '1030 - Deposit Control Clearing A/C',
+          type: 'Credit (-)',
+          amount: toNumber(totalAmount),
+          currency: cur.code,
         },
       ]
       : [
         {
-          account: 'Outlet Daily Cash Collection #1010-01',
-          type: 'Credit (-)',
-          amount: toNumber(totalAmount),
-        },
-        {
-          account: 'Next Day Opening Vault Float #1010-02',
+          account: '1018 - Carried Forward Vault Float A/C',
           type: 'Debit (+)',
           amount: toNumber(totalAmount),
+          currency: cur.code,
+        },
+        {
+          account: 'ASAC - Assistant Cashier Cash A/C',
+          type: 'Credit (-)',
+          amount: toNumber(totalAmount),
+          currency: cur.code,
         },
       ];
 
@@ -5651,8 +5826,11 @@ export class CashDepositService {
           outletId: scope.outletId,
           depositBankRefNo: bankRefNo,
           currencyId: cur.id,
-          bankAccountId: dto.bankAccountId || null,
+          fromBankAccountId: resolvedFromBank?.id ?? dto.fromBankAccountId ?? null,
+          fromBankAccountName,
+          bankAccountId: resolvedToBank?.id ?? dto.bankAccountId ?? null,
           depositAccountName,
+          useOutletWiseBank,
           processFlowDecision: dto.processFlowDecision,
           totalCollectionAmount: toPrismaDecimal(totalCollectionAmt),
           settledAmount: toPrismaDecimal(totalSettledAmt),
@@ -5735,7 +5913,7 @@ export class CashDepositService {
           const postedResult = await tx.cashDeposit.updateMany({
             where: {
               id: { in: fullySettledIds },
-              status: 'Approved',
+              status: { in: SETTLEABLE_STATUSES },
             },
             data: { status: 'Posted', updateUserId: user.id },
           });
@@ -5763,15 +5941,140 @@ export class CashDepositService {
       }
 
       // Standard Accounting Double-Entry GL Posting for Bank Deposit or Carry Forward (skip Draft)
+      // Bank Mode:
+      // - Dr To Bank GL (selected To Bank GL, or each outlet's Outlet-Wise Bank Account GL when useOutletWiseBank=true)
+      // - Cr From Bank GL (when bank-to-bank transfer) OR Deposit Control Clearing (1030)
       if (!isDraft && this.glAccounting) {
-        const [bankAccRec, carryCashierGlId] = await Promise.all([
-          dto.bankAccountId && tx.bankAccount?.findUnique
-            ? tx.bankAccount.findUnique({ where: { id: dto.bankAccountId } })
-            : Promise.resolve(null),
-          !isBank
-            ? this.resolveEmployeeGlAccountId(tx, user.employeeId)
-            : Promise.resolve(null),
-        ]);
+        const carryCashierGlId = !isBank
+          ? await this.resolveEmployeeGlAccountId(tx, user.employeeId)
+          : null;
+
+        let glLines: Array<{
+          glAccountId?: number | null;
+          mappingKey?: GlMappingKey;
+          currencyCode: string;
+          debitAmount?: Decimal;
+          creditAmount?: Decimal;
+          outletId?: number | null;
+          bankAccountId?: number | null;
+          description: string;
+        }> = [];
+
+        if (isBank) {
+          const creditSourceLine = (amt: Decimal, desc: string, outletTag?: number | null) => ({
+            glAccountId: resolvedFromBank?.glAccountId ?? null,
+            mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+            currencyCode: cur.code,
+            creditAmount: amt,
+            outletId: outletTag ?? scope.outletId,
+            bankAccountId: resolvedFromBank?.id ?? null,
+            description: desc,
+          });
+
+          if (useOutletWiseBank && linkedDeposits.length > 0) {
+            const outletBanksList =
+              typeof tx.bankAccount?.findMany === 'function'
+                ? await tx.bankAccount.findMany({
+                  where: { isActive: true, outletId: { not: null } },
+                  include: { glAccount: true, outlet: true },
+                  orderBy: { id: 'asc' },
+                })
+                : [];
+            const bankByOutletId = new Map<number, (typeof outletBanksList)[number]>();
+            for (const ob of outletBanksList) {
+              if (ob.outletId && !bankByOutletId.has(ob.outletId)) {
+                bankByOutletId.set(ob.outletId, ob);
+              }
+            }
+
+            const groupedByOutlet = new Map<
+              number,
+              { outletId: number; outletName: string; amount: Decimal; docs: string[] }
+            >();
+            for (const ld of linkedDeposits) {
+              const remainingBefore = remainingByDepositId.get(ld.id) ?? toDecimal(ld.totalBaseAmount);
+              const setAmt = settledMap.has(ld.id) ? settledMap.get(ld.id)! : remainingBefore;
+              if (setAmt.lte(0)) continue;
+              const srcOutId = ld.fromOutletId ?? ld.outletId;
+              const srcOutName =
+                (ld as { fromOutlet?: { name: string } | null }).fromOutlet?.name ||
+                (ld as { outlet?: { name: string } | null }).outlet?.name ||
+                `Outlet #${srcOutId}`;
+              const bucket = groupedByOutlet.get(srcOutId) || {
+                outletId: srcOutId,
+                outletName: srcOutName,
+                amount: new Decimal(0),
+                docs: [],
+              };
+              bucket.amount = roundMoney(bucket.amount.plus(setAmt));
+              bucket.docs.push(ld.docNo);
+              groupedByOutlet.set(srcOutId, bucket);
+            }
+
+            for (const grp of groupedByOutlet.values()) {
+              const targetBank = bankByOutletId.get(grp.outletId) || resolvedToBank || null;
+              if (resolvedFromBank && targetBank && targetBank.id === resolvedFromBank.id) {
+                throw new BadRequestException(
+                  `Outlet "${grp.outletName}" resolves to the same Bank Account ("${targetBank.name}") as From Bank.`,
+                );
+              }
+              glLines.push({
+                glAccountId: targetBank?.glAccountId ?? null,
+                mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+                currencyCode: cur.code,
+                debitAmount: grp.amount,
+                outletId: grp.outletId,
+                bankAccountId: targetBank?.id ?? null,
+                description: `Outlet Bank Settlement → ${targetBank?.name || depositAccountName} (${grp.outletName}: ${grp.docs.join(', ')}, Ref: ${bankRefNo})`,
+              });
+              glLines.push(
+                creditSourceLine(
+                  grp.amount,
+                  resolvedFromBank
+                    ? `Bank Transfer Out from ${resolvedFromBank.name} for ${grp.outletName} (${bankDep.docNo})`
+                    : `Clear Deposit Control for ${grp.outletName} Bank Settlement (${bankDep.docNo})`,
+                  grp.outletId,
+                ),
+              );
+            }
+          } else {
+            glLines = [
+              {
+                glAccountId: resolvedToBank?.glAccountId ?? null,
+                mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+                currencyCode: cur.code,
+                debitAmount: totalAmount,
+                outletId: resolvedToBank?.outletId ?? scope.outletId,
+                bankAccountId: resolvedToBank?.id ?? dto.bankAccountId ?? null,
+                description: `Bank Deposit to ${depositAccountName} (Ref: ${bankRefNo})`,
+              },
+              creditSourceLine(
+                totalAmount,
+                resolvedFromBank
+                  ? `Bank Settlement Transfer Out from ${resolvedFromBank.name} (${bankDep.docNo})`
+                  : `Clear Deposit Control for Bank Settlement ${bankDep.docNo}`,
+                scope.outletId,
+              ),
+            ];
+          }
+        } else {
+          glLines = [
+            {
+              mappingKey: GL_MAPPING_KEYS.NEXT_DAY_VAULT_FLOAT,
+              currencyCode: cur.code,
+              debitAmount: totalAmount,
+              description: `Carry Forward Next Day Opening Vault (${bankDep.docNo})`,
+            },
+            {
+              glAccountId: carryCashierGlId ?? undefined,
+              mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+              currencyCode: cur.code,
+              creditAmount: totalAmount,
+              description: `Outlet Cash Carried Forward (${bankDep.docNo})`,
+            },
+          ];
+        }
+
         const postedJe = await this.glAccounting.postJournalEntry({
           postingDate: bankDep.depositDate,
           companyId: scope.companyId,
@@ -5780,42 +6083,10 @@ export class CashDepositService {
           sourceEntityType: 'outlet_bank_deposit',
           sourceEntityId: bankDep.id,
           sourceDocNo: bankDep.docNo,
-          memo: `${status} ${bankDep.docNo} (${depositAccountName})`,
+          memo: `${status} ${bankDep.docNo} (${fromBankAccountName ? `${fromBankAccountName} → ` : ''}${depositAccountName})`,
           userId: user.id,
           enforceCashGlBalance: !isBank,
-          lines: isBank
-            ? [
-              {
-                glAccountId: bankAccRec?.glAccountId ?? null,
-                mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
-                currencyCode: cur.code,
-                debitAmount: totalAmount,
-                bankAccountId: dto.bankAccountId ?? null,
-                description: `Bank Deposit to ${depositAccountName} (Ref: ${bankRefNo})`,
-              },
-              {
-                mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
-                currencyCode: cur.code,
-                creditAmount: totalAmount,
-                bankAccountId: dto.bankAccountId ?? null,
-                description: `Clear Deposit Control for Bank Settlement ${bankDep.docNo}`,
-              },
-            ]
-            : [
-              {
-                mappingKey: GL_MAPPING_KEYS.NEXT_DAY_VAULT_FLOAT,
-                currencyCode: cur.code,
-                debitAmount: totalAmount,
-                description: `Carry Forward Next Day Opening Vault (${bankDep.docNo})`,
-              },
-              {
-                glAccountId: carryCashierGlId ?? undefined,
-                mappingKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
-                currencyCode: cur.code,
-                creditAmount: totalAmount,
-                description: `Outlet Cash Carried Forward (${bankDep.docNo})`,
-              },
-            ],
+          lines: glLines,
           tx,
         });
         if (postedJe?.lines?.length) {
@@ -5824,6 +6095,7 @@ export class CashDepositService {
             data: {
               glAccounting: postedJe.lines.map((l) => ({
                 account: l.account,
+                code: l.code,
                 type: l.type,
                 amount: l.amount,
                 currency: l.currency,

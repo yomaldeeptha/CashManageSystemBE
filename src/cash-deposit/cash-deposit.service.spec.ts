@@ -226,7 +226,7 @@ describe('CashDepositService', () => {
     });
 
     expect(txMock.cashDeposit.updateMany).toHaveBeenCalledWith({
-      where: { id: { in: [10] }, status: 'Approved' },
+      where: { id: { in: [10] }, status: { in: ['Submitted', 'Approved', 'Handover Verified'] } },
       data: { status: 'Posted', updateUserId: outletCashier.id },
     });
     expect(txMock.bankReconciliation.create).toHaveBeenCalled();
@@ -3120,5 +3120,283 @@ describe('CashDepositService', () => {
     expect(mainPayLines[0].outletId).toBe(3);
     expect(mainPayLines[1].glAccountId).toBe(102); // Cr Main Cashier GL
     expect(mainPayLines[1].creditAmount.toNumber()).toBe(300);
+  });
+
+  it('TC-CC-16: loads all unsettled outlet cash collections and posts Bank-to-Bank & Outlet-Wise Bank GL entries', async () => {
+    const postJournalEntry = jest.fn().mockResolvedValue({
+      entry: { id: 88, entryNo: 'JE-2026-0088' },
+      lines: [
+        { account: '1041 - BML Airport T2', code: '1041', type: 'Debit (+)', amount: 400, currency: 'USD' },
+        { account: '1040 - Corporate Main Bank', code: '1040', type: 'Credit (-)', amount: 400, currency: 'USD' },
+      ],
+    });
+
+    const bankAccountsById: Record<number, any> = {
+      10: {
+        id: 10,
+        name: 'Corporate Common Bank',
+        accountNo: 'CORP-001',
+        outletId: null,
+        glAccountId: 400,
+        isActive: true,
+        glAccount: { id: 400, code: '1040', name: 'Corporate Common Bank GL' },
+        outlet: null,
+      },
+      11: {
+        id: 11,
+        name: 'Airport T2 Outlet Bank',
+        accountNo: 'AT2-001',
+        outletId: 2,
+        glAccountId: 401,
+        isActive: true,
+        glAccount: { id: 401, code: '1041', name: 'Airport T2 Bank GL' },
+        outlet: { id: 2, name: 'Airport T2' },
+      },
+      12: {
+        id: 12,
+        name: 'Hulhumale Outlet Bank',
+        accountNo: 'SUB-001',
+        outletId: 3,
+        glAccountId: 402,
+        isActive: true,
+        glAccount: { id: 402, code: '1042', name: 'Hulhumale Bank GL' },
+        outlet: { id: 3, name: 'Hulhumale' },
+      },
+    };
+
+    const unsettledDeposits = [
+      {
+        id: 101,
+        docNo: 'CCD-2026-0001',
+        collectionDate: new Date('2026-12-15T00:00:00Z'),
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        fromOutletId: 2,
+        envelopeNo: 'ENV-AT2',
+        baseCurrencyCode: 'USD',
+        totalBaseAmount: new Prisma.Decimal(400),
+        status: 'Submitted',
+        company: { name: 'Head Office' },
+        outlet: { id: 1, name: 'HO Outlet' },
+        fromOutlet: { id: 2, name: 'Airport T2' },
+        cashier: { name: 'Assistant Cashier' },
+        cashCollector: { name: 'AIRPT2 Cashier' },
+        currencies: [{ currency: { code: 'USD' }, amount: new Prisma.Decimal(400), baseAmount: new Prisma.Decimal(400) }],
+        bankDepositItems: [],
+      },
+      {
+        id: 102,
+        docNo: 'CCD-2026-0002',
+        collectionDate: new Date('2026-12-15T00:00:00Z'),
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        fromOutletId: 3,
+        envelopeNo: 'ENV-SUB',
+        baseCurrencyCode: 'USD',
+        totalBaseAmount: new Prisma.Decimal(600),
+        status: 'Approved',
+        company: { name: 'Head Office' },
+        outlet: { id: 1, name: 'HO Outlet' },
+        fromOutlet: { id: 3, name: 'Hulhumale' },
+        cashier: { name: 'Assistant Cashier' },
+        cashCollector: { name: 'SUB Cashier' },
+        currencies: [{ currency: { code: 'USD' }, amount: new Prisma.Decimal(600), baseAmount: new Prisma.Decimal(600) }],
+        bankDepositItems: [],
+      },
+    ];
+
+    const createdBankDep = {
+      id: 900,
+      docNo: 'BD-2026-0001',
+      docDate: new Date('2026-12-15T00:00:00Z'),
+      fromDate: new Date('2026-12-15T00:00:00Z'),
+      toDate: new Date('2026-12-15T00:00:00Z'),
+      depositDate: new Date('2026-12-15T00:00:00Z'),
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      depositBankRefNo: 'REF-100',
+      currencyId: 1,
+      fromBankAccountId: 10,
+      fromBankAccountName: 'Corporate Common Bank',
+      bankAccountId: 11,
+      depositAccountName: 'Airport T2 Outlet Bank',
+      useOutletWiseBank: false,
+      processFlowDecision: 'bank',
+      totalCollectionAmount: new Prisma.Decimal(1000),
+      settledAmount: new Prisma.Decimal(1000),
+      balance: new Prisma.Decimal(0),
+      glAccounting: [],
+      status: 'Completed Deposit',
+      remark: '',
+      company: { name: 'Head Office' },
+      branch: { name: 'HO Branch' },
+      outlet: { name: 'HO Outlet' },
+      currency: { code: 'USD' },
+      fromBankAccount: bankAccountsById[10],
+      bankAccount: bankAccountsById[11],
+      collectionItems: [],
+    };
+
+    const txMock = {
+      bankAccount: {
+        findUnique: jest.fn(async ({ where }: { where: { id: number } }) => bankAccountsById[where.id] ?? null),
+        findMany: jest.fn().mockResolvedValue([bankAccountsById[11], bankAccountsById[12]]),
+      },
+      outletBankDeposit: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn(async ({ data }: { data: any }) => ({ ...createdBankDep, ...data, id: 900 })),
+        update: jest.fn().mockResolvedValue(createdBankDep),
+      },
+      outletBankDepositItem: {
+        findMany: jest.fn().mockResolvedValue([]),
+        createMany: jest.fn().mockResolvedValue({ count: 2 }),
+      },
+      cashDeposit: {
+        updateMany: jest.fn(async ({ where }: { where: { id: { in: number[] } } }) => ({
+          count: where.id.in.length,
+        })),
+      },
+      bankReconciliation: { create: jest.fn().mockResolvedValue({ id: 1 }) },
+    };
+
+    const adminScopeMocks = makeScopeMocks();
+    const adminUser: AuthenticatedUser = {
+      ...outletCashier,
+      id: 1,
+      roleCode: 'ADM',
+      roleName: 'System Administrator',
+      companyIds: [],
+      branchIds: [],
+      outletIds: [],
+      departmentIds: [],
+    };
+    const prisma = {
+      ...adminScopeMocks,
+      userCompanyAccess: { findMany: jest.fn().mockResolvedValue([]) },
+      userBranchAccess: { findMany: jest.fn().mockResolvedValue([]) },
+      userOutletAccess: { findMany: jest.fn().mockResolvedValue([]) },
+      company: { findMany: jest.fn().mockResolvedValue([{ id: 1 }]), findUnique: jest.fn().mockResolvedValue({ id: 1 }) },
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]), findUnique: jest.fn().mockResolvedValue({ id: 1, companyId: 1 }) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }, { id: 2, branchId: 1 }, { id: 3, branchId: 1 }]), findUnique: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }) },
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 1, code: 'USD', symbol: '$' }) },
+      bankAccount: {
+        findUnique: txMock.bankAccount.findUnique,
+        findFirst: jest.fn().mockResolvedValue(null),
+        findMany: txMock.bankAccount.findMany,
+      },
+      cashDeposit: { findMany: jest.fn().mockResolvedValue(unsettledDeposits) },
+      outletBankDeposit: { findMany: jest.fn().mockResolvedValue([createdBankDep]) },
+      approvalInstance: { findMany: jest.fn().mockResolvedValue([]) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) => cb(txMock)),
+    } as unknown as PrismaService;
+
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'USD', symbol: '$' }),
+      convertToBase: jest.fn(async (amt: number | Decimal) => ({
+        baseCurrency: 'USD',
+        baseSymbol: '$',
+        rate: new Decimal(1),
+        baseAmount: new Decimal(amt),
+      })),
+    } as unknown as ExchangeRateResolverService;
+
+    const glAccounting = {
+      postJournalEntry,
+      reverseBySource: jest.fn().mockResolvedValue([]),
+      resolveGlAccount: jest.fn(),
+    } as unknown as GlAccountingService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('BD-2026-0001') } as unknown as NumberSeriesGeneratorService,
+      undefined,
+      glAccounting,
+    );
+
+    // 1. listUnsettledCollections loads BOTH Submitted & Approved collections across outlets with matched Outlet Banks
+    const unsettled = await service.listUnsettledCollections(adminUser, {});
+    expect(unsettled).toHaveLength(2);
+    expect(unsettled[0]).toMatchObject({
+      docNo: 'CCD-2026-0001',
+      sourceOutlet: 'Airport T2',
+      outletBankAccountId: 11,
+      outletBankAccountName: 'Airport T2 Outlet Bank',
+      outletBankGlCode: '1041',
+    });
+    expect(unsettled[1]).toMatchObject({
+      docNo: 'CCD-2026-0002',
+      sourceOutlet: 'Hulhumale',
+      outletBankAccountId: 12,
+      outletBankAccountName: 'Hulhumale Outlet Bank',
+      outletBankGlCode: '1042',
+    });
+
+    // 2. Blocks identical From Bank & To Bank
+    (prisma.cashDeposit.findMany as jest.Mock).mockResolvedValueOnce([unsettledDeposits[0]]);
+    await expect(
+      service.createBankDeposit(adminUser, {
+        docDate: '2026-12-15',
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        depositBankRefNo: 'REF-SAME',
+        fromBankAccountId: 10,
+        bankAccountId: 10,
+        processFlowDecision: 'bank',
+        cashDepositIds: [101],
+      }),
+    ).rejects.toThrow(/cannot be the same/i);
+
+    // 3. Bank-to-Bank specific To Bank: Dr To Bank GL (401) / Cr From Bank GL (400)
+    (prisma.cashDeposit.findMany as jest.Mock).mockResolvedValueOnce([unsettledDeposits[0]]);
+    await service.createBankDeposit(adminUser, {
+      docDate: '2026-12-15',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      depositBankRefNo: 'REF-B2B',
+      fromBankAccountId: 10,
+      bankAccountId: 11,
+      processFlowDecision: 'bank',
+      cashDepositIds: [101],
+    });
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    const b2bLines = postJournalEntry.mock.calls[0][0].lines;
+    expect(b2bLines[0].glAccountId).toBe(401); // Dr Airport T2 Bank GL
+    expect(b2bLines[0].debitAmount.toNumber()).toBe(400);
+    expect(b2bLines[1].glAccountId).toBe(400); // Cr Corporate Common Bank GL
+    expect(b2bLines[1].creditAmount.toNumber()).toBe(400);
+
+    // 4. Outlet-Wise Auto Routing: routes Airport T2 ($400 -> GL 401) and Hulhumale ($600 -> GL 402), Cr From Bank (GL 400)
+    postJournalEntry.mockClear();
+    (prisma.cashDeposit.findMany as jest.Mock).mockResolvedValueOnce(unsettledDeposits);
+    await service.createBankDeposit(adminUser, {
+      docDate: '2026-12-15',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      depositBankRefNo: 'REF-OUTLET-WISE',
+      fromBankAccountId: 10,
+      useOutletWiseBank: true,
+      processFlowDecision: 'bank',
+      cashDepositIds: [101, 102],
+    });
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    const owLines = postJournalEntry.mock.calls[0][0].lines;
+    expect(owLines).toHaveLength(4);
+    expect(owLines[0]).toMatchObject({ glAccountId: 401, outletId: 2, bankAccountId: 11 });
+    expect(owLines[0].debitAmount.toNumber()).toBe(400);
+    expect(owLines[1]).toMatchObject({ glAccountId: 400, bankAccountId: 10 });
+    expect(owLines[1].creditAmount.toNumber()).toBe(400);
+    expect(owLines[2]).toMatchObject({ glAccountId: 402, outletId: 3, bankAccountId: 12 });
+    expect(owLines[2].debitAmount.toNumber()).toBe(600);
+    expect(owLines[3]).toMatchObject({ glAccountId: 400, bankAccountId: 10 });
+    expect(owLines[3].creditAmount.toNumber()).toBe(600);
   });
 });

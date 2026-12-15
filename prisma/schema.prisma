@@ -123,6 +123,7 @@ model Outlet {
   glAccount              GlAccount?                @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
   employees              Employee[]
   floatAccounts          FloatAccount[]
+  bankAccounts           BankAccount[]
   paymentTerminals       PaymentTerminal[]
   userAccess             UserOutletAccess[]
   cashDeposits           CashDeposit[]             @relation("DepositOperatingOutlet")
@@ -427,6 +428,7 @@ model BankAccount {
   id             Int      @id @default(autoincrement())
   bankId         Int
   currencyId     Int
+  outletId       Int?
   accountNo      String   @unique @db.VarChar(100)
   name           String   @db.VarChar(150)
   branchLocation String?  @db.VarChar(150)
@@ -440,14 +442,17 @@ model BankAccount {
 
   bank                        Bank                         @relation(fields: [bankId], references: [id], onDelete: Restrict)
   currency                    Currency                     @relation(fields: [currencyId], references: [id], onDelete: Restrict)
+  outlet                      Outlet?                      @relation(fields: [outletId], references: [id], onDelete: SetNull)
   glAccount                   GlAccount?                   @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
   cashCollectionReceipts      CashCollectionReceipt[]
   mainCashierSettlements      MainCashierSettlement[]
-  outletBankDeposits          OutletBankDeposit[]
+  outletBankDeposits          OutletBankDeposit[]          @relation("OutletBankDepositToBank")
+  outletBankDepositsFrom      OutletBankDeposit[]          @relation("OutletBankDepositFromBank")
   cashierPayoutReimbursements CashierPayoutReimbursement[]
 
   @@index([bankId])
   @@index([currencyId])
+  @@index([outletId])
   @@index([glAccountId])
   @@index([createUserId])
   @@index([updateUserId])
@@ -2009,8 +2014,11 @@ model OutletBankDeposit {
   outletId              Int?
   depositBankRefNo      String   @db.VarChar(100)
   currencyId            Int
+  fromBankAccountId     Int?
+  fromBankAccountName   String?  @db.VarChar(200)
   bankAccountId         Int?
   depositAccountName    String   @db.VarChar(200)
+  useOutletWiseBank     Boolean  @default(false)
   processFlowDecision   String   @db.VarChar(30)
   totalCollectionAmount Decimal  @default(0) @db.Decimal(18, 4)
   settledAmount         Decimal  @default(0) @db.Decimal(18, 4)
@@ -2029,11 +2037,14 @@ model OutletBankDeposit {
   branch          Branch                  @relation(fields: [branchId], references: [id], onDelete: Restrict)
   outlet          Outlet?                 @relation(fields: [outletId], references: [id], onDelete: SetNull)
   currency        Currency                @relation(fields: [currencyId], references: [id], onDelete: Restrict)
-  bankAccount     BankAccount?            @relation(fields: [bankAccountId], references: [id], onDelete: SetNull)
+  fromBankAccount BankAccount?            @relation("OutletBankDepositFromBank", fields: [fromBankAccountId], references: [id], onDelete: SetNull)
+  bankAccount     BankAccount?            @relation("OutletBankDepositToBank", fields: [bankAccountId], references: [id], onDelete: SetNull)
   collectionItems OutletBankDepositItem[]
   reconciliations BankReconciliation[]
 
   @@index([companyId, branchId])
+  @@index([fromBankAccountId])
+  @@index([bankAccountId])
   @@index([depositDate])
   @@index([createUserId])
   @@index([updateUserId])
