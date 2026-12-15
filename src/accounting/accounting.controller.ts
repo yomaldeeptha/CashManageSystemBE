@@ -377,17 +377,4 @@ export class AccountingController {
   ) {
     return this.service.postOpeningBatch(user, id);
   }
-
-  // ==========================================================================
-  // 7. OPERATIONAL-TO-GL RECONCILIATION WORKSPACE
-  // ==========================================================================
-
-  @Get('reconciliation')
-  @ApiOperation({ summary: 'Compare operational cash/bank/advance subledgers to GL control accounts and inspect unposted/failed posting events' })
-  getReconciliation(
-    @CurrentUser() user: AuthenticatedUser,
-    @Query('companyId') companyId?: string,
-  ) {
-    return this.service.getReconciliation(user, companyId ? Number(companyId) : undefined);
-  }
 }
