@@ -279,4 +279,89 @@ describe('PettyCashService GL Accounting Integration (Spec §6.7–§6.12)', () 
     expect(arg.lines[1].mappingKey).toBe(GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT);
     expect(Number(arg.lines[1].creditAmount)).toBe(2500);
   });
+
+  it('does NOT post GL when Petty Cash Advance Payment or Petty Cash Return is Pending Approval', async () => {
+    const postJournalEntry = jest.fn();
+    const gl = { postJournalEntry } as unknown as GlAccountingService;
+    const pendingApprovals = {
+      initiateApproval: jest.fn().mockResolvedValue({ triggered: true, autoApproved: false, triggerSummary: 'Pending Approval' }),
+    } as unknown as ApprovalsService;
+
+    const advUpdate = jest.fn().mockResolvedValue({ id: 16, status: 'Pending Approval' });
+    const retUpdate = jest.fn().mockResolvedValue({ id: 17, status: 'Pending Approval' });
+    const tx = {
+      floatAccount: {
+        findUnique: jest.fn().mockResolvedValue({ id: 4, code: 'PC-FLT', name: 'HQ Petty Float', currencyId: 1, glAccountId: 22, currentBalance: new Prisma.Decimal(5000) }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue({ id: 4, currentBalance: new Prisma.Decimal(5200) }),
+      },
+      budget: { findFirst: jest.fn().mockResolvedValue(null) },
+      pettyCashAdvance: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({
+          id: 16,
+          docNo: 'PCA-2026-0016',
+          docDate: new Date('2026-12-15T00:00:00Z'),
+          requesterName: 'Ali',
+          departmentName: 'Ops',
+          bankOrCashAccount: 'HQ Petty Float',
+          status: 'Paid',
+        }),
+        update: advUpdate,
+      },
+      pettyCashIOU: { create: jest.fn().mockResolvedValue({ id: 1 }), findFirst: jest.fn().mockResolvedValue(null) },
+      pettyCashReturn: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({
+          id: 17,
+          docNo: 'RET-2026-0017',
+          docDate: new Date('2026-12-15T00:00:00Z'),
+          requesterName: 'Ali',
+          departmentName: 'Ops',
+          departmentId: 1,
+          bankOrCashAccount: 'HQ Petty Float',
+          status: 'Receipt Issued & Settled',
+        }),
+        update: retUpdate,
+      },
+    };
+
+    const prisma = {
+      ...scopeMocks(),
+      currency: { findUnique: jest.fn().mockResolvedValue({ id: 1, code: 'MVR' }) },
+      businessConfig: { findFirst: jest.fn().mockResolvedValue({ pettyCashAllowedCurrencies: ['MVR'] }) },
+      pettyCashAdvance: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null) },
+      pettyCashReturn: { findMany: jest.fn().mockResolvedValue([]) },
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
+    } as unknown as PrismaService;
+
+    const svc = new PettyCashService(prisma, makeAudit(), pendingApprovals, makeNotifs(), makeFx(), makeNumberSeries(), undefined, gl);
+
+    await svc.createAdvance(admin, {
+      docDate: '2026-12-15',
+      companyId: 1,
+      branchId: 1,
+      requester: 'Ali',
+      requestedAmount: 1000,
+      amountPaid: 1000,
+      floatAccountId: 4,
+      paymentType: 'Cash Handover',
+      currency: 'MVR',
+    });
+    expect(advUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'Pending Approval' }) }));
+
+    await svc.createReturn(admin, {
+      docDate: '2026-12-15',
+      companyId: 1,
+      branchId: 1,
+      requester: 'Ali',
+      receivedBy: 'Finance Admin',
+      returnAmount: 200,
+      receiptType: 'Cash',
+      currency: 'MVR',
+    });
+    expect(retUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'Pending Approval' }) }));
+
+    expect(postJournalEntry).not.toHaveBeenCalled();
+  });
 });

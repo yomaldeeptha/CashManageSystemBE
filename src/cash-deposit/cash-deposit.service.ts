@@ -24,6 +24,10 @@ import {
   GlAccountingService,
   GlMappingKey,
 } from '../common/services/gl-accounting.service';
+import {
+  postApprovedCashDepositGl,
+  postApprovedCashierSettlementGl,
+} from '../common/services/document-gl-posting.helper';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import {
   applyEntityScopeToWhere,
@@ -1227,26 +1231,29 @@ export class CashDepositService {
             },
           });
         }
-        await this.postCashDepositGl(tx, {
-          depositId: dep.id,
-          docNo: dep.docNo,
-          postingDate: dep.collectionDate,
-          companyId: scope.companyId,
-          branchId: scope.branchId,
-          outletId: scope.outletId!,
-          fromOutletId: dep.fromOutletId,
-          cashierId: cashier.id,
-          cashierGlAccountId: (cashier as { glAccountId?: number | null }).glAccountId ?? null,
-          submittedCashierId: collector.id,
-          submittedCashierGlAccountId: (collector as { glAccountId?: number | null }).glAccountId ?? null,
-          fromOutletGlAccountId: (fromOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
-          outletGlAccountId: (operatingOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
-          paymentTypeGlAccountId: paymentType.glAccountId,
-          isEnvelopeMode,
-          envelopeNo: dep.envelopeNo,
-          userId: user.id,
-          lines: resolvedLines,
-        });
+        // Only post accounting entries to Journal / General Ledger once Approved (never while Pending Approval)
+        if (effectiveStatus === 'Approved') {
+          await this.postCashDepositGl(tx, {
+            depositId: dep.id,
+            docNo: dep.docNo,
+            postingDate: dep.collectionDate,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId!,
+            fromOutletId: dep.fromOutletId,
+            cashierId: cashier.id,
+            cashierGlAccountId: (cashier as { glAccountId?: number | null }).glAccountId ?? null,
+            submittedCashierId: collector.id,
+            submittedCashierGlAccountId: (collector as { glAccountId?: number | null }).glAccountId ?? null,
+            fromOutletGlAccountId: (fromOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+            outletGlAccountId: (operatingOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+            paymentTypeGlAccountId: paymentType.glAccountId,
+            isEnvelopeMode,
+            envelopeNo: dep.envelopeNo,
+            userId: user.id,
+            lines: resolvedLines,
+          });
+        }
       }
 
       await this.auditService.log({
@@ -1549,26 +1556,29 @@ export class CashDepositService {
             },
           });
         }
-        await this.postCashDepositGl(tx, {
-          depositId: id,
-          docNo: updated.docNo,
-          postingDate: updated.collectionDate,
-          companyId: scope.companyId,
-          branchId: scope.branchId,
-          outletId: scope.outletId!,
-          fromOutletId: updated.fromOutletId,
-          cashierId: cashier.id,
-          cashierGlAccountId: (cashier as { glAccountId?: number | null }).glAccountId ?? null,
-          submittedCashierId: collector.id,
-          submittedCashierGlAccountId: (collector as { glAccountId?: number | null }).glAccountId ?? null,
-          fromOutletGlAccountId: (fromOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
-          outletGlAccountId: (operatingOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
-          paymentTypeGlAccountId: paymentType.glAccountId,
-          isEnvelopeMode,
-          envelopeNo: updated.envelopeNo,
-          userId: user.id,
-          lines: resolvedLines,
-        });
+        // Only post accounting entries to Journal / General Ledger once Approved (never while Pending Approval)
+        if (effectiveStatus === 'Approved') {
+          await this.postCashDepositGl(tx, {
+            depositId: id,
+            docNo: updated.docNo,
+            postingDate: updated.collectionDate,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId!,
+            fromOutletId: updated.fromOutletId,
+            cashierId: cashier.id,
+            cashierGlAccountId: (cashier as { glAccountId?: number | null }).glAccountId ?? null,
+            submittedCashierId: collector.id,
+            submittedCashierGlAccountId: (collector as { glAccountId?: number | null }).glAccountId ?? null,
+            fromOutletGlAccountId: (fromOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+            outletGlAccountId: (operatingOutletRec as { glAccountId?: number | null } | null)?.glAccountId ?? null,
+            paymentTypeGlAccountId: paymentType.glAccountId,
+            isEnvelopeMode,
+            envelopeNo: updated.envelopeNo,
+            userId: user.id,
+            lines: resolvedLines,
+          });
+        }
       }
 
       await this.auditService.log({
@@ -1656,7 +1666,8 @@ export class CashDepositService {
           data: { status: 'Approved', approvedById: user.id, approvedAt: new Date(), updateUserId: user.id },
         });
       }
-      if (Array.isArray(dep.currencies) && dep.currencies.length > 0) {
+      // Only post accounting entries to Journal / General Ledger once Approved (never while Pending Approval)
+      if (effectiveStatus === 'Approved' && Array.isArray(dep.currencies) && dep.currencies.length > 0) {
         await this.postCashDepositGl(tx, {
           depositId: dep.id,
           docNo: dep.docNo,
@@ -1785,6 +1796,7 @@ export class CashDepositService {
         where: { id },
         data: { status: 'Posted', updatedById: user.id, updateUserId: user.id },
       });
+      await postApprovedCashDepositGl(tx, this.glAccounting, id, user.id);
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: 'POST',
@@ -2253,10 +2265,58 @@ export class CashDepositService {
         include: { company: true, branch: true, outlet: true, currency: true },
       });
 
+      if (this.changeLogService) {
+        await this.changeLogService.logCreate({
+          tableName: 'CashierPayment',
+          recordId: payment.id,
+          recordCode: payment.docNo,
+          newValues: payment,
+          actor: user,
+          tx,
+        });
+      }
+
+      let isPaymentApproved = false;
+      if (payment.approvalStatus === 'Submitted') {
+        if (typeof this.approvalsService?.initiateApproval === 'function') {
+          const approvalRes = await this.approvalsService.initiateApproval({
+            entityType: 'cashier_payment',
+            documentKey: 'cashierPayment',
+            entityId: payment.id,
+            docNo: payment.docNo,
+            title: `Cashier Payment: ${payment.vendorName}`,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            submittedById: user.id,
+            amountBase: toNumber(baseAmount),
+            baseCurrencyCode: baseCurrency,
+            department: payment.departmentName,
+            currency: cur.code,
+            originatorRemarks: dto.narration || undefined,
+            tx,
+          });
+          if (approvalRes?.autoApproved) {
+            isPaymentApproved = true;
+            payment.approvalStatus = 'Approved';
+            payment.approvedByName = 'Auto-Approved (SAP B1 Policy)';
+            if (typeof tx.cashierPayment?.update === 'function') {
+              await tx.cashierPayment.update({
+                where: { id: payment.id },
+                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+              });
+            }
+          }
+        } else {
+          isPaymentApproved = true;
+        }
+      }
+
       // Standard Accounting Double-Entry GL Posting & GL Balance Verification
+      // ONLY hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
       // Dr Target To Outlet GL (To Outlet GL -> Operating Outlet GL -> CASHIER_ADVANCE_CLEARING)
       // Cr Assistant Cashier GL (Cashier Employee GL -> Float Account GL -> ASSISTANT_CASHIER_CASH)
-      if (!isDraft && this.glAccounting) {
+      if (!isDraft && isPaymentApproved && this.glAccounting) {
         const [cashierEmpGlId, targetOutletGlId] = await Promise.all([
           this.resolveEmployeeGlAccountId(tx, resolvedCashierId),
           this.resolveOutletGlAccountId(tx, payment.toOutletId, scope.outletId),
@@ -2311,45 +2371,6 @@ export class CashDepositService {
           ],
           tx,
         });
-      }
-
-      if (this.changeLogService) {
-        await this.changeLogService.logCreate({
-          tableName: 'CashierPayment',
-          recordId: payment.id,
-          recordCode: payment.docNo,
-          newValues: payment,
-          actor: user,
-          tx,
-        });
-      }
-
-      if (payment.approvalStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
-        const approvalRes = await this.approvalsService.initiateApproval({
-          entityType: 'cashier_payment',
-          documentKey: 'cashierPayment',
-          entityId: payment.id,
-          docNo: payment.docNo,
-          title: `Cashier Payment: ${payment.vendorName}`,
-          companyId: scope.companyId,
-          branchId: scope.branchId,
-          outletId: scope.outletId,
-          submittedById: user.id,
-          amountBase: toNumber(baseAmount),
-          baseCurrencyCode: baseCurrency,
-          department: payment.departmentName,
-          currency: cur.code,
-          originatorRemarks: dto.narration || undefined,
-          tx,
-        });
-        if (approvalRes?.autoApproved) {
-          payment.approvalStatus = 'Approved';
-          payment.approvedByName = 'Auto-Approved (SAP B1 Policy)';
-          await tx.cashierPayment.update({
-            where: { id: payment.id },
-            data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
-          });
-        }
       }
 
       await this.auditService.log({
@@ -2601,6 +2622,56 @@ export class CashDepositService {
         include: { company: true, branch: true, outlet: true, currency: true },
       });
 
+      if (this.changeLogService) {
+        await this.changeLogService.logUpdate({
+          tableName: 'CashierPayment',
+          recordId: saved.id,
+          recordCode: saved.docNo,
+          oldValues: existing,
+          newValues: saved,
+          actor: user,
+          tx,
+        });
+      }
+
+      let isUpdatedPaymentApproved = false;
+      if (saved.approvalStatus === 'Submitted') {
+        if (typeof this.approvalsService?.initiateApproval === 'function') {
+          const approvalRes = await this.approvalsService.initiateApproval({
+            entityType: 'cashier_payment',
+            documentKey: 'cashierPayment',
+            entityId: saved.id,
+            docNo: saved.docNo,
+            title: `Cashier Payment: ${saved.vendorName}`,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            submittedById: user.id,
+            amountBase: toNumber(baseAmount),
+            baseCurrencyCode: baseCurrency,
+            department: saved.departmentName,
+            currency: cur.code,
+            isUpdate: existing.approvalStatus !== 'Draft',
+            isResubmission: existing.approvalStatus === 'Rejected',
+            originatorRemarks: dto.narration || undefined,
+            tx,
+          });
+          if (approvalRes?.autoApproved) {
+            isUpdatedPaymentApproved = true;
+            saved.approvalStatus = 'Approved';
+            saved.approvedByName = 'Auto-Approved (SAP B1 Policy)';
+            if (typeof tx.cashierPayment?.update === 'function') {
+              await tx.cashierPayment.update({
+                where: { id: saved.id },
+                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+              });
+            }
+          }
+        } else {
+          isUpdatedPaymentApproved = true;
+        }
+      }
+
       if (this.glAccounting) {
         await this.glAccounting.reverseBySource(
           {
@@ -2612,7 +2683,8 @@ export class CashDepositService {
           },
           tx,
         );
-        if (saved.approvalStatus !== 'Draft') {
+        // Only post GL once Approved (never while Draft or Pending Approval)
+        if (saved.approvalStatus !== 'Draft' && isUpdatedPaymentApproved) {
           const [cashierEmpGlId, targetOutletGlId] = await Promise.all([
             this.resolveEmployeeGlAccountId(tx, saved.cashierId),
             this.resolveOutletGlAccountId(tx, saved.toOutletId, scope.outletId),
@@ -2659,48 +2731,6 @@ export class CashDepositService {
               },
             ],
             tx,
-          });
-        }
-      }
-
-      if (this.changeLogService) {
-        await this.changeLogService.logUpdate({
-          tableName: 'CashierPayment',
-          recordId: saved.id,
-          recordCode: saved.docNo,
-          oldValues: existing,
-          newValues: saved,
-          actor: user,
-          tx,
-        });
-      }
-
-      if (saved.approvalStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
-        const approvalRes = await this.approvalsService.initiateApproval({
-          entityType: 'cashier_payment',
-          documentKey: 'cashierPayment',
-          entityId: saved.id,
-          docNo: saved.docNo,
-          title: `Cashier Payment: ${saved.vendorName}`,
-          companyId: scope.companyId,
-          branchId: scope.branchId,
-          outletId: scope.outletId,
-          submittedById: user.id,
-          amountBase: toNumber(baseAmount),
-          baseCurrencyCode: baseCurrency,
-          department: saved.departmentName,
-          currency: cur.code,
-          isUpdate: existing.approvalStatus !== 'Draft',
-          isResubmission: existing.approvalStatus === 'Rejected',
-          originatorRemarks: dto.narration || undefined,
-          tx,
-        });
-        if (approvalRes?.autoApproved) {
-          saved.approvalStatus = 'Approved';
-          saved.approvedByName = 'Auto-Approved (SAP B1 Policy)';
-          await tx.cashierPayment.update({
-            where: { id: saved.id },
-            data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
           });
         }
       }
@@ -3623,7 +3653,7 @@ export class CashDepositService {
     );
     if (query?.pendingCollectionOnly) {
       where.receipts = { none: {} };
-      where.status = { notIn: ['Draft', 'Rejected', 'Cancelled'] };
+      where.status = { notIn: ['Draft', 'Pending Approval', 'Rejected', 'Cancelled'] };
     } else if (query?.pendingOnly) {
       where.status = { in: ['Pending', 'Pending Acceptance', 'Submitted', 'Under Review'] };
     } else if (query?.status && query.status !== 'all') {
@@ -3784,8 +3814,43 @@ export class CashDepositService {
         })),
       });
 
+      // Initiate SAP B1 Approval Workflow when submitted (skip for Draft)
+      let isSettlementApproved = !isDraft;
+      let effectiveSettlementStatus = settlement.status;
+      if (!isDraft && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'cashier_settlement',
+          documentKey: 'cashierSettlement',
+          entityId: settlement.id,
+          docNo: settlement.docNo,
+          title: `Cashier Settlement: ${dto.fromCashier} -> ${dto.toCashier}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(totalTransferBase),
+          baseCurrencyCode: baseInfo.code,
+          currency: preparedLines[0]?.currencyCode || baseInfo.code,
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          isSettlementApproved = true;
+        } else {
+          isSettlementApproved = false;
+          effectiveSettlementStatus = 'Pending Approval';
+          if (typeof tx.cashierSettlement?.update === 'function') {
+            await tx.cashierSettlement.update({
+              where: { id: settlement.id },
+              data: { status: 'Pending Approval', updateUserId: user.id },
+            });
+          }
+        }
+      }
+
       // Standard Accounting Double-Entry GL Posting: Dr Cash in Transit (1015) / Cr From Cashier GL (Employee GL -> Float GL -> ASAC)
-      if (!isDraft && this.glAccounting) {
+      // ONLY hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
+      if (!isDraft && isSettlementApproved && this.glAccounting) {
         const [floatRec, fromCashierGlId] = await Promise.all([
           dto.floatAccountId && tx.floatAccount?.findUnique
             ? tx.floatAccount.findUnique({ where: { id: dto.floatAccountId } })
@@ -3839,7 +3904,7 @@ export class CashDepositService {
           tableName: 'CashierSettlement',
           recordId: settlement.id,
           recordCode: settlement.docNo,
-          newValues: settlement,
+          newValues: { ...settlement, status: effectiveSettlementStatus },
           actor: user,
           tx,
         });
@@ -3849,9 +3914,9 @@ export class CashDepositService {
         entityType: 'cashier_settlement',
         entityId: settlement.id,
         docNo: settlement.docNo,
-        action: 'CREATE',
+        action: isSettlementApproved && !isDraft ? 'AUTO_APPROVE' : 'CREATE',
         step: `Created Cashier Settlement ${settlement.docNo} (${baseInfo.code} ${toNumber(totalTransferBase)})`,
-        toStatus: settlement.status,
+        toStatus: effectiveSettlementStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -3876,9 +3941,11 @@ export class CashDepositService {
     if (settlement.status.includes('Accepted')) {
       throw new BadRequestException('Settlement has already been accepted.');
     }
-    if (['Draft', 'Rejected', 'Cancelled'].includes(settlement.status)) {
+    if (['Draft', 'Pending Approval', 'Rejected', 'Cancelled'].includes(settlement.status)) {
       throw new BadRequestException(
-        `Cannot accept Cashier Settlement ${settlement.docNo} in status "${settlement.status}".`,
+        settlement.status === 'Pending Approval'
+          ? `Cashier Settlement ${settlement.docNo} is Pending Approval and must be approved in the Approval Workflow before acceptance.`
+          : `Cannot accept Cashier Settlement ${settlement.docNo} in status "${settlement.status}".`,
       );
     }
 
@@ -3892,6 +3959,7 @@ export class CashDepositService {
           updateUserId: user.id,
         },
       });
+      await postApprovedCashierSettlementGl(tx, this.glAccounting, id, user.id);
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: 'APPROVE',
@@ -4065,7 +4133,7 @@ export class CashDepositService {
 
       if (resolvedSettlement) {
         await assertEntityScope(this.prisma, user, resolvedSettlement);
-        if (['Draft', 'Rejected', 'Cancelled'].includes(resolvedSettlement.status)) {
+        if (['Draft', 'Pending Approval', 'Rejected', 'Cancelled'].includes(resolvedSettlement.status)) {
           throw new BadRequestException(
             `Cashier Settlement ${resolvedSettlement.docNo} is ${resolvedSettlement.status} and cannot be collected in Main Cash Collection.`,
           );
@@ -4129,22 +4197,6 @@ export class CashDepositService {
         },
       });
 
-      if (
-        !isDraft &&
-        resolvedSettlement &&
-        ['Pending', 'Pending Acceptance', 'Submitted', 'Under Review'].includes(resolvedSettlement.status)
-      ) {
-        await tx.cashierSettlement.update({
-          where: { id: resolvedSettlement.id },
-          data: {
-            status: 'Accepted & Settled',
-            acceptedById: user.id,
-            acceptedAt: new Date(),
-            updateUserId: user.id,
-          },
-        });
-      }
-
       await tx.cashCollectionReceiptLine.createMany({
         data: preparedLines.map((l) => ({
           receiptId: receipt.id,
@@ -4160,10 +4212,63 @@ export class CashDepositService {
         })),
       });
 
+      let isReceiptApproved = !isDraft;
+      let effectiveReceiptStatus = receipt.postedStatus;
+      if (!isDraft && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'main_cash_collection',
+          documentKey: 'mainCashCollection',
+          entityId: receipt.id,
+          docNo: receipt.docNo,
+          title: `Main Cash Collection: ${receipt.receiptVoucherNo}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(totalReceiptBase),
+          baseCurrencyCode: baseInfo.code,
+          varianceBase: toNumber(totalDiffBase),
+          currency: preparedLines[0]?.currencyCode || baseInfo.code,
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          isReceiptApproved = true;
+          effectiveReceiptStatus = 'Posted to General Ledger';
+        } else {
+          isReceiptApproved = false;
+          effectiveReceiptStatus = 'Pending Approval';
+          if (typeof tx.cashCollectionReceipt?.update === 'function') {
+            await tx.cashCollectionReceipt.update({
+              where: { id: receipt.id },
+              data: { postedStatus: 'Pending Approval', updateUserId: user.id },
+            });
+          }
+        }
+      }
+
+      if (
+        !isDraft &&
+        isReceiptApproved &&
+        resolvedSettlement &&
+        ['Pending', 'Pending Acceptance', 'Submitted', 'Under Review'].includes(resolvedSettlement.status)
+      ) {
+        await tx.cashierSettlement.update({
+          where: { id: resolvedSettlement.id },
+          data: {
+            status: 'Accepted & Settled',
+            acceptedById: user.id,
+            acceptedAt: new Date(),
+            updateUserId: user.id,
+          },
+        });
+      }
+
       // Standard Accounting Double-Entry GL Posting for Main Cash Collection Receipt:
+      // ONLY hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
       // Linked to Settlement: Dr Main Cashier GL (Employee GL -> MCASH) [+ Dr/Cr Cash Over/Short (5190)] / Cr Cash in Transit (1015)
       // Direct Vault Receipt: Dr Main Cashier GL (Employee GL -> MCASH) / Cr Outlet GL (Outlet GL -> 1005)
-      if (!isDraft && this.glAccounting) {
+      if (!isDraft && isReceiptApproved && this.glAccounting) {
         const receivingMainCashierId = resolvedSettlement?.toCashierId ?? user.employeeId ?? null;
         const [mainCashierGlId, directOutletGlId] = await Promise.all([
           this.resolveEmployeeGlAccountId(tx, receivingMainCashierId),
@@ -4256,13 +4361,13 @@ export class CashDepositService {
       }
 
       if (this.changeLogService) {
-        if (isDraft) {
+        if (isDraft || !isReceiptApproved) {
           await this.changeLogService.logCreate({
             tableName: 'CashCollectionReceipt',
             recordId: receipt.id,
             recordCode: receipt.receiptVoucherNo,
-            newValues: receipt,
-            description: `Saved Draft Main Cash Collection Receipt ${receipt.receiptVoucherNo}`,
+            newValues: { ...receipt, postedStatus: effectiveReceiptStatus },
+            description: `${isDraft ? 'Saved Draft' : 'Submitted (Pending Approval)'} Main Cash Collection Receipt ${receipt.receiptVoucherNo}`,
             actor: user,
             tx,
           });
@@ -4272,7 +4377,7 @@ export class CashDepositService {
             tableName: 'CashCollectionReceipt',
             recordId: receipt.id,
             recordCode: receipt.receiptVoucherNo,
-            newValues: receipt,
+            newValues: { ...receipt, postedStatus: effectiveReceiptStatus },
             description: `Posted Main Cash Collection Receipt ${receipt.receiptVoucherNo}`,
             actor: user,
             tx,
@@ -4284,9 +4389,9 @@ export class CashDepositService {
         entityType: 'cash_collection_receipt',
         entityId: receipt.id,
         docNo: receipt.docNo,
-        action: isDraft ? 'SAVE_DRAFT' : 'POST_RECEIPT',
-        step: `${isDraft ? 'Saved Draft' : 'Posted'} Main Cash Collection Receipt ${receipt.receiptVoucherNo} (Variance: ${toNumber(totalDiffBase)} ${baseInfo.code})`,
-        toStatus: receipt.postedStatus,
+        action: isDraft ? 'SAVE_DRAFT' : isReceiptApproved ? 'POST_RECEIPT' : 'SUBMIT',
+        step: `${isDraft ? 'Saved Draft' : isReceiptApproved ? 'Posted' : 'Submitted (Pending Approval)'} Main Cash Collection Receipt ${receipt.receiptVoucherNo} (Variance: ${toNumber(totalDiffBase)} ${baseInfo.code})`,
+        toStatus: effectiveReceiptStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -4671,6 +4776,52 @@ export class CashDepositService {
             updateUserId: user.id,
           },
         });
+        if (this.changeLogService && oldMainPay) {
+          await this.changeLogService.logUpdate({
+            tableName: 'MainCashierPayment',
+            recordId: updated.id,
+            recordCode: updated.docNo,
+            oldValues: oldMainPay,
+            newValues: updated,
+            actor: user,
+            tx,
+          });
+        }
+        let effectiveMainStatus = updated.approvalStatus;
+        let isUpdatedMainApproved = false;
+        if (effectiveMainStatus === 'Submitted') {
+          if (typeof this.approvalsService?.initiateApproval === 'function') {
+            const approvalRes = await this.approvalsService.initiateApproval({
+              entityType: 'main_cashier_payment',
+              documentKey: 'mainCashierPayment',
+              entityId: updated.id,
+              docNo: updated.docNo,
+              title: `Main Cashier Payment: ${updated.vendorName}`,
+              companyId: scope.companyId,
+              branchId: scope.branchId,
+              outletId: scope.outletId,
+              submittedById: user.id,
+              amountBase: toNumber(baseAmount),
+              baseCurrencyCode: baseCurrency,
+              department: updated.departmentName,
+              currency: cur.code,
+              isUpdate: oldMainPay?.approvalStatus !== 'Draft',
+              isResubmission: oldMainPay?.approvalStatus === 'Rejected',
+              originatorRemarks: dto.narration || undefined,
+              tx,
+            });
+            if (approvalRes?.autoApproved) {
+              isUpdatedMainApproved = true;
+              effectiveMainStatus = 'Approved';
+              await tx.mainCashierPayment.update({
+                where: { id: updated.id },
+                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+              });
+            }
+          } else {
+            isUpdatedMainApproved = true;
+          }
+        }
         if (this.glAccounting) {
           await this.glAccounting.reverseBySource(
             {
@@ -4682,7 +4833,8 @@ export class CashDepositService {
             },
             tx,
           );
-          if (!isDraft) {
+          // Only hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
+          if (!isDraft && isUpdatedMainApproved) {
             const [mainCashierEmpGlId, targetOutletGlId] = await Promise.all([
               this.resolveEmployeeGlAccountId(tx, updated.cashierId ?? floatAcc?.assignedEmployeeId),
               this.resolveOutletGlAccountId(tx, updated.toOutletId, scope.outletId),
@@ -4731,46 +4883,6 @@ export class CashDepositService {
                 },
               ],
               tx,
-            });
-          }
-        }
-        if (this.changeLogService && oldMainPay) {
-          await this.changeLogService.logUpdate({
-            tableName: 'MainCashierPayment',
-            recordId: updated.id,
-            recordCode: updated.docNo,
-            oldValues: oldMainPay,
-            newValues: updated,
-            actor: user,
-            tx,
-          });
-        }
-        let effectiveMainStatus = updated.approvalStatus;
-        if (effectiveMainStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
-          const approvalRes = await this.approvalsService.initiateApproval({
-            entityType: 'main_cashier_payment',
-            documentKey: 'mainCashierPayment',
-            entityId: updated.id,
-            docNo: updated.docNo,
-            title: `Main Cashier Payment: ${updated.vendorName}`,
-            companyId: scope.companyId,
-            branchId: scope.branchId,
-            outletId: scope.outletId,
-            submittedById: user.id,
-            amountBase: toNumber(baseAmount),
-            baseCurrencyCode: baseCurrency,
-            department: updated.departmentName,
-            currency: cur.code,
-            isUpdate: oldMainPay?.approvalStatus !== 'Draft',
-            isResubmission: oldMainPay?.approvalStatus === 'Rejected',
-            originatorRemarks: dto.narration || undefined,
-            tx,
-          });
-          if (approvalRes?.autoApproved) {
-            effectiveMainStatus = 'Approved';
-            await tx.mainCashierPayment.update({
-              where: { id: updated.id },
-              data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
             });
           }
         }
@@ -4853,7 +4965,55 @@ export class CashDepositService {
         },
       });
 
-      if (!isDraft && this.glAccounting) {
+      if (this.changeLogService) {
+        await this.changeLogService.logCreate({
+          tableName: 'MainCashierPayment',
+          recordId: created.id,
+          recordCode: created.docNo,
+          newValues: created,
+          actor: user,
+          tx,
+        });
+      }
+
+      let effectiveCreateStatus = created.approvalStatus;
+      let isCreatedMainApproved = false;
+      if (effectiveCreateStatus === 'Submitted') {
+        if (typeof this.approvalsService?.initiateApproval === 'function') {
+          const approvalRes = await this.approvalsService.initiateApproval({
+            entityType: 'main_cashier_payment',
+            documentKey: 'mainCashierPayment',
+            entityId: created.id,
+            docNo: created.docNo,
+            title: `Main Cashier Payment: ${created.vendorName}`,
+            companyId: scope.companyId,
+            branchId: scope.branchId,
+            outletId: scope.outletId,
+            submittedById: user.id,
+            amountBase: toNumber(baseAmount),
+            baseCurrencyCode: baseCurrency,
+            department: created.departmentName,
+            currency: cur.code,
+            originatorRemarks: dto.narration || undefined,
+            tx,
+          });
+          if (approvalRes?.autoApproved) {
+            isCreatedMainApproved = true;
+            effectiveCreateStatus = 'Approved';
+            if (typeof tx.mainCashierPayment?.update === 'function') {
+              await tx.mainCashierPayment.update({
+                where: { id: created.id },
+                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+              });
+            }
+          }
+        } else {
+          isCreatedMainApproved = true;
+        }
+      }
+
+      // Only hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
+      if (!isDraft && isCreatedMainApproved && this.glAccounting) {
         const [mainCashierEmpGlId, targetOutletGlId] = await Promise.all([
           this.resolveEmployeeGlAccountId(tx, created.cashierId ?? floatAcc?.assignedEmployeeId),
           this.resolveOutletGlAccountId(tx, created.toOutletId, scope.outletId),
@@ -4908,45 +5068,6 @@ export class CashDepositService {
           ],
           tx,
         });
-      }
-
-      if (this.changeLogService) {
-        await this.changeLogService.logCreate({
-          tableName: 'MainCashierPayment',
-          recordId: created.id,
-          recordCode: created.docNo,
-          newValues: created,
-          actor: user,
-          tx,
-        });
-      }
-
-      let effectiveCreateStatus = created.approvalStatus;
-      if (effectiveCreateStatus === 'Submitted' && typeof this.approvalsService?.initiateApproval === 'function') {
-        const approvalRes = await this.approvalsService.initiateApproval({
-          entityType: 'main_cashier_payment',
-          documentKey: 'mainCashierPayment',
-          entityId: created.id,
-          docNo: created.docNo,
-          title: `Main Cashier Payment: ${created.vendorName}`,
-          companyId: scope.companyId,
-          branchId: scope.branchId,
-          outletId: scope.outletId,
-          submittedById: user.id,
-          amountBase: toNumber(baseAmount),
-          baseCurrencyCode: baseCurrency,
-          department: created.departmentName,
-          currency: cur.code,
-          originatorRemarks: dto.narration || undefined,
-          tx,
-        });
-        if (approvalRes?.autoApproved) {
-          effectiveCreateStatus = 'Approved';
-          await tx.mainCashierPayment.update({
-            where: { id: created.id },
-            data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
-          });
-        }
       }
 
       await this.auditService.log({
@@ -5257,8 +5378,43 @@ export class CashDepositService {
         })),
       });
 
+      let effectiveSettlementStatus = finalStatus;
+      let isMainSettlementApproved = !isDraft;
+      if (finalStatus !== 'Draft' && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'main_cashier_settlement',
+          documentKey: 'mainCashierSettlement',
+          entityId: settlementId!,
+          docNo,
+          title: `Main Cashier Settlement: ${dto.fromCashier} -> ${dto.toBank}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(totalTransferBase),
+          baseCurrencyCode: baseInfo.code,
+          currency: dto.currency || dto.rows[0].currency,
+          isUpdate: Boolean(editId),
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          isMainSettlementApproved = true;
+          effectiveSettlementStatus = 'Approved';
+          if (typeof tx.mainCashierSettlement?.update === 'function') {
+            await tx.mainCashierSettlement.update({
+              where: { id: settlementId! },
+              data: { status: 'Approved', updateUserId: user.id },
+            });
+          }
+        } else {
+          isMainSettlementApproved = false;
+        }
+      }
+
       // Standard Accounting Double-Entry GL Posting: Dr Deposit Control Clearing (1030) / Cr Main Cashier GL (Employee GL -> MCASH)
-      if (!isDraft && this.glAccounting) {
+      // ONLY hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
+      if (!isDraft && isMainSettlementApproved && this.glAccounting) {
         const fromMainCashierGlId = await this.resolveEmployeeGlAccountId(tx, resolvedFromCashierId);
         const glLines = preparedLines
           .filter((l) => l.transfer.gt(0))
@@ -5297,34 +5453,6 @@ export class CashDepositService {
             checkCashGlAcrossCompanies: true,
             lines: glLines,
             tx,
-          });
-        }
-      }
-
-      let effectiveSettlementStatus = finalStatus;
-      if (finalStatus !== 'Draft' && typeof this.approvalsService?.initiateApproval === 'function') {
-        const approvalRes = await this.approvalsService.initiateApproval({
-          entityType: 'main_cashier_settlement',
-          documentKey: 'mainCashierSettlement',
-          entityId: settlementId!,
-          docNo,
-          title: `Main Cashier Settlement: ${dto.fromCashier} -> ${dto.toBank}`,
-          companyId: scope.companyId,
-          branchId: scope.branchId,
-          outletId: scope.outletId,
-          submittedById: user.id,
-          amountBase: toNumber(totalTransferBase),
-          baseCurrencyCode: baseInfo.code,
-          currency: dto.currency || dto.rows[0].currency,
-          isUpdate: Boolean(editId),
-          originatorRemarks: dto.narration || undefined,
-          tx,
-        });
-        if (approvalRes?.autoApproved) {
-          effectiveSettlementStatus = 'Approved';
-          await tx.mainCashierSettlement.update({
-            where: { id: settlementId! },
-            data: { status: 'Approved', updateUserId: user.id },
           });
         }
       }
@@ -5967,11 +6095,12 @@ export class CashDepositService {
         }
       }
 
-      // Standard Accounting Double-Entry GL Posting for Bank Deposit or Carry Forward (skip Draft)
+      // Standard Accounting Double-Entry GL Posting for Bank Deposit or Carry Forward
+      // ONLY hit Journal / General Ledger once Approved (skip Draft and Pending Approval)
       // Bank Mode:
       // - Dr To Bank GL (selected To Bank GL, or each outlet's Outlet-Wise Bank Account GL when useOutletWiseBank=true)
       // - Cr From Bank GL (when bank-to-bank transfer) OR Deposit Control Clearing (1030)
-      if (!isDraft && this.glAccounting) {
+      if (!isDraft && !bankDepTriggeredApproval && this.glAccounting) {
         const carryCashierGlId = !isBank
           ? await this.resolveEmployeeGlAccountId(tx, user.employeeId)
           : null;
@@ -6133,7 +6262,7 @@ export class CashDepositService {
         }
       }
 
-      if (!isDraft && isBank && scope.outletId) {
+      if (!isDraft && !bankDepTriggeredApproval && isBank && scope.outletId) {
         const brecSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
         const brec = await tx.bankReconciliation.create({
           data: {
@@ -6924,8 +7053,43 @@ export class CashDepositService {
         })),
       });
 
-      // Atomically mark source payments reimbursed, replenish float account, & post Double-Entry GL (skip when saved as Draft)
-      if (!isDraft) {
+      let isReimbApproved = !isDraft;
+      let effectiveReimbStatus = isDraft ? 'Draft' : 'Completed';
+      if (!isDraft && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'payout_reimbursement',
+          documentKey: 'payoutReimbursement',
+          entityId: reimb.id,
+          docNo: reimb.docNo,
+          title: `Payout Reimbursement: ${dto.bankAccountName} (${preparedItems.length} item(s))`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(totalSettledBase),
+          baseCurrencyCode: baseInfo.code,
+          currency: preparedItems[0]?.currencyCode || baseInfo.code,
+          originatorRemarks: dto.remark || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          isReimbApproved = true;
+          effectiveReimbStatus = 'Completed';
+        } else {
+          isReimbApproved = false;
+          effectiveReimbStatus = 'Pending Approval';
+          if (typeof tx.cashierPayoutReimbursement?.update === 'function') {
+            await tx.cashierPayoutReimbursement.update({
+              where: { id: reimb.id },
+              data: { status: 'Pending Approval', updateUserId: user.id },
+            });
+          }
+        }
+      }
+
+      // Atomically mark source payments reimbursed, replenish float account, & post Double-Entry GL
+      // ONLY once Approved (never while Draft or Pending Approval)
+      if (!isDraft && isReimbApproved) {
         const glLines: Array<{
           glAccountId?: number | null;
           mappingKey?: GlMappingKey;
@@ -7100,7 +7264,7 @@ export class CashDepositService {
           tableName: 'CashierPayoutReimbursement',
           recordId: reimb.id,
           recordCode: reimb.docNo,
-          newValues: { ...reimb, itemCount: preparedItems.length },
+          newValues: { ...reimb, status: effectiveReimbStatus, itemCount: preparedItems.length },
           actor: user,
           tx,
         });
@@ -7110,9 +7274,9 @@ export class CashDepositService {
         entityType: 'cashier_payout_reimbursement',
         entityId: reimb.id,
         docNo: reimb.docNo,
-        action: isDraft ? 'SAVE_DRAFT' : 'REIMBURSE',
-        step: `${isDraft ? 'Saved Draft' : 'Reimbursed'} ${preparedItems.length} document(s) to ${dto.bankAccountName} (${baseInfo.code} ${toNumber(totalSettledBase)})`,
-        toStatus: isDraft ? 'Draft' : 'Completed',
+        action: isDraft ? 'SAVE_DRAFT' : isReimbApproved ? 'REIMBURSE' : 'SUBMIT',
+        step: `${isDraft ? 'Saved Draft' : isReimbApproved ? 'Reimbursed' : 'Submitted (Pending Approval)'} ${preparedItems.length} document(s) to ${dto.bankAccountName} (${baseInfo.code} ${toNumber(totalSettledBase)})`,
+        toStatus: effectiveReimbStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,

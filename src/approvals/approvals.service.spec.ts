@@ -84,8 +84,9 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
   const createService = (
     instanceMock?: Record<string, unknown> | null,
     extraPrisma?: Record<string, unknown>,
+    glMock?: any,
   ) => {
-    const tx = {
+    const tx: Record<string, any> = {
       approvalDecision: { create: jest.fn() },
       approvalInstance: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -132,6 +133,10 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
       approvalStageUser: { deleteMany: jest.fn(), createMany: jest.fn() },
     };
 
+    if (glMock && extraPrisma) {
+      Object.assign(tx, extraPrisma);
+    }
+
     const prisma = {
       approvalInstance: {
         findUnique: jest.fn().mockResolvedValue(instanceMock ?? null),
@@ -151,7 +156,7 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
 
     const audit = { log: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
     const notif = { createSystemAlert: jest.fn().mockResolvedValue(undefined) } as unknown as NotificationsService;
-    return { service: new ApprovalsService(prisma, audit, notif), tx, prisma, audit, notif };
+    return { service: new ApprovalsService(prisma, audit, notif, undefined, glMock), tx, prisma, audit, notif };
   };
 
   // =========================================================================
@@ -1202,5 +1207,257 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
       comment: 'Unlimited executive sign-off verified',
     });
     expect(decision.status).toBe('Approved');
+  });
+
+  it('posts GL Journal Entries ONLY on final stage approval (never during intermediate In Review stage) for Cash Deposit, Cashier Payment, and Outlet Bank Deposit', async () => {
+    const postJournalEntry = jest.fn().mockResolvedValue({
+      entry: { id: 501, entryNo: 'JE-2026-0501' },
+      lines: [
+        { account: '401 - Bank', code: '401', type: 'Debit (+)', amount: 400, currency: 'USD', baseAmount: 400 },
+        { account: '1030 - Deposit Control', code: '1030', type: 'Credit (-)', amount: 400, currency: 'USD', baseAmount: 400 },
+      ],
+    });
+    const resolveGlAccount = jest.fn(async (p: { explicitGlAccountId?: number | null }) => ({
+      id: p.explicitGlAccountId ?? 10,
+      code: 'ASAC',
+      name: 'Cash Account',
+    }));
+    const glMock = {
+      postJournalEntry,
+      reverseBySource: jest.fn().mockResolvedValue([]),
+      resolveGlAccount,
+    } as any;
+
+    const twoStageTemplate = {
+      id: 10,
+      code: 'TPL-2S',
+      name: '2-Stage Approval',
+      governedDocuments: ['cashCollectionDeposit', '__mode:always'],
+      terms: [],
+      stages: [
+        {
+          stageId: 1,
+          stageOrder: 1,
+          stage: {
+            id: 1,
+            name: 'Stage 1',
+            noOfApproval: 1,
+            noOfReject: 1,
+            approvers: [{ userId: checkerUser.id, maxLimitBase: new Prisma.Decimal(0), user: { fullName: 'Checker', empNo: 'C-1' } }],
+          },
+        },
+        {
+          stageId: 2,
+          stageOrder: 2,
+          stage: {
+            id: 2,
+            name: 'Stage 2',
+            noOfApproval: 1,
+            noOfReject: 1,
+            approvers: [{ userId: adminUser.id, maxLimitBase: new Prisma.Decimal(0), user: { fullName: 'Admin', empNo: 'A-1' } }],
+          },
+        },
+      ],
+    };
+
+    const depositDoc = {
+      id: 99,
+      docNo: 'CCD-2026-0099',
+      docDate: new Date('2026-12-15T00:00:00Z'),
+      collectionDate: new Date('2026-12-15T00:00:00Z'),
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      fromOutletId: 2,
+      cashierId: 10,
+      cashCollectorId: 20,
+      envelopeNo: 'ENV-99',
+      collectionMode: 'manual',
+      baseCurrencyCode: 'USD',
+      status: 'Submitted',
+      cashier: { id: 10, glAccountId: 101 },
+      cashCollector: { id: 20, glAccountId: 201 },
+      fromOutlet: { id: 2, glAccountId: 301 },
+      outlet: { id: 1, glAccountId: 300 },
+      paymentType: { id: 1, glAccountId: null },
+      currencies: [
+        {
+          currency: { code: 'USD' },
+          submittedAmount: new Prisma.Decimal(500),
+          amount: new Prisma.Decimal(500),
+          difference: new Prisma.Decimal(0),
+          exRate: new Prisma.Decimal(1),
+        },
+      ],
+    };
+
+    // 1a. Stage 1 approval of a 2-stage deposit -> In Review (NOT finally approved yet) -> ZERO GL!
+    const stage1Instance = {
+      id: 501,
+      entityType: 'cash_deposit',
+      entityId: 99,
+      docNo: 'CCD-2026-0099',
+      title: 'Cash Handover',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      submittedById: makerUser.id,
+      amountBase: new Prisma.Decimal(500),
+      baseCurrencyCode: 'USD',
+      currentStageOrder: 1,
+      totalStages: 2,
+      status: 'Pending',
+      decisions: [],
+      templateId: 10,
+      template: twoStageTemplate,
+    };
+    const { service: s1 } = createService(stage1Instance, {
+      glJournalEntry: { findFirst: jest.fn().mockResolvedValue(null) },
+      cashDeposit: {
+        findUnique: jest.fn().mockResolvedValue(depositDoc),
+        update: jest.fn().mockResolvedValue({ ...depositDoc, status: 'Submitted' }),
+      },
+    }, glMock);
+
+    const stage1Res = await s1.decide(checkerUser, 501, { decision: 'approve', comment: 'Stage 1 ok' });
+    expect(stage1Res.status).toBe('In Review');
+    expect(postJournalEntry).not.toHaveBeenCalled();
+
+    // 1b. Stage 2 final approval -> Approved -> GL MUST post!
+    const stage2Instance = {
+      ...stage1Instance,
+      currentStageOrder: 2,
+      status: 'In Review',
+      decisions: [{ stageOrder: 1, decidedById: checkerUser.id, decision: 'Approved' }],
+    };
+    const { service: s2 } = createService(stage2Instance, {
+      glJournalEntry: { findFirst: jest.fn().mockResolvedValue(null) },
+      cashDeposit: {
+        findUnique: jest.fn().mockResolvedValue(depositDoc),
+        update: jest.fn().mockResolvedValue({ ...depositDoc, status: 'Approved' }),
+      },
+    }, glMock);
+
+    const stage2Res = await s2.decide(adminUser, 501, { decision: 'approve', comment: 'Final approval' });
+    expect(stage2Res.status).toBe('Approved');
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    expect(postJournalEntry.mock.calls[0][0]).toMatchObject({
+      sourceEntityType: 'cash_deposit',
+      sourceEntityId: 99,
+    });
+    expect(postJournalEntry.mock.calls[0][0].lines[0].glAccountId).toBe(101);
+    expect(postJournalEntry.mock.calls[0][0].lines[1].glAccountId).toBe(201);
+
+    // 2. Final approval of Cashier Payment -> GL posts with cross-company balance check!
+    postJournalEntry.mockClear();
+    const payInst = {
+      ...stage1Instance,
+      id: 502,
+      entityType: 'cashier_payment',
+      entityId: 55,
+      docNo: 'CPAY-2026-0055',
+      currentStageOrder: 1,
+      totalStages: 1,
+      template: { ...twoStageTemplate, stages: [twoStageTemplate.stages[0]] },
+    };
+    const payDoc = {
+      id: 55,
+      docNo: 'CPAY-2026-0055',
+      docDate: new Date('2026-12-15T00:00:00Z'),
+      paymentDate: new Date('2026-12-15T00:00:00Z'),
+      paymentVoucherNo: 'PV-0055',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      toOutletId: 3,
+      cashierId: 10,
+      vendorName: 'Supplier X',
+      cashAdvanceType: 'Gen Purchase',
+      amount: new Prisma.Decimal(250),
+      baseAmount: new Prisma.Decimal(250),
+      approvalStatus: 'Submitted',
+      narration: '',
+      floatAccountId: null,
+      floatAccount: null,
+      currency: { code: 'USD' },
+    };
+    const { service: sPay } = createService(payInst, {
+      glJournalEntry: { findFirst: jest.fn().mockResolvedValue(null) },
+      cashierPayment: {
+        findUnique: jest.fn().mockResolvedValue(payDoc),
+        update: jest.fn().mockResolvedValue({ ...payDoc, approvalStatus: 'Approved' }),
+      },
+      employee: { findUnique: jest.fn().mockResolvedValue({ glAccountId: 101 }) },
+      outlet: { findUnique: jest.fn().mockResolvedValue({ glAccountId: 302 }) },
+    }, glMock);
+
+    const payRes = await sPay.decide(checkerUser, 502, { decision: 'approve', comment: 'Approved payout' });
+    expect(payRes.status).toBe('Approved');
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    expect(postJournalEntry.mock.calls[0][0]).toMatchObject({
+      sourceEntityType: 'cashier_payment',
+      sourceEntityId: 55,
+      enforceCashGlBalance: true,
+      checkCashGlAcrossCompanies: true,
+    });
+    expect(postJournalEntry.mock.calls[0][0].lines[0].glAccountId).toBe(302);
+    expect(postJournalEntry.mock.calls[0][0].lines[1].glAccountId).toBe(101);
+
+    // 3. Final approval of Outlet Bank Deposit -> GL posts, glAccounting saved, BankReconciliation created!
+    postJournalEntry.mockClear();
+    const bdUpdate = jest.fn().mockResolvedValue({ id: 60, status: 'Completed Deposit' });
+    const brecCreate = jest.fn().mockResolvedValue({ id: 700 });
+    const bdInst = {
+      ...payInst,
+      id: 503,
+      entityType: 'outlet_bank_deposit',
+      entityId: 60,
+      docNo: 'BD-2026-0060',
+    };
+    const bdDoc = {
+      id: 60,
+      docNo: 'BD-2026-0060',
+      docDate: new Date('2026-12-15T00:00:00Z'),
+      depositDate: new Date('2026-12-15T00:00:00Z'),
+      depositBankRefNo: 'REF-0060',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      currencyId: 1,
+      fromBankAccountId: 10,
+      fromBankAccountName: 'Common Bank',
+      bankAccountId: 11,
+      depositAccountName: 'Airport Bank',
+      useOutletWiseBank: false,
+      processFlowDecision: 'bank',
+      settledAmount: new Prisma.Decimal(400),
+      status: 'Pending Approval',
+      currency: { code: 'USD' },
+      fromBankAccount: { id: 10, name: 'Common Bank', glAccountId: 400 },
+      bankAccount: { id: 11, name: 'Airport Bank', glAccountId: 401, outletId: 2 },
+      collectionItems: [],
+    };
+    const { service: sBd } = createService(bdInst, {
+      glJournalEntry: { findFirst: jest.fn().mockResolvedValue(null) },
+      outletBankDeposit: {
+        findUnique: jest.fn().mockResolvedValue(bdDoc),
+        update: bdUpdate,
+      },
+      bankReconciliation: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: brecCreate,
+      },
+    }, glMock);
+
+    const bdRes = await sBd.decide(checkerUser, 503, { decision: 'approve', comment: 'Approved deposit' });
+    expect(bdRes.status).toBe('Approved');
+    expect(postJournalEntry).toHaveBeenCalledTimes(1);
+    expect(postJournalEntry.mock.calls[0][0]).toMatchObject({
+      sourceEntityType: 'outlet_bank_deposit',
+      sourceEntityId: 60,
+    });
+    expect(postJournalEntry.mock.calls[0][0].lines[0].glAccountId).toBe(401);
+    expect(postJournalEntry.mock.calls[0][0].lines[1].glAccountId).toBe(400);
+    expect(brecCreate).toHaveBeenCalledTimes(1);
   });
 });

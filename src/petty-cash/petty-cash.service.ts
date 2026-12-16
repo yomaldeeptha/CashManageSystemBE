@@ -24,6 +24,7 @@ import {
   GlAccountingService,
   GlPostingLineInput,
 } from '../common/services/gl-accounting.service';
+import { postApprovedPettyCashReturnGl } from '../common/services/document-gl-posting.helper';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import {
   applyEntityScopeToWhere,
@@ -1333,7 +1334,43 @@ export class PettyCashService {
         });
       }
 
-      if (!isDraft && this.glAccounting) {
+      let isAdvanceApproved = !isDraft;
+      let effectiveAdvanceStatus = adv.status;
+      if (!isDraft && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'petty_cash_advance_payment',
+          documentKey: 'pettyCashAdvancePayment',
+          entityId: adv.id,
+          docNo: adv.docNo,
+          title: `Petty Cash Advance Payment: ${adv.requesterName}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(baseAmount),
+          baseCurrencyCode: baseCurrency,
+          department: adv.departmentName,
+          currency: cur.code,
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          isAdvanceApproved = true;
+          effectiveAdvanceStatus = 'Paid';
+        } else {
+          isAdvanceApproved = false;
+          effectiveAdvanceStatus = 'Pending Approval';
+          if (typeof tx.pettyCashAdvance?.update === 'function') {
+            await tx.pettyCashAdvance.update({
+              where: { id: adv.id },
+              data: { status: 'Pending Approval', updateUserId: user.id },
+            });
+          }
+        }
+      }
+
+      // Only hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
+      if (!isDraft && isAdvanceApproved && this.glAccounting) {
         const isBankMode = String(dto.paymentType || '').toLowerCase().includes('bank');
         await this.glAccounting.postJournalEntry({
           postingDate: adv.docDate,
@@ -1384,9 +1421,9 @@ export class PettyCashService {
         entityType: 'petty_cash_advance',
         entityId: adv.id,
         docNo: adv.docNo,
-        action: 'DISBURSE',
-        step: `Disbursed Petty Cash Advance ${adv.docNo} (${cur.code} ${dto.amountPaid})`,
-        toStatus: adv.status,
+        action: isAdvanceApproved && !isDraft ? 'DISBURSE' : isDraft ? 'SAVE_DRAFT' : 'SUBMIT',
+        step: `${isDraft ? 'Saved Draft' : isAdvanceApproved ? 'Disbursed' : 'Submitted (Pending Approval)'} Petty Cash Advance ${adv.docNo} (${cur.code} ${dto.amountPaid})`,
+        toStatus: effectiveAdvanceStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -1997,61 +2034,12 @@ export class PettyCashService {
           }
         }
 
-        if (this.glAccounting) {
-          const retFloat =
-            advance?.floatAccountId && tx.floatAccount?.findUnique
-              ? await tx.floatAccount.findUnique({ where: { id: advance.floatAccountId } })
-              : null;
-          const isBankReturn = String(ret.receiptType || '').toLowerCase().includes('bank');
-          await this.glAccounting.postJournalEntry({
-            postingDate: ret.docDate,
-            documentDate: ret.docDate,
-            companyId: scope.companyId,
-            branchId: scope.branchId,
-            outletId: scope.outletId,
-            sourceEntityType: 'petty_cash_return',
-            sourceEntityId: ret.id,
-            sourceDocNo: ret.docNo,
-            sourceEventKey: `petty_cash_return:${ret.id}:POST`,
-            memo: `Auto-posted Petty Cash Unused Return ${ret.docNo} (${sub.employeeName})`,
-            userId: user.id,
-            enforceCashGlBalance: false,
-            lines: [
-              {
-                ...(isBankReturn
-                  ? { mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT }
-                  : retFloat?.glAccountId
-                    ? { glAccountId: retFloat.glAccountId }
-                    : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
-                currencyCode: 'MVR',
-                exRate: retRate,
-                debitAmount: enteredReturnAmount,
-                branchId: scope.branchId,
-                outletId: scope.outletId,
-                floatAccountId: retFloat?.id || null,
-                description: `Cash returned to ${ret.bankOrCashAccount} (${ret.docNo})`,
-              },
-              {
-                mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
-                currencyCode: 'MVR',
-                exRate: retRate,
-                creditAmount: enteredReturnAmount,
-                branchId: scope.branchId,
-                outletId: scope.outletId,
-                departmentId: sub.departmentId,
-                description: `Clear Employee Advance via Cash Return ${ret.docNo}`,
-              },
-            ],
-            tx,
-          });
-        }
-
         await this.auditService.log({
           entityType: 'petty_cash_return',
           entityId: ret.id,
           docNo: ret.docNo,
           action: 'AUTO_RETURN_POST',
-          step: `Auto-posted Return Receipt ${ret.docNo} (MVR ${toNumber(enteredReturnAmount).toFixed(2)}) linked to Bill Submission ${sub.docNo}`,
+          step: `Auto-created Return Receipt ${ret.docNo} (MVR ${toNumber(enteredReturnAmount).toFixed(2)}) linked to Bill Submission ${sub.docNo}`,
           toStatus: ret.status,
           performedById: user.id,
           performedByName: user.fullName,
@@ -2060,6 +2048,7 @@ export class PettyCashService {
       }
 
       let effectiveBillStatus = sub.status;
+      let isBillAutoApproved = false;
       if (typeof this.approvalsService?.initiateApproval === 'function') {
         const { baseCurrency: billBaseCur, baseAmount: billBaseAmt } = await this.fxResolver.convertToBase(
           toNumber(totalBillBase),
@@ -2084,12 +2073,28 @@ export class PettyCashService {
           tx,
         });
         if (approvalRes?.autoApproved) {
+          isBillAutoApproved = true;
           effectiveBillStatus = 'Verified & Settled';
           await tx.pettyCashBillSubmission.update({
             where: { id: sub.id },
             data: { status: 'Verified & Settled', verifiedById: user.id, verifiedAt: new Date(), updateUserId: user.id },
           });
           await this.postBillSettlementJournal(sub.id, user.id, tx);
+        }
+      }
+
+      // If inline return was auto-created above, ONLY post its GL once the bill is Approved (never while Pending Verification/Approval)
+      if (enteredReturnAmount.gt(0) && typeof tx.pettyCashReturn?.findFirst === 'function') {
+        const inlineRet = await tx.pettyCashReturn.findFirst({ where: { billSubmissionId: sub.id }, orderBy: { id: 'desc' } });
+        if (inlineRet) {
+          if (isBillAutoApproved) {
+            await postApprovedPettyCashReturnGl(tx, this.glAccounting, inlineRet.id, user.id);
+          } else if (typeof tx.pettyCashReturn?.update === 'function') {
+            await tx.pettyCashReturn.update({
+              where: { id: inlineRet.id },
+              data: { status: 'Pending Approval', updateUserId: user.id },
+            });
+          }
         }
       }
 
@@ -2292,6 +2297,21 @@ export class PettyCashService {
 
       if (decision === 'approve') {
         await this.postBillSettlementJournal(bill.id, user.id, tx);
+        // Also finalize and post GL for any inline cash return that awaited this bill's approval
+        if (typeof tx.pettyCashReturn?.findMany === 'function') {
+          const pendingReturns = await tx.pettyCashReturn.findMany({
+            where: { billSubmissionId: bill.id, status: 'Pending Approval' },
+          });
+          for (const pr of pendingReturns) {
+            if (typeof tx.pettyCashReturn?.update === 'function') {
+              await tx.pettyCashReturn.update({
+                where: { id: pr.id },
+                data: { status: 'Receipt Issued & Settled', updateUserId: user.id },
+              });
+            }
+            await postApprovedPettyCashReturnGl(tx, this.glAccounting, pr.id, user.id);
+          }
+        }
       } else if (this.glAccounting) {
         await this.glAccounting.reverseBySource(
           {
@@ -2653,7 +2673,44 @@ export class PettyCashService {
         }
       }
 
-      if (dto.status !== 'Draft' && this.glAccounting) {
+      const isReturnDraft = dto.status === 'Draft';
+      let isReturnApproved = !isReturnDraft;
+      let effectiveReturnStatus = ret.status;
+      if (!isReturnDraft && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'petty_cash_return',
+          documentKey: 'pettyCashReturn',
+          entityId: ret.id,
+          docNo: ret.docNo,
+          title: `Petty Cash Return: ${ret.requesterName}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(baseAmount),
+          baseCurrencyCode: baseCurrency,
+          department: ret.departmentName,
+          currency: cur.code,
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          isReturnApproved = true;
+          effectiveReturnStatus = 'Receipt Issued & Settled';
+        } else {
+          isReturnApproved = false;
+          effectiveReturnStatus = 'Pending Approval';
+          if (typeof tx.pettyCashReturn?.update === 'function') {
+            await tx.pettyCashReturn.update({
+              where: { id: ret.id },
+              data: { status: 'Pending Approval', updateUserId: user.id },
+            });
+          }
+        }
+      }
+
+      // Only hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
+      if (!isReturnDraft && isReturnApproved && this.glAccounting) {
         const retFloat =
           adv?.floatAccountId && tx.floatAccount?.findUnique
             ? await tx.floatAccount.findUnique({ where: { id: adv.floatAccountId } })
@@ -2706,9 +2763,9 @@ export class PettyCashService {
         entityType: 'petty_cash_return',
         entityId: ret.id,
         docNo: ret.docNo,
-        action: 'RETURN_RECEIPT',
-        step: `Issued Advance Return Receipt ${ret.docNo} (${cur.code} ${dto.returnAmount})`,
-        toStatus: ret.status,
+        action: isReturnDraft ? 'SAVE_DRAFT' : isReturnApproved ? 'RETURN_RECEIPT' : 'SUBMIT',
+        step: `${isReturnDraft ? 'Saved Draft' : isReturnApproved ? 'Issued' : 'Submitted (Pending Approval)'} Advance Return Receipt ${ret.docNo} (${cur.code} ${dto.returnAmount})`,
+        toStatus: effectiveReturnStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,
@@ -2865,7 +2922,35 @@ export class PettyCashService {
         });
       }
 
-      if (created.status === 'Approved') {
+      let effectiveFloatReimbStatus = created.status;
+      if (created.status !== 'Draft' && created.status !== 'Approved' && typeof this.approvalsService?.initiateApproval === 'function') {
+        const approvalRes = await this.approvalsService.initiateApproval({
+          entityType: 'float_reimbursement',
+          documentKey: 'floatReimbursement',
+          entityId: created.id,
+          docNo: created.docNo,
+          title: `Float Reimbursement: ${created.floatAccountName}`,
+          companyId: scope.companyId,
+          branchId: scope.branchId,
+          outletId: scope.outletId,
+          submittedById: user.id,
+          amountBase: toNumber(running),
+          baseCurrencyCode: baseInfo.code,
+          originatorRemarks: dto.narration || undefined,
+          tx,
+        });
+        if (approvalRes?.autoApproved) {
+          effectiveFloatReimbStatus = 'Approved';
+          if (typeof tx.floatReimbursement?.update === 'function') {
+            await tx.floatReimbursement.update({
+              where: { id: created.id },
+              data: { status: 'Approved', updateUserId: user.id },
+            });
+          }
+        }
+      }
+
+      if (effectiveFloatReimbStatus === 'Approved') {
         await this.postFloatReimbursementJournal(created.id, user.id, tx);
       }
 
@@ -2873,9 +2958,9 @@ export class PettyCashService {
         entityType: 'float_reimbursement',
         entityId: created.id,
         docNo: created.docNo,
-        action: 'CREATE',
+        action: effectiveFloatReimbStatus === 'Approved' ? 'AUTO_APPROVE' : 'CREATE',
         step: `Created Float Reimbursement Claim ${created.docNo} (${baseInfo.code} ${toNumber(running)})`,
-        toStatus: created.status,
+        toStatus: effectiveFloatReimbStatus,
         performedById: user.id,
         performedByName: user.fullName,
         tx,

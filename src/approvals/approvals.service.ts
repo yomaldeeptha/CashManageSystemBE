@@ -16,6 +16,18 @@ import {
   GlAccountingService,
   GlPostingLineInput,
 } from '../common/services/gl-accounting.service';
+import {
+  finalizeAndPostApprovedPayoutReimbursementGl,
+  postApprovedCashDepositGl,
+  postApprovedCashierPaymentGl,
+  postApprovedCashierSettlementGl,
+  postApprovedMainCashReceiptGl,
+  postApprovedMainCashierPaymentGl,
+  postApprovedMainCashierSettlementGl,
+  postApprovedOutletBankDepositGl,
+  postApprovedPettyCashAdvanceGl,
+  postApprovedPettyCashReturnGl,
+} from '../common/services/document-gl-posting.helper';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { applyEntityScopeToWhere, getEffectiveScope, isUnrestrictedAdmin } from '../common/utils/scope.util';
 import {
@@ -1493,7 +1505,9 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
-      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+      if (this.glAccounting && nextDocStatus === 'Approved') {
+        await postApprovedCashDepositGl(tx, this.glAccounting, instance.entityId, actor.id);
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
         await this.glAccounting.reverseBySource(
           {
             sourceEntityType: 'cash_deposit',
@@ -1659,6 +1673,21 @@ export class ApprovalsService {
             tx,
           });
         }
+        // Also finalize and post GL for any inline cash return that awaited this bill's approval
+        if (typeof tx.pettyCashReturn?.findMany === 'function') {
+          const pendingReturns = await tx.pettyCashReturn.findMany({
+            where: { billSubmissionId: bill.id, status: 'Pending Approval' },
+          });
+          for (const pr of pendingReturns) {
+            if (typeof tx.pettyCashReturn?.update === 'function') {
+              await tx.pettyCashReturn.update({
+                where: { id: pr.id },
+                data: { status: 'Receipt Issued & Settled', updateUserId: actor.id },
+              });
+            }
+            await postApprovedPettyCashReturnGl(tx, this.glAccounting, pr.id, actor.id);
+          }
+        }
       } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
         await this.glAccounting.reverseBySource(
           {
@@ -1690,7 +1719,9 @@ export class ApprovalsService {
         where: { id: instance.entityId },
         data: { status: nextDocStatus === 'Approved' ? 'Paid' : nextDocStatus, updateUserId: actor.id },
       });
-      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+      if (this.glAccounting && nextDocStatus === 'Approved') {
+        await postApprovedPettyCashAdvanceGl(tx, this.glAccounting, instance.entityId, actor.id);
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
         await this.glAccounting.reverseBySource(
           {
             sourceEntityType: 'petty_cash_advance_payment',
@@ -1711,7 +1742,9 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
-      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+      if (this.glAccounting && nextDocStatus === 'Approved') {
+        await postApprovedPettyCashReturnGl(tx, this.glAccounting, instance.entityId, actor.id);
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
         await this.glAccounting.reverseBySource(
           {
             sourceEntityType: 'petty_cash_return',
@@ -1766,7 +1799,9 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
-      if (
+      if (this.glAccounting && nextDocStatus === 'Approved') {
+        await postApprovedCashierPaymentGl(tx, this.glAccounting, instance.entityId, actor.id);
+      } else if (
         ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus) &&
         !['Rejected', 'Draft', 'Cancelled'].includes(oldPay.approvalStatus)
       ) {
@@ -1823,7 +1858,9 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
-      if (
+      if (this.glAccounting && nextDocStatus === 'Approved') {
+        await postApprovedMainCashierPaymentGl(tx, this.glAccounting, instance.entityId, actor.id);
+      } else if (
         ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus) &&
         !['Rejected', 'Draft', 'Cancelled'].includes(oldPay.approvalStatus)
       ) {
@@ -1879,6 +1916,19 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
+      if (this.glAccounting && nextDocStatus === 'Approved') {
+        await postApprovedCashierSettlementGl(tx, this.glAccounting, instance.entityId, actor.id);
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'cashier_settlement',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
+      }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
           action: changeAction,
@@ -1892,6 +1942,67 @@ export class ApprovalsService {
           tx,
         });
       }
+    } else if (instance.entityType === 'main_cash_collection') {
+      const oldRec = await tx.cashCollectionReceipt.findUnique({ where: { id: instance.entityId } });
+      if (!oldRec) return;
+      const mappedRecStatus =
+        nextDocStatus === 'Approved' ? 'Posted to General Ledger' : nextDocStatus;
+      const nextRec = await tx.cashCollectionReceipt.update({
+        where: { id: instance.entityId },
+        data: {
+          postedStatus: mappedRecStatus,
+          ...(nextDocStatus === 'Approved' ? { postedById: actor.id, postedByName: actor.fullName } : {}),
+          updateUserId: actor.id,
+        },
+      });
+      if (nextDocStatus === 'Approved') {
+        if (oldRec.settlementId && tx.cashierSettlement?.findUnique && tx.cashierSettlement?.update) {
+          const linkedSet = await tx.cashierSettlement.findUnique({ where: { id: oldRec.settlementId } });
+          if (linkedSet && ['Pending', 'Pending Acceptance', 'Submitted', 'Under Review'].includes(linkedSet.status)) {
+            await tx.cashierSettlement.update({
+              where: { id: linkedSet.id },
+              data: {
+                status: 'Accepted & Settled',
+                acceptedById: actor.id,
+                acceptedAt: new Date(),
+                updateUserId: actor.id,
+              },
+            });
+          }
+        }
+        if (this.glAccounting) {
+          await postApprovedMainCashReceiptGl(
+            tx,
+            this.glAccounting,
+            instance.entityId,
+            actor.id,
+            actor.employeeId ?? null,
+          );
+        }
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        await this.glAccounting.reverseBySource(
+          {
+            sourceEntityType: 'cash_collection_receipt',
+            sourceEntityId: instance.entityId,
+            reason: comment || auditStep,
+            userId: actor.id,
+          },
+          tx,
+        );
+      }
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'CashCollectionReceipt',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldRec,
+          newValues: nextRec,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
     } else if (instance.entityType === 'main_cashier_settlement') {
       const oldSet = await tx.mainCashierSettlement.findUnique({ where: { id: instance.entityId } });
       if (!oldSet) return;
@@ -1899,7 +2010,9 @@ export class ApprovalsService {
         where: { id: instance.entityId },
         data: { status: nextDocStatus, updateUserId: actor.id },
       });
-      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+      if (this.glAccounting && nextDocStatus === 'Approved') {
+        await postApprovedMainCashierSettlementGl(tx, this.glAccounting, instance.entityId, actor.id);
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
         await this.glAccounting.reverseBySource(
           {
             sourceEntityType: 'main_cashier_settlement',
@@ -1923,6 +2036,53 @@ export class ApprovalsService {
           tx,
         });
       }
+    } else if (instance.entityType === 'payout_reimbursement') {
+      const oldReimb = await tx.cashierPayoutReimbursement.findUnique({ where: { id: instance.entityId } });
+      if (!oldReimb) return;
+      const mappedReimbStatus = nextDocStatus === 'Approved' ? 'Completed' : nextDocStatus;
+      const nextReimb = await tx.cashierPayoutReimbursement.update({
+        where: { id: instance.entityId },
+        data: { status: mappedReimbStatus, updateUserId: actor.id },
+      });
+      if (nextDocStatus === 'Approved') {
+        await finalizeAndPostApprovedPayoutReimbursementGl(
+          tx,
+          this.glAccounting,
+          instance.entityId,
+          actor.id,
+        );
+      } else if (['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+        // Release reserved items so rejected reimbursement vouchers can be included in a fresh reimbursement
+        if (oldReimb.status === 'Pending Approval' && tx.cashierPayoutReimbursementItem?.deleteMany) {
+          await tx.cashierPayoutReimbursementItem.deleteMany({
+            where: { reimbursementId: instance.entityId },
+          });
+        }
+        if (this.glAccounting) {
+          await this.glAccounting.reverseBySource(
+            {
+              sourceEntityType: 'cashier_payout_reimbursement',
+              sourceEntityId: instance.entityId,
+              reason: comment || auditStep,
+              userId: actor.id,
+            },
+            tx,
+          );
+        }
+      }
+      if (this.changeLogService) {
+        await this.changeLogService.logAction({
+          action: changeAction,
+          tableName: 'CashierPayoutReimbursement',
+          recordId: instance.entityId,
+          recordCode: instance.docNo,
+          oldValues: oldReimb,
+          newValues: nextReimb,
+          description: auditStep,
+          actor,
+          tx,
+        });
+      }
     } else if (instance.entityType === 'outlet_bank_deposit') {
       const oldBd = await tx.outletBankDeposit.findUnique({
         where: { id: instance.entityId },
@@ -1939,7 +2099,28 @@ export class ApprovalsService {
         where: { id: instance.entityId },
         data: { status: mappedStatus, updateUserId: actor.id },
       });
-      if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
+      if (nextDocStatus === 'Approved') {
+        if (oldBd.processFlowDecision === 'bank' && oldBd.collectionItems.length > 0) {
+          const fullySettledIds = oldBd.collectionItems
+            .filter((item) => item.cashDepositId != null && toDecimal(item.balance).lte(0.009))
+            .map((item) => item.cashDepositId as number);
+          if (fullySettledIds.length > 0) {
+            await tx.cashDeposit.updateMany({
+              where: { id: { in: fullySettledIds }, status: { in: ['Approved', 'Submitted', 'Handover Verified'] } },
+              data: { status: 'Posted', updateUserId: actor.id },
+            });
+          }
+        }
+        if (this.glAccounting) {
+          await postApprovedOutletBankDepositGl(
+            tx,
+            this.glAccounting,
+            instance.entityId,
+            actor.id,
+            actor.employeeId ?? null,
+          );
+        }
+      } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
         await this.glAccounting.reverseBySource(
           {
             sourceEntityType: 'outlet_bank_deposit',
@@ -1949,17 +2130,6 @@ export class ApprovalsService {
           },
           tx,
         );
-      }
-      if (nextDocStatus === 'Approved' && oldBd.processFlowDecision === 'bank' && oldBd.collectionItems.length > 0) {
-        const fullySettledIds = oldBd.collectionItems
-          .filter((item) => item.cashDepositId != null && toDecimal(item.balance).lte(0.009))
-          .map((item) => item.cashDepositId as number);
-        if (fullySettledIds.length > 0) {
-          await tx.cashDeposit.updateMany({
-            where: { id: { in: fullySettledIds }, status: 'Approved' },
-            data: { status: 'Posted', updateUserId: actor.id },
-          });
-        }
       }
       if (this.changeLogService) {
         await this.changeLogService.logAction({
