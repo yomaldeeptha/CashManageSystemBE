@@ -1575,14 +1575,72 @@ export class ApprovalsService {
           : nextDocStatus === 'Draft'
             ? 'Draft / Pending'
             : nextDocStatus;
+      const wasAlreadySettled = bill.status === 'Verified & Settled';
       const nextBill = await tx.pettyCashBillSubmission.update({
         where: { id: instance.entityId },
         data: {
           status: mappedStatus,
-          ...(nextDocStatus === 'Approved' ? { verifiedById: actor.id, verifiedAt: new Date() } : {}),
+          ...(nextDocStatus === 'Approved' ? { approverAction: 'Approved', verifiedById: actor.id, verifiedAt: new Date() } : {}),
+          ...(nextDocStatus === 'Rejected' ? { approverAction: 'Rejected' } : {}),
           updateUserId: actor.id,
         },
       });
+      // When approved directly via Approval Center (without prior register verify),
+      // settle the linked Advance, IOU, and Request atomically (guarded by !wasAlreadySettled).
+      if (nextDocStatus === 'Approved' && !wasAlreadySettled && bill.advanceId && typeof tx.pettyCashAdvance?.findUnique === 'function') {
+        const adv = await tx.pettyCashAdvance.findUnique({ where: { id: bill.advanceId } });
+        if (adv) {
+          const advRate = toDecimal(adv.exRate).gt(0) ? toDecimal(adv.exRate) : new Decimal(1);
+          const billInAdvNative = roundMoney(toDecimal(bill.totalBillAmount).div(advRate));
+          const nextSettledNative = toDecimal(adv.settledAmount).plus(billInAdvNative);
+          const nextDueNative = Decimal.max(
+            0,
+            toDecimal(adv.amountPaid).minus(nextSettledNative).minus(toDecimal(adv.refundAmount)),
+          );
+          const fullyClosed = nextDueNative.lt(0.01);
+          await tx.pettyCashAdvance.update({
+            where: { id: adv.id },
+            data: {
+              settledAmount: toPrismaDecimal(nextSettledNative),
+              balanceDue: toPrismaDecimal(nextDueNative),
+              settledStatus: fullyClosed ? 'Fully Settled' : 'Half Settled',
+              status: fullyClosed ? 'Settled' : 'Paid',
+              updateUserId: actor.id,
+            },
+          });
+          if (typeof tx.pettyCashIOU?.findFirst === 'function') {
+            const existingIou = await tx.pettyCashIOU.findFirst({ where: { advanceId: adv.id } });
+            if (existingIou) {
+              const nextIouSettledBase = toDecimal(existingIou.settledAmount).plus(toDecimal(bill.totalBillAmount));
+              const nextIouPendingBase = Decimal.max(
+                0,
+                toDecimal(existingIou.advAmount).minus(nextIouSettledBase).minus(toDecimal(existingIou.returnAmount)),
+              );
+              await tx.pettyCashIOU.update({
+                where: { id: existingIou.id },
+                data: {
+                  settledAmount: toPrismaDecimal(nextIouSettledBase),
+                  pendingAmount: toPrismaDecimal(nextIouPendingBase),
+                  settledVfApproved: fullyClosed ? 'Verified' : 'Pending Return',
+                  status: fullyClosed ? 'Fully Closed' : 'Active Advance',
+                  updateUserId: actor.id,
+                },
+              });
+            }
+          }
+          if (adv.requestId && typeof tx.pettyCashRequest?.update === 'function') {
+            await tx.pettyCashRequest.update({
+              where: { id: adv.requestId },
+              data: {
+                settledAmount: toPrismaDecimal(nextSettledNative),
+                settledDate: new Date(),
+                status: fullyClosed ? 'Settled' : 'Paid',
+                updateUserId: actor.id,
+              },
+            });
+          }
+        }
+      }
       if (this.glAccounting && nextDocStatus === 'Approved' && bill.lines && bill.lines.length > 0) {
         const catIds = Array.from(
           new Set(
@@ -2147,6 +2205,7 @@ export class ApprovalsService {
     } else if (instance.entityType === 'float_reimbursement') {
       const oldFr = await tx.floatReimbursement.findUnique({ where: { id: instance.entityId } });
       if (!oldFr) return;
+      const wasAlreadyApproved = oldFr.status === 'Approved';
       const nextFr = await tx.floatReimbursement.update({
         where: { id: instance.entityId },
         data: {
@@ -2154,49 +2213,61 @@ export class ApprovalsService {
           updateUserId: actor.id,
         },
       });
-      if (this.glAccounting && nextDocStatus === 'Approved' && toDecimal(oldFr.reimburseAmount).gt(0)) {
+      if (nextDocStatus === 'Approved' && toDecimal(oldFr.reimburseAmount).gt(0)) {
         const floatAcc =
           oldFr.floatAccountId && tx.floatAccount?.findUnique
             ? await tx.floatAccount.findUnique({ where: { id: oldFr.floatAccountId } })
             : null;
-        await this.glAccounting.postJournalEntry({
-          postingDate: oldFr.docDate,
-          documentDate: oldFr.docDate,
-          companyId: oldFr.companyId,
-          branchId: oldFr.branchId,
-          outletId: oldFr.outletId,
-          sourceEntityType: 'float_reimbursement',
-          sourceEntityId: oldFr.id,
-          sourceDocNo: oldFr.docNo,
-          sourceEventKey: `float_reimbursement:${oldFr.id}:POST`,
-          memo: `Petty Cash Float Reimbursement ${oldFr.docNo} (${oldFr.floatAccountName})`,
-          userId: actor.id,
-          enforceCashGlBalance: false,
-          lines: [
-            {
-              ...(floatAcc?.glAccountId
-                ? { glAccountId: floatAcc.glAccountId }
-                : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
-              currencyCode: oldFr.baseCurrencyCode || 'MVR',
-              exRate: new Decimal(1),
-              debitAmount: toDecimal(oldFr.reimburseAmount),
-              branchId: oldFr.branchId,
-              outletId: oldFr.outletId,
-              floatAccountId: oldFr.floatAccountId,
-              description: `Replenish Petty Cash Float (${oldFr.floatAccountName})`,
+        if (floatAcc && !wasAlreadyApproved && typeof tx.floatAccount?.update === 'function') {
+          const nextFloatBal = roundMoney(toDecimal(floatAcc.currentBalance).plus(toDecimal(oldFr.reimburseAmount)));
+          await tx.floatAccount.update({
+            where: { id: floatAcc.id },
+            data: {
+              currentBalance: toPrismaDecimal(nextFloatBal),
+              updateUserId: actor.id,
             },
-            {
-              mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
-              currencyCode: oldFr.baseCurrencyCode || 'MVR',
-              exRate: new Decimal(1),
-              creditAmount: toDecimal(oldFr.reimburseAmount),
-              branchId: oldFr.branchId,
-              outletId: oldFr.outletId,
-              description: `Treasury Bank Funding for Float Reimbursement ${oldFr.docNo}`,
-            },
-          ],
-          tx,
-        });
+          });
+        }
+        if (this.glAccounting) {
+          await this.glAccounting.postJournalEntry({
+            postingDate: oldFr.docDate,
+            documentDate: oldFr.docDate,
+            companyId: oldFr.companyId,
+            branchId: oldFr.branchId,
+            outletId: oldFr.outletId,
+            sourceEntityType: 'float_reimbursement',
+            sourceEntityId: oldFr.id,
+            sourceDocNo: oldFr.docNo,
+            sourceEventKey: `float_reimbursement:${oldFr.id}:POST`,
+            memo: `Petty Cash Float Reimbursement ${oldFr.docNo} (${oldFr.floatAccountName})`,
+            userId: actor.id,
+            enforceCashGlBalance: false,
+            lines: [
+              {
+                ...(floatAcc?.glAccountId
+                  ? { glAccountId: floatAcc.glAccountId }
+                  : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
+                currencyCode: oldFr.baseCurrencyCode || 'MVR',
+                exRate: new Decimal(1),
+                debitAmount: toDecimal(oldFr.reimburseAmount),
+                branchId: oldFr.branchId,
+                outletId: oldFr.outletId,
+                floatAccountId: oldFr.floatAccountId,
+                description: `Replenish Petty Cash Float (${oldFr.floatAccountName})`,
+              },
+              {
+                mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+                currencyCode: oldFr.baseCurrencyCode || 'MVR',
+                exRate: new Decimal(1),
+                creditAmount: toDecimal(oldFr.reimburseAmount),
+                branchId: oldFr.branchId,
+                outletId: oldFr.outletId,
+                description: `Treasury Bank Funding for Float Reimbursement ${oldFr.docNo}`,
+              },
+            ],
+            tx,
+          });
+        }
       } else if (this.glAccounting && ['Rejected', 'Draft', 'Cancelled'].includes(nextDocStatus)) {
         await this.glAccounting.reverseBySource(
           {

@@ -2339,6 +2339,19 @@ export class PettyCashService {
       });
     });
 
+    // Sync any open Approval Center workflow instance for this bill submission so
+    // approvalStatus never stays stale as "Pending" after direct register verification.
+    if (this.approvalsService && typeof this.approvalsService.decideByEntity === 'function') {
+      try {
+        await this.approvalsService.decideByEntity(user, 'petty_cash_bill', id, {
+          decision,
+          comment: body?.remark || `${nextStatus} from Bill Submission register`,
+        });
+      } catch {
+        // Ignore if no pending approval workflow instance exists for this bill
+      }
+    }
+
     const list = await this.listBillSubmissions(user);
     return list.find((b) => b.id === id);
   }
@@ -3174,6 +3187,9 @@ export class PettyCashService {
 
     const mvrFloats = floats.filter((f) => f.currency?.code === 'MVR');
     const activeFloats = mvrFloats.length > 0 ? mvrFloats : floats;
+    const primaryFloat =
+      activeFloats.find((f) => toNumber(f.baseLimit) > 0 || toNumber(f.currentBalance) > 0) ||
+      activeFloats[0];
 
     const floatAmount = activeFloats.reduce((s, f) => s + toNumber(f.baseLimit), 0);
     const cashInHand = activeFloats.reduce((s, f) => s + toNumber(f.currentBalance), 0);
@@ -3183,8 +3199,8 @@ export class PettyCashService {
     const reimbursementClaim = reimbFromClaims > 0 ? reimbFromClaims : verifiedBillsTotal;
 
     return {
-      currency: activeFloats[0]?.currency?.code || 'MVR',
-      floatAccountName: activeFloats[0]?.name || 'Petty Cash Float (MVR)',
+      currency: primaryFloat?.currency?.code || 'MVR',
+      floatAccountName: primaryFloat?.name || 'Petty Cash Float (MVR)',
       floatAmount: toNumber(floatAmount),
       reimbursementClaim: toNumber(reimbursementClaim),
       settledAdvances: toNumber(settledAdvances),
