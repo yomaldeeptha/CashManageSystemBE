@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseIntPipe,
@@ -98,6 +99,15 @@ export class AccountingController {
     @Body() dto: UpsertDeterminationRuleDto,
   ) {
     return this.service.upsertDeterminationRule(user, dto);
+  }
+
+  @Delete('determination/:id')
+  @ApiOperation({ summary: 'Remove a company-specific Account Determination override (reverts to System Default)' })
+  deleteDetermination(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.deleteDeterminationRule(user, id);
   }
 
   @Get('determination/preview')

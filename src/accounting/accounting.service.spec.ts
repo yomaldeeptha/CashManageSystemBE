@@ -229,6 +229,92 @@ describe('AccountingService (COA, Determination, Manual Journals, Periods, Openi
     ).rejects.toThrow(/inactive GL Account/);
   });
 
+  it('isolates System Default rules from company overrides in listDeterminationRules', async () => {
+    const prisma = {
+      ...scopeMocks(),
+      glAccountMapping: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 1,
+            companyId: null,
+            company: null,
+            branchId: null,
+            mappingKey: 'BANK_MAIN_ACCOUNT',
+            sourceDocType: 'main_cashier_settlement',
+            eventType: 'POST',
+            debitOrCredit: 'Debit',
+            glAccountId: 7,
+            glAccount: { id: 7, code: '1040', name: 'Corporate Main Bank A/C', accountType: 'Asset', isActive: true, isHeader: false },
+            allowManualOverride: false,
+            effectiveFrom: null,
+            effectiveTo: null,
+            description: 'Default bank',
+            isActive: true,
+          },
+          {
+            id: 2,
+            companyId: 1,
+            company: { id: 1, code: 'BFM', name: 'BFM' },
+            branchId: null,
+            mappingKey: 'BANK_MAIN_ACCOUNT',
+            sourceDocType: 'main_cashier_settlement',
+            eventType: 'POST',
+            debitOrCredit: 'Debit',
+            glAccountId: 18,
+            glAccount: { id: 18, code: '255556', name: 'Bank Account', accountType: 'Asset', isActive: true, isHeader: false },
+            allowManualOverride: false,
+            effectiveFrom: null,
+            effectiveTo: null,
+            description: 'BFM bank override',
+            isActive: true,
+          },
+        ]),
+      },
+    } as unknown as PrismaService;
+
+    const service = makeService(prisma);
+    const defaultView = await service.listDeterminationRules(adminUser);
+    const bankDefault = defaultView.standardKeys.find((k) => k.mappingKey === 'BANK_MAIN_ACCOUNT');
+    expect(bankDefault?.effectiveGlCode).toBe('1040');
+    expect(bankDefault?.ruleScope).toBe('default');
+    expect(bankDefault?.companyOverrideCount).toBe(1);
+    expect(defaultView.rules.every((r) => r.companyId === null)).toBe(true);
+
+    const bfmView = await service.listDeterminationRules(adminUser, 1);
+    const bankBfm = bfmView.standardKeys.find((k) => k.mappingKey === 'BANK_MAIN_ACCOUNT');
+    expect(bankBfm?.effectiveGlCode).toBe('255556');
+    expect(bankBfm?.ruleScope).toBe('override');
+    expect(bankBfm?.overrideRuleId).toBe(2);
+  });
+
+  it('blocks deleting System Default determination rules but allows resetting a Company Override', async () => {
+    const deleteMock = jest.fn().mockResolvedValue({ id: 2 });
+    const prisma = {
+      ...scopeMocks(),
+      glAccountMapping: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 1, companyId: null, mappingKey: 'BANK_MAIN_ACCOUNT' })
+          .mockResolvedValueOnce({
+            id: 2,
+            companyId: 1,
+            mappingKey: 'BANK_MAIN_ACCOUNT',
+            company: { id: 1, name: 'BFM' },
+            glAccount: { id: 18, code: '255556', name: 'Bank Account' },
+          }),
+        delete: deleteMock,
+      },
+      $transaction: jest.fn(async (cb) => cb({ glAccountMapping: { delete: deleteMock } })),
+    } as unknown as PrismaService;
+
+    const service = makeService(prisma);
+    await expect(service.deleteDeterminationRule(adminUser, 1)).rejects.toThrow(/System Default/);
+
+    const res = await service.deleteDeterminationRule(adminUser, 2);
+    expect(res).toEqual({ deleted: true, id: 2, mappingKey: 'BANK_MAIN_ACCOUNT', companyId: 1 });
+    expect(deleteMock).toHaveBeenCalledWith({ where: { id: 2 } });
+  });
+
   it('rejects manual journal lines targeting system-controlled accounts for non-ADM users', async () => {
     const prisma = {
       ...scopeMocks(),

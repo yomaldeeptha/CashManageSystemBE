@@ -431,11 +431,28 @@ export class AccountingService {
   // 2. ACCOUNT DETERMINATION & POSTING RULES
   // ==========================================================================
 
+  private getMappingModuleGroup(key: GlMappingKey): 'cash_banking' | 'petty_cash' | 'variance_system' {
+    switch (key) {
+      case GL_MAPPING_KEYS.PETTY_CASH_FLOAT:
+      case GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE:
+      case GL_MAPPING_KEYS.PETTY_CASH_EXPENSE_DEFAULT:
+      case GL_MAPPING_KEYS.EMPLOYEE_PAYABLE_CLEARING:
+        return 'petty_cash';
+      case GL_MAPPING_KEYS.CASH_OVER_SHORT_VARIANCE:
+      case GL_MAPPING_KEYS.BANK_CHARGES_EXPENSE:
+      case GL_MAPPING_KEYS.ROUNDING_DIFFERENCE:
+      case GL_MAPPING_KEYS.OPENING_BALANCE_EQUITY:
+        return 'variance_system';
+      default:
+        return 'cash_banking';
+    }
+  }
+
   async listDeterminationRules(user: AuthenticatedUser, companyId?: number) {
     if (companyId) {
       await assertEntityScope(this.prisma, user, { companyId });
     }
-    const rules = await this.prisma.glAccountMapping.findMany({
+    const allRules = await this.prisma.glAccountMapping.findMany({
       where: companyId ? { OR: [{ companyId }, { companyId: null }] } : {},
       include: {
         glAccount: true,
@@ -444,23 +461,80 @@ export class AccountingService {
       orderBy: [{ mappingKey: 'asc' }, { companyId: 'asc' }],
     });
 
-    const mappedKeys = new Set(rules.filter((r) => r.isActive).map((r) => r.mappingKey));
+    // When viewing System Default (no companyId), scope strictly to companyId === null
+    // so company-specific overrides never leak into System Default selection.
+    const scopedRules = companyId
+      ? allRules
+      : allRules.filter((r) => r.companyId === null);
+
+    const overrideCountByKey = new Map<string, number>();
+    for (const r of allRules) {
+      if (r.isActive && r.companyId !== null) {
+        overrideCountByKey.set(r.mappingKey, (overrideCountByKey.get(r.mappingKey) || 0) + 1);
+      }
+    }
+
+    const defaultRuleByKey = new Map<string, (typeof allRules)[number]>();
+    const companyRuleByKey = new Map<string, (typeof allRules)[number]>();
+    for (const r of scopedRules) {
+      if (!r.isActive) continue;
+      if (r.companyId === null) {
+        defaultRuleByKey.set(r.mappingKey, r);
+      } else if (companyId && r.companyId === companyId) {
+        companyRuleByKey.set(r.mappingKey, r);
+      }
+    }
+
+    const mappedKeys = new Set<string>([
+      ...defaultRuleByKey.keys(),
+      ...companyRuleByKey.keys(),
+    ]);
     const missingRequiredKeys = (Object.keys(GL_MAPPING_KEYS) as GlMappingKey[]).filter(
       (k) => !mappedKeys.has(k),
     );
 
-    return {
-      standardKeys: (Object.keys(DEFAULT_GL_CATALOG) as GlMappingKey[]).map((key) => ({
+    const standardKeys = (Object.keys(DEFAULT_GL_CATALOG) as GlMappingKey[]).map((key) => {
+      const spec = DEFAULT_GL_CATALOG[key];
+      const overrideRule = companyRuleByKey.get(key) || null;
+      const defaultRule = defaultRuleByKey.get(key) || null;
+      const effectiveRule = overrideRule || defaultRule;
+      const effectiveAcc = effectiveRule?.glAccount || null;
+      const typeMismatch = Boolean(effectiveAcc && effectiveAcc.accountType !== spec.accountType);
+      const invalidTarget = Boolean(effectiveAcc && (!effectiveAcc.isActive || effectiveAcc.isHeader));
+      return {
         mappingKey: key,
-        defaultCode: DEFAULT_GL_CATALOG[key].code,
-        defaultName: DEFAULT_GL_CATALOG[key].name,
-        accountType: DEFAULT_GL_CATALOG[key].accountType,
-        normalBalance: DEFAULT_GL_CATALOG[key].normalBalance,
-        description: DEFAULT_GL_CATALOG[key].description,
-        isConfigured: mappedKeys.has(key),
-      })),
+        moduleGroup: this.getMappingModuleGroup(key),
+        defaultCode: spec.code,
+        defaultName: spec.name,
+        accountType: spec.accountType,
+        normalBalance: spec.normalBalance,
+        description: spec.description,
+        isConfigured: Boolean(effectiveRule && !invalidTarget),
+        ruleScope: overrideRule ? 'override' : defaultRule ? 'default' : 'missing',
+        overrideRuleId: overrideRule?.id || null,
+        effectiveRuleId: effectiveRule?.id || null,
+        effectiveGlAccountId: effectiveRule?.glAccountId || null,
+        effectiveGlCode: effectiveAcc?.code || null,
+        effectiveGlName: effectiveAcc?.name || null,
+        effectiveAccountType: effectiveAcc?.accountType || null,
+        defaultGlAccountId: defaultRule?.glAccountId || null,
+        defaultGlCode: defaultRule?.glAccount?.code || null,
+        defaultGlName: defaultRule?.glAccount?.name || null,
+        typeMismatch,
+        invalidTarget,
+        companyOverrideCount: overrideCountByKey.get(key) || 0,
+      };
+    });
+
+    const typeMismatchKeys = standardKeys.filter((k) => k.typeMismatch).map((k) => k.mappingKey);
+
+    return {
+      scopeCompanyId: companyId ?? null,
+      standardKeys,
       missingRequiredKeys,
-      rules: rules.map((m) => ({
+      typeMismatchKeys,
+      totalCompanyOverrides: Array.from(overrideCountByKey.values()).reduce((s, n) => s + n, 0),
+      rules: scopedRules.map((m) => ({
         id: m.id,
         companyId: m.companyId,
         company: m.company?.name || 'System Default (All Companies)',
@@ -482,6 +556,50 @@ export class AccountingService {
         isActive: m.isActive,
       })),
     };
+  }
+
+  async deleteDeterminationRule(user: AuthenticatedUser, id: number) {
+    const existing = await this.prisma.glAccountMapping.findUnique({
+      where: { id },
+      include: { glAccount: true, company: true },
+    });
+    if (!existing) throw new NotFoundException(`Account Determination rule #${id} not found.`);
+    if (existing.companyId === null) {
+      throw new BadRequestException(
+        `System Default Account Determination rule "${existing.mappingKey}" cannot be deleted. Update its GL Account instead.`,
+      );
+    }
+    await assertEntityScope(this.prisma, user, { companyId: existing.companyId });
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.glAccountMapping.delete({ where: { id } });
+      if (this.changeLogService) {
+        await this.changeLogService.logDelete({
+          tableName: 'GlAccountMapping',
+          recordId: existing.id,
+          recordCode: existing.mappingKey,
+          oldValues: existing,
+          actor: user,
+          tx,
+        });
+      }
+      await this.auditService.log({
+        entityType: 'gl_account_mapping',
+        entityId: existing.id,
+        docNo: existing.mappingKey,
+        action: 'DELETE',
+        step: `Removed company override for ${existing.mappingKey} (${existing.company?.name || `Company #${existing.companyId}`}) — reverted to System Default`,
+        performedById: user.id,
+        performedByName: user.fullName,
+        tx,
+      });
+      return {
+        deleted: true,
+        id: existing.id,
+        mappingKey: existing.mappingKey,
+        companyId: existing.companyId,
+      };
+    });
   }
 
   async upsertDeterminationRule(user: AuthenticatedUser, dto: UpsertDeterminationRuleDto) {
@@ -598,76 +716,160 @@ export class AccountingService {
       await assertEntityScope(this.prisma, user, { companyId: query.companyId });
     }
     const doc = query.sourceDocType;
-    const scenarioMap: Record<string, { label: string; debitKey: GlMappingKey; creditKey: GlMappingKey }> = {
+    const scenarioMap: Record<
+      string,
+      { label: string; module: string; debitKey: GlMappingKey; creditKey: GlMappingKey }
+    > = {
       cash_deposit: {
         label: 'Outlet Cash Collection',
+        module: 'Cash Collection & Banking',
         debitKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
         creditKey: GL_MAPPING_KEYS.OUTLET_CASH_CLEARING,
       },
       cashier_payment: {
         label: 'Assistant Cashier Payment',
+        module: 'Cash Collection & Banking',
         debitKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
         creditKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
       },
       cashier_settlement: {
         label: 'Assistant Cashier Settlement Handover',
+        module: 'Cash Collection & Banking',
         debitKey: GL_MAPPING_KEYS.CASH_IN_TRANSIT,
         creditKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
       },
       cash_collection_receipt: {
         label: 'Main Cash Collection Receipt',
+        module: 'Cash Collection & Banking',
         debitKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
         creditKey: GL_MAPPING_KEYS.CASH_IN_TRANSIT,
       },
       main_cashier_payment: {
         label: 'Main Cashier Payment',
+        module: 'Cash Collection & Banking',
         debitKey: GL_MAPPING_KEYS.CASHIER_ADVANCE_CLEARING,
         creditKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
       },
       main_cashier_settlement: {
         label: 'Main Cashier Bank Settlement',
+        module: 'Cash Collection & Banking',
         debitKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+        creditKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
+      },
+      main_cashier_carry_forward: {
+        label: 'Main Cashier Vault Carry Forward',
+        module: 'Cash Collection & Banking',
+        debitKey: GL_MAPPING_KEYS.NEXT_DAY_VAULT_FLOAT,
         creditKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
       },
       outlet_bank_deposit: {
         label: 'Outlet Bank Deposit',
+        module: 'Cash Collection & Banking',
         debitKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
         creditKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
       },
       petty_cash_advance_payment: {
         label: 'Petty Cash Advance Payment',
+        module: 'Petty Cash & IOU',
         debitKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
         creditKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT,
       },
       petty_cash_bill: {
         label: 'Petty Cash Bill Settlement (Against Advance)',
+        module: 'Petty Cash & IOU',
         debitKey: GL_MAPPING_KEYS.PETTY_CASH_EXPENSE_DEFAULT,
         creditKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
       },
+      petty_cash_bill_direct: {
+        label: 'Petty Cash Bill Settlement (Direct Expense)',
+        module: 'Petty Cash & IOU',
+        debitKey: GL_MAPPING_KEYS.PETTY_CASH_EXPENSE_DEFAULT,
+        creditKey: GL_MAPPING_KEYS.EMPLOYEE_PAYABLE_CLEARING,
+      },
       petty_cash_return: {
         label: 'Petty Cash Unused Return',
+        module: 'Petty Cash & IOU',
         debitKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT,
         creditKey: GL_MAPPING_KEYS.EMPLOYEE_PETTY_CASH_ADVANCE,
       },
       float_reimbursement: {
         label: 'Petty Cash Float Reimbursement',
+        module: 'Petty Cash & IOU',
         debitKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT,
         creditKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+      },
+      cash_variance_shortage: {
+        label: 'Cash Count Shortage / Variance',
+        module: 'Variance & System',
+        debitKey: GL_MAPPING_KEYS.CASH_OVER_SHORT_VARIANCE,
+        creditKey: GL_MAPPING_KEYS.ASSISTANT_CASHIER_CASH,
+      },
+      bank_charges: {
+        label: 'Bank Charges & Transaction Fees',
+        module: 'Variance & System',
+        debitKey: GL_MAPPING_KEYS.BANK_CHARGES_EXPENSE,
+        creditKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+      },
+      opening_balance_asset: {
+        label: 'Opening Balance Posting (Cash / Asset)',
+        module: 'Variance & System',
+        debitKey: GL_MAPPING_KEYS.MAIN_CASHIER_CASH,
+        creditKey: GL_MAPPING_KEYS.OPENING_BALANCE_EQUITY,
       },
     };
     const spec = scenarioMap[doc];
     if (!spec) {
       throw new BadRequestException(`Unknown source document type "${doc}" for mapping preview.`);
     }
-    const [dr, cr] = await Promise.all([
+
+    const resolveRuleSource = async (mappingKey: GlMappingKey): Promise<'Company Override' | 'System Default' | 'Catalog Fallback'> => {
+      if (query.companyId && typeof this.prisma.glAccountMapping?.findFirst === 'function') {
+        const co = await this.prisma.glAccountMapping.findFirst({
+          where: { companyId: query.companyId, mappingKey, isActive: true },
+          select: { id: true },
+        });
+        if (co) return 'Company Override';
+      }
+      if (typeof this.prisma.glAccountMapping?.findFirst === 'function') {
+        const def = await this.prisma.glAccountMapping.findFirst({
+          where: { companyId: null, mappingKey, isActive: true },
+          select: { id: true },
+        });
+        if (def) return 'System Default';
+      }
+      return 'Catalog Fallback';
+    };
+
+    const [dr, cr, drSource, crSource] = await Promise.all([
       this.glAccounting.resolveGlAccount({ companyId: query.companyId, mappingKey: spec.debitKey }),
       this.glAccounting.resolveGlAccount({ companyId: query.companyId, mappingKey: spec.creditKey }),
+      resolveRuleSource(spec.debitKey),
+      resolveRuleSource(spec.creditKey),
     ]);
     return {
       sourceDocType: doc,
       label: spec.label,
-      debit: { mappingKey: spec.debitKey, id: dr.id, code: dr.code, name: dr.name, isActive: dr.isActive, isHeader: dr.isHeader },
-      credit: { mappingKey: spec.creditKey, id: cr.id, code: cr.code, name: cr.name, isActive: cr.isActive, isHeader: cr.isHeader },
+      module: spec.module,
+      debit: {
+        mappingKey: spec.debitKey,
+        id: dr.id,
+        code: dr.code,
+        name: dr.name,
+        accountType: dr.accountType,
+        isActive: dr.isActive,
+        isHeader: dr.isHeader,
+        ruleSource: drSource,
+      },
+      credit: {
+        mappingKey: spec.creditKey,
+        id: cr.id,
+        code: cr.code,
+        name: cr.name,
+        accountType: cr.accountType,
+        isActive: cr.isActive,
+        isHeader: cr.isHeader,
+        ruleSource: crSource,
+      },
       readyToPost: dr.isActive && !dr.isHeader && cr.isActive && !cr.isHeader,
     };
   }

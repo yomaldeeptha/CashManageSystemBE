@@ -343,7 +343,9 @@ export class GlAccountingService {
           },
           include: { glAccount: true },
         });
-        if (companyMap?.glAccount?.isActive) return companyMap.glAccount;
+        if (companyMap?.glAccount?.isActive && !companyMap.glAccount.isHeader) {
+          return companyMap.glAccount;
+        }
       }
 
       const defaultMap = await db.glAccountMapping.findFirst({
@@ -354,7 +356,9 @@ export class GlAccountingService {
         },
         include: { glAccount: true },
       });
-      if (defaultMap?.glAccount?.isActive) return defaultMap.glAccount;
+      if (defaultMap?.glAccount?.isActive && !defaultMap.glAccount.isHeader) {
+        return defaultMap.glAccount;
+      }
     }
 
     if (params.mappingKey) {
