@@ -2299,11 +2299,11 @@ export class CashDepositService {
           if (approvalRes?.autoApproved) {
             isPaymentApproved = true;
             payment.approvalStatus = 'Approved';
-            payment.approvedByName = 'Auto-Approved (SAP B1 Policy)';
+            payment.approvedByName = 'Auto-Approved (Policy)';
             if (typeof tx.cashierPayment?.update === 'function') {
               await tx.cashierPayment.update({
                 where: { id: payment.id },
-                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (Policy)', updateUserId: user.id },
               });
             }
           }
@@ -2659,11 +2659,11 @@ export class CashDepositService {
           if (approvalRes?.autoApproved) {
             isUpdatedPaymentApproved = true;
             saved.approvalStatus = 'Approved';
-            saved.approvedByName = 'Auto-Approved (SAP B1 Policy)';
+            saved.approvedByName = 'Auto-Approved (Policy)';
             if (typeof tx.cashierPayment?.update === 'function') {
               await tx.cashierPayment.update({
                 where: { id: saved.id },
-                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (Policy)', updateUserId: user.id },
               });
             }
           }
@@ -4815,7 +4815,7 @@ export class CashDepositService {
               effectiveMainStatus = 'Approved';
               await tx.mainCashierPayment.update({
                 where: { id: updated.id },
-                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (Policy)', updateUserId: user.id },
               });
             }
           } else {
@@ -5003,7 +5003,7 @@ export class CashDepositService {
             if (typeof tx.mainCashierPayment?.update === 'function') {
               await tx.mainCashierPayment.update({
                 where: { id: created.id },
-                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (SAP B1 Policy)', updateUserId: user.id },
+                data: { approvalStatus: 'Approved', approvedByName: 'Auto-Approved (Policy)', updateUserId: user.id },
               });
             }
           }

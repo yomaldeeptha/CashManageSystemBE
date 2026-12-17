@@ -21,6 +21,8 @@
     "prisma:migrate:deploy": "prisma migrate deploy",
     "prisma:seed": "prisma db seed",
     "prisma:studio": "prisma studio",
+    "db:clear-transactions": "ts-node prisma/clear-transactions.ts",
+    "db:clear-transactions:dry": "ts-node prisma/clear-transactions.ts --dry-run",
     "postinstall": "prisma generate",
     "vercel-build": "prisma generate && nest build"
   },

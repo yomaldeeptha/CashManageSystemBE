@@ -127,7 +127,7 @@ export const DEFAULT_GL_CATALOG: Record<
     isCashBank: true,
     isReconciliationAccount: true,
     allowNegativeBalance: true,
-    description: 'SAP B1 Deposit Control clearing account for bank settlements and reimbursements',
+    description: 'Deposit Control clearing account for bank settlements and reimbursements',
   },
   BANK_MAIN_ACCOUNT: {
     code: '1040',

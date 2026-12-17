@@ -23,7 +23,7 @@ import {
   UpsertDeterminationRuleDto,
 } from './dto/accounting.dto';
 
-@ApiTags('General Ledger, Journals & Trial Balance (SAP B1 Accounting)')
+@ApiTags('General Ledger, Journals & Trial Balance')
 @ApiBearerAuth('JWT-auth')
 @Controller('accounting')
 export class AccountingController {
@@ -270,7 +270,7 @@ export class AccountingController {
   }
 
   @Get('trial-balance')
-  @ApiOperation({ summary: 'Ledger-derived 6-column SAP B1 Trial Balance (Opening, Period, Closing Dr/Cr)' })
+  @ApiOperation({ summary: 'Ledger-derived 6-column Trial Balance (Opening, Period, Closing Dr/Cr)' })
   getTrialBalance(
     @CurrentUser() user: AuthenticatedUser,
     @Query('companyId') companyId?: string,

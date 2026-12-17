@@ -23,14 +23,14 @@ import {
   SimulateApprovalDto,
 } from './dto/approvals.dto';
 
-@ApiTags('Governance & SAP B1 Multi-Stage Approvals')
+@ApiTags('Governance & Multi-Stage Approvals')
 @ApiBearerAuth('JWT-auth')
 @Controller('approvals')
 export class ApprovalsController {
   constructor(private readonly service: ApprovalsService) {}
 
   @Get('queue')
-  @ApiOperation({ summary: 'SAP B1 Approval Decision Report: actionable pending approvals across all governed modules' })
+  @ApiOperation({ summary: 'Approval Decision Report: actionable pending approvals across all governed modules' })
   getQueue(
     @CurrentUser() user: AuthenticatedUser,
     @Query('type') type?: string,
@@ -50,7 +50,7 @@ export class ApprovalsController {
   }
 
   @Get('status-report')
-  @ApiOperation({ summary: 'SAP B1 Approval Status Report: full lifecycle tracker across Pending, Approved, Rejected, Clarification, and Cancelled requests' })
+  @ApiOperation({ summary: 'Approval Status Report: full lifecycle tracker across Pending, Approved, Rejected, Clarification, and Cancelled requests' })
   getStatusReport(
     @CurrentUser() user: AuthenticatedUser,
     @Query('status') status?: string,
@@ -79,7 +79,7 @@ export class ApprovalsController {
   }
 
   @Post('batch-decide')
-  @ApiOperation({ summary: 'SAP B1 Batch Decision Update: submit multiple approval/rejection/rework decisions at once' })
+  @ApiOperation({ summary: 'Batch Decision Update: submit multiple approval/rejection/rework decisions at once' })
   batchDecide(
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: BatchApprovalDecisionDto,
@@ -89,7 +89,7 @@ export class ApprovalsController {
 
   @Post('simulate')
   @RequirePermission('approvals', 'read')
-  @ApiOperation({ summary: 'SAP B1 Approval Procedure Simulator: dry-run evaluate which template and stage chain would trigger' })
+  @ApiOperation({ summary: 'Approval Procedure Simulator: dry-run evaluate which template and stage chain would trigger' })
   simulate(
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: SimulateApprovalDto,
@@ -117,7 +117,7 @@ export class ApprovalsController {
   }
 
   @Post(':id/cancel')
-  @ApiOperation({ summary: 'SAP B1 Cancel Approval Request: withdraw a pending approval request and revert source document to Draft' })
+  @ApiOperation({ summary: 'Cancel Approval Request: withdraw a pending approval request and revert source document to Draft' })
   cancelRequest(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id', ParseIntPipe) id: number,
@@ -127,7 +127,7 @@ export class ApprovalsController {
   }
 
   @Post(':id/restore')
-  @ApiOperation({ summary: 'SAP B1 Restore to Draft: reopen a rejected or cancelled approval document as Draft for resubmission' })
+  @ApiOperation({ summary: 'Restore to Draft: reopen a rejected or cancelled approval document as Draft for resubmission' })
   restoreRequest(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id', ParseIntPipe) id: number,
@@ -137,7 +137,7 @@ export class ApprovalsController {
 
   @Get('stages')
   @RequirePermission('approvals', 'read')
-  @ApiOperation({ summary: 'List configured SAP B1 approval stages and authorizer signing limits' })
+  @ApiOperation({ summary: 'List configured approval stages and authorizer signing limits' })
   listStages() {
     return this.service.listStages();
   }
@@ -169,7 +169,7 @@ export class ApprovalsController {
 
   @Get('templates')
   @RequirePermission('approvals', 'read')
-  @ApiOperation({ summary: 'List configured SAP B1 multi-stage approval templates and conditional terms' })
+  @ApiOperation({ summary: 'List configured multi-stage approval templates and conditional terms' })
   listTemplates() {
     return this.service.listTemplates();
   }

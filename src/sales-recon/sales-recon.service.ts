@@ -610,7 +610,7 @@ export class SalesReconService {
             data: {
               status: 'Approved',
               approvedById: user.id,
-              approverName: 'Auto-Approved (SAP B1 Policy)',
+              approverName: 'Auto-Approved (Policy)',
               approvedAt: new Date(),
               approverRemarks: approvalRes.triggerSummary,
               updateUserId: user.id,

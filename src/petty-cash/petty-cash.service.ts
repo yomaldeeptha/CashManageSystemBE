@@ -637,7 +637,7 @@ export class PettyCashService {
             data: {
               status: 'Approved',
               approvedById: user.id,
-              approvedByName: 'Auto-Approved (SAP B1 Policy)',
+              approvedByName: 'Auto-Approved (Policy)',
               approvedDate: new Date(),
               approvedAmount: toPrismaDecimal(dto.requestAmount),
               updateUserId: user.id,
@@ -769,7 +769,7 @@ export class PettyCashService {
             data: {
               status: 'Approved',
               approvedById: user.id,
-              approvedByName: 'Auto-Approved (SAP B1 Policy)',
+              approvedByName: 'Auto-Approved (Policy)',
               approvedDate: new Date(),
               approvedAmount: toPrismaDecimal(dto.requestAmount),
               updateUserId: user.id,
@@ -846,7 +846,7 @@ export class PettyCashService {
           data: {
             status: 'Approved',
             approvedById: user.id,
-            approvedByName: 'Auto-Approved (SAP B1 Policy)',
+            approvedByName: 'Auto-Approved (Policy)',
             approvedDate: new Date(),
             approvedAmount: req.requestAmount,
             updateUserId: user.id,

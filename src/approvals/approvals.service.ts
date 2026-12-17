@@ -305,7 +305,7 @@ export class ApprovalsService {
         entityId: saved.id,
         docNo: saved.code,
         action: id ? 'UPDATE' : 'CREATE',
-        step: `${id ? 'Updated' : 'Created'} SAP B1 approval stage ${saved.name} (Approvals: ${saved.noOfApproval}, Rejects: ${saved.noOfReject})`,
+        step: `${id ? 'Updated' : 'Created'} approval stage ${saved.name} (Approvals: ${saved.noOfApproval}, Rejects: ${saved.noOfReject})`,
         performedById: actor.id,
         performedByName: actor.fullName,
         tx,
@@ -436,7 +436,7 @@ export class ApprovalsService {
       ([k, v]) => !k.startsWith('__') && Boolean(v),
     ).length;
     if (activeDocCount === 0) {
-      throw new BadRequestException('Select at least one Governed Document for this SAP B1 Approval Template.');
+      throw new BadRequestException('Select at least one Governed Document for this Approval Template.');
     }
 
     const termsInput = dto.terms || [];
@@ -562,7 +562,7 @@ export class ApprovalsService {
         entityId: saved.id,
         docNo: saved.code,
         action: id ? 'UPDATE' : 'CREATE',
-        step: `${id ? 'Updated' : 'Created'} SAP B1 approval template ${saved.name} (${termMode}/${termLogic}, onUpdate=${triggerOnUpdate})`,
+        step: `${id ? 'Updated' : 'Created'} approval template ${saved.name} (${termMode}/${termLogic}, onUpdate=${triggerOnUpdate})`,
         performedById: actor.id,
         performedByName: actor.fullName,
         tx,
@@ -894,7 +894,7 @@ export class ApprovalsService {
       willTriggerApproval: Boolean(winner),
       outcome: winner
         ? `Approval Required — Routed via "${winner.name}" (${winner.stagesCount} Stage${winner.stagesCount > 1 ? 's' : ''})`
-        : 'Direct Auto-Approval — No Active SAP B1 Approval Template Triggered',
+        : 'Direct Auto-Approval — No Active Approval Template Triggered',
       matchedTemplate: winner
         ? {
             id: winner.templateId,
@@ -1019,7 +1019,7 @@ export class ApprovalsService {
         instance: null,
         templateName: null,
         totalStages: 0,
-        triggerSummary: 'Auto-Approved (No SAP B1 Approval Template Conditions Triggered)',
+        triggerSummary: 'Auto-Approved (No Approval Template Conditions Triggered)',
       };
     }
 
