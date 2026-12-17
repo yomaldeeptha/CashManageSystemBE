@@ -1460,4 +1460,181 @@ describe('ApprovalsService (SAP B1 Multi-Stage Approval Engine)', () => {
     expect(postJournalEntry.mock.calls[0][0].lines[1].glAccountId).toBe(400);
     expect(brecCreate).toHaveBeenCalledTimes(1);
   });
+
+  it('allows explicitly assigned cross-company Stage Approver to view, preview, and approve Head Office Cashier Settlements while blocking unassigned out-of-scope users', async () => {
+    const financeApprover: AuthenticatedUser = {
+      ...checkerUser,
+      id: 13,
+      username: 'approver',
+      fullName: 'Finance Approver',
+      roleCode: 'FIN-APR',
+      roleName: 'Finance Approver',
+      companyIds: [1, 2, 4, 5],
+      branchIds: [3, 4],
+      outletIds: [1, 2],
+      permissions: {
+        approvals: { read: true, create: false, update: false, delete: false, approve: true, unblock: false },
+      },
+    };
+    const unassignedOutOfScopeUser: AuthenticatedUser = {
+      ...supervisorUser,
+      id: 99,
+      username: 'other_user',
+      fullName: 'Unassigned Scoped User',
+      companyIds: [1],
+      branchIds: [3],
+      outletIds: [1],
+      permissions: {
+        approvals: { read: false, create: false, update: false, delete: false, approve: true, unblock: false },
+      },
+    };
+
+    const hoSettlementStage = {
+      id: 2,
+      name: 'Finance & Admin Stage 1 Review',
+      noOfApproval: 1,
+      noOfReject: 1,
+      approvers: [
+        { userId: adminUser.id, maxLimitBase: new Prisma.Decimal(500000), user: { fullName: 'Super Admin', empNo: 'ADM-1' } },
+        { userId: financeApprover.id, maxLimitBase: new Prisma.Decimal(100000), user: { fullName: 'Finance Approver', empNo: 'FIN-13' } },
+      ],
+    };
+
+    const hoSettlementInstance = {
+      id: 610,
+      entityType: 'cashier_settlement',
+      entityId: 2,
+      docNo: 'DS-2026-0002',
+      title: 'Cashier Settlement: Assistant Cashier -> Main Cashier',
+      companyId: 6, // Head Office — NOT in financeApprover.companyIds [1,2,4,5]
+      branchId: 9,
+      outletId: 3,
+      submittedById: adminUser.id,
+      submittedBy: { id: adminUser.id, fullName: adminUser.fullName, empNo: adminUser.empNo },
+      amountBase: new Prisma.Decimal(35410),
+      baseCurrencyCode: 'MVR',
+      currentStageOrder: 1,
+      totalStages: 1,
+      status: 'Pending',
+      triggerSummary: 'Terms Mode: Always (Unconditional Approval)',
+      createdAt: new Date('2026-12-17T14:00:00Z'),
+      completedAt: null,
+      decisions: [],
+      templateId: 3,
+      template: {
+        id: 3,
+        code: 'TPL-PAY-ALL',
+        name: 'Cashier & Main Cashier Payment Approval',
+        governedDocuments: ['cashierSettlement', '__mode:always', '__logic:AND', '__onUpdate:false'],
+        terms: [],
+        stages: [{ stageId: 2, stageOrder: 1, stage: hoSettlementStage }],
+      },
+    };
+
+    const highValueHoInstance = {
+      ...hoSettlementInstance,
+      id: 611,
+      entityId: 3,
+      docNo: 'DS-2026-0003',
+      amountBase: new Prisma.Decimal(400000), // exceeds financeApprover's 100,000 limit
+    };
+
+    const findManyMock = jest.fn().mockResolvedValue([hoSettlementInstance, highValueHoInstance]);
+    const settlementDocMock = {
+      id: 2,
+      docNo: 'DS-2026-0002',
+      docDate: new Date('2026-12-17T00:00:00Z'),
+      fromDate: new Date('2026-12-17T00:00:00Z'),
+      toDate: new Date('2026-12-17T00:00:00Z'),
+      companyId: 6,
+      branchId: 9,
+      outletId: 3,
+      fromCashierName: 'Assistant Cashier',
+      toCashierName: 'Main Cashier',
+      floatAccountName: 'Main Float',
+      baseCurrencyCode: 'MVR',
+      totalTransferBase: new Prisma.Decimal(35410),
+      narration: 'Daily handover',
+      status: 'Pending Approval',
+      company: { name: 'Head Office' },
+      branch: { name: 'Head office branch' },
+      outlet: { name: 'HO Outlet' },
+      lines: [
+        {
+          currency: { code: 'MVR' },
+          openingBalance: new Prisma.Decimal(35410),
+          collection: new Prisma.Decimal(0),
+          cashOut: new Prisma.Decimal(0),
+          closingBalance: new Prisma.Decimal(35410),
+          transferAmount: new Prisma.Decimal(35410),
+          baseTransferAmt: new Prisma.Decimal(35410),
+          denominations: {},
+        },
+      ],
+    };
+
+    const cashierSettlementMock = {
+      findUnique: jest.fn().mockResolvedValue(settlementDocMock),
+      update: jest.fn().mockResolvedValue({ ...settlementDocMock, status: 'Accepted & Settled' }),
+    };
+
+    const { service, tx } = createService(hoSettlementInstance, {
+      approvalInstance: {
+        findUnique: jest.fn(async ({ where }: { where: { id: number } }) =>
+          where.id === 611 ? highValueHoInstance : hoSettlementInstance,
+        ),
+        findMany: findManyMock,
+      },
+      branch: { findMany: jest.fn().mockResolvedValue([{ id: 3, companyId: 1 }, { id: 4, companyId: 2 }]) },
+      outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 3, name: 'Outlet 1' }, { id: 3, branchId: 9, name: 'HO Outlet' }]) },
+      cashierSettlement: cashierSettlementMock,
+      documentAttachment: { findMany: jest.fn().mockResolvedValue([]) },
+      glJournalEntry: { findMany: jest.fn().mockResolvedValue([]) },
+    });
+    tx.cashierSettlement = cashierSettlementMock;
+
+    // 1. getQueue builds an OR scope that includes explicit stage approver assignment + search without colliding
+    const queue = await service.getQueue(financeApprover, undefined, undefined, undefined, false, 'DS-2026');
+    expect(queue).toHaveLength(2);
+    expect(queue[0]).toMatchObject({ docNo: 'DS-2026-0002', canCurrentUserApprove: true });
+    expect(queue[1]).toMatchObject({ docNo: 'DS-2026-0003', canCurrentUserApprove: false });
+    expect(queue[1].cannotApproveReason).toContain('Exceeds signing limit');
+
+    const queueWhereArg = findManyMock.mock.calls[0][0].where;
+    expect(Array.isArray(queueWhereArg.AND)).toBe(true);
+    expect(queueWhereArg.AND).toHaveLength(2); // [scopeOrClause, searchOrClause]
+    expect(JSON.stringify(queueWhereArg.AND[0])).toContain('"userId":13');
+
+    // 2. getStatusReport also includes assigned cross-company instances
+    const report = await service.getStatusReport(financeApprover, {});
+    expect(report.items).toHaveLength(2);
+
+    // 3. getDocumentPreview allows explicitly assigned Finance Approver across company scope
+    findManyMock.mockResolvedValueOnce([hoSettlementInstance]);
+    const preview = await service.getDocumentPreview(financeApprover, 610);
+    expect(preview.document.found).toBe(true);
+    expect(preview.instance.docNo).toBe('DS-2026-0002');
+
+    // 4. getDocumentPreview STILL blocks unassigned out-of-scope user
+    findManyMock.mockResolvedValueOnce([hoSettlementInstance]);
+    await expect(service.getDocumentPreview(unassignedOutOfScopeUser, 610)).rejects.toThrow(ForbiddenException);
+
+    // 5. decide() allows explicitly assigned Finance Approver to approve Head Office DS-2026-0002 (within limit)
+    const approved = await service.decide(financeApprover, 610, { decision: 'approve', comment: 'Verified settlement' });
+    expect(approved.status).toBe('Approved');
+    expect(approved.documentStatus).toBe('Approved');
+    expect(tx.cashierSettlement.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'Accepted & Settled' }) }),
+    );
+
+    // 6. decide() on DS-2026-0003 (400,000 > 100,000 limit) reports signing limit error (NOT company scope error)
+    await expect(
+      service.decide(financeApprover, 611, { decision: 'approve' }),
+    ).rejects.toThrow(/exceeds your signing limit/i);
+
+    // 7. decide() STILL blocks unassigned out-of-scope user with company scope error
+    await expect(
+      service.decide(unassignedOutOfScopeUser, 610, { decision: 'approve' }),
+    ).rejects.toThrow(/outside your assigned Company scope/i);
+  });
 });

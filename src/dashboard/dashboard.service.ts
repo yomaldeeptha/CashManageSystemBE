@@ -138,10 +138,23 @@ export class DashboardService {
       this.prisma.approvalInstance.findMany({
         where: {
           status: { in: ['Pending', 'In Review'] },
-          companyId: { in: companyIds },
-          ...(!scope.unrestricted || (parsedOutletId !== null && !Number.isNaN(parsedOutletId))
-            ? { OR: [{ outletId: null }, { outletId: { in: outletIds } }] }
-            : {}),
+          ...(!scope.unrestricted
+            ? {
+                OR: [
+                  {
+                    companyId: { in: companyIds },
+                    OR: [{ outletId: null }, { outletId: { in: outletIds } }],
+                  },
+                  { submittedById: user.id },
+                  { template: { stages: { some: { stage: { approvers: { some: { userId: user.id } } } } } } },
+                ],
+              }
+            : {
+                companyId: { in: companyIds },
+                ...(parsedOutletId !== null && !Number.isNaN(parsedOutletId)
+                  ? { OR: [{ outletId: null }, { outletId: { in: outletIds } }] }
+                  : {}),
+              }),
         },
       }),
       this.prisma.varianceIncident.findMany({

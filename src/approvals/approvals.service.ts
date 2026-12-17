@@ -1067,7 +1067,7 @@ export class ApprovalsService {
       params.submittedById,
       Number(params.amountBase) || 0,
     );
-    if (stage1ApproverIds.length === 0 && !stage1) {
+    if (stage1ApproverIds.length === 0) {
       stage1ApproverIds = await this.resolveFallbackApproverIds(db, params.submittedById).catch(() => []);
     }
 
@@ -1352,6 +1352,63 @@ export class ApprovalsService {
     };
   }
 
+  /**
+   * Builds the visibility scope filter for Approval Queue & Approval Status Report.
+   * When a scoped user queries without an explicit company/outlet filter, they must see BOTH:
+   *  1) Approval instances inside their operational Company/Branch/Outlet scope, AND
+   *  2) Any approval instance where they are explicitly assigned as an Approval Stage approver,
+   *     are the submitter (originator), or have previously voted — even if the document was
+   *     created under another company/outlet (e.g., Head Office).
+   */
+  private buildApprovalScopeWhere(
+    user: AuthenticatedUser,
+    scope: {
+      unrestricted: boolean;
+      companyIds: number[];
+      branchIds: number[];
+      outletIds: number[];
+    },
+    query?: { companyId?: number; outletId?: string },
+  ): Prisma.ApprovalInstanceWhereInput {
+    const hasExplicitCompany =
+      query?.companyId !== undefined &&
+      query?.companyId !== null &&
+      !Number.isNaN(Number(query.companyId));
+    const hasExplicitOutlet =
+      query?.outletId !== undefined &&
+      query?.outletId !== null &&
+      query?.outletId !== '' &&
+      query?.outletId !== 'all';
+
+    if (scope.unrestricted || hasExplicitCompany || hasExplicitOutlet) {
+      const scopedWhere: Prisma.ApprovalInstanceWhereInput = {};
+      applyEntityScopeToWhere(
+        scopedWhere as Record<string, unknown>,
+        scope,
+        { companyId: query?.companyId, outletId: query?.outletId },
+        { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+      );
+      return scopedWhere;
+    }
+
+    const operationalScope: Prisma.ApprovalInstanceWhereInput = {};
+    applyEntityScopeToWhere(
+      operationalScope as Record<string, unknown>,
+      scope,
+      {},
+      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    );
+
+    return {
+      OR: [
+        operationalScope,
+        { submittedById: user.id },
+        { decisions: { some: { decidedById: user.id } } },
+        { template: { stages: { some: { stage: { approvers: { some: { userId: user.id } } } } } } },
+      ],
+    };
+  }
+
   async getQueue(
     user: AuthenticatedUser,
     filterType?: string,
@@ -1364,31 +1421,42 @@ export class ApprovalsService {
     const where: Prisma.ApprovalInstanceWhereInput = {
       status: { in: ['Pending', 'In Review'] },
     };
+    const andClauses: Prisma.ApprovalInstanceWhereInput[] = [];
 
-    applyEntityScopeToWhere(
-      where as Record<string, unknown>,
-      scope,
-      { companyId, outletId },
-      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
-    );
+    const scopeClause = this.buildApprovalScopeWhere(user, scope, { companyId, outletId });
+    if (Object.keys(scopeClause).length > 0) {
+      andClauses.push(scopeClause);
+    }
 
     const entityFilter = this.buildEntityTypeFilter(filterType);
     if (entityFilter) where.entityType = entityFilter;
 
     if (search?.trim()) {
       const q = search.trim();
-      where.OR = [
-        { docNo: { contains: q, mode: 'insensitive' } },
-        { title: { contains: q, mode: 'insensitive' } },
-        { submittedBy: { fullName: { contains: q, mode: 'insensitive' } } },
-      ];
+      andClauses.push({
+        OR: [
+          { docNo: { contains: q, mode: 'insensitive' } },
+          { title: { contains: q, mode: 'insensitive' } },
+          { submittedBy: { fullName: { contains: q, mode: 'insensitive' } } },
+        ],
+      });
+    }
+
+    if (andClauses.length > 0) {
+      where.AND = andClauses;
     }
 
     const { instances, outletNameMap } = await this.fetchEnrichedInstances(where);
     const hasGlobalQueueRead = user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.read);
     const serialized = instances
       .map((inst) => this.serializeInstance(inst, user, outletNameMap))
-      .filter((item) => hasGlobalQueueRead || item.canCurrentUserApprove || item.submittedById === user.id);
+      .filter(
+        (item) =>
+          hasGlobalQueueRead ||
+          item.canCurrentUserApprove ||
+          item.submittedById === user.id ||
+          item.stages.some((st) => st.approvers.some((a) => a.userId === user.id)),
+      );
     return mineOnly ? serialized.filter((item) => item.canCurrentUserApprove) : serialized;
   }
 
@@ -1409,13 +1477,15 @@ export class ApprovalsService {
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
     const where: Prisma.ApprovalInstanceWhereInput = {};
+    const andClauses: Prisma.ApprovalInstanceWhereInput[] = [];
 
-    applyEntityScopeToWhere(
-      where as Record<string, unknown>,
-      scope,
-      { companyId: query?.companyId, outletId: query?.outletId },
-      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
-    );
+    const scopeClause = this.buildApprovalScopeWhere(user, scope, {
+      companyId: query?.companyId,
+      outletId: query?.outletId,
+    });
+    if (Object.keys(scopeClause).length > 0) {
+      andClauses.push(scopeClause);
+    }
 
     if (query?.status && query.status !== 'all') {
       where.status = { equals: query.status, mode: 'insensitive' };
@@ -1423,7 +1493,6 @@ export class ApprovalsService {
     const entityFilter = this.buildEntityTypeFilter(query?.type);
     if (entityFilter) where.entityType = entityFilter;
     const hasGlobalStatusRead = user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.read);
-    const andClauses: Prisma.ApprovalInstanceWhereInput[] = [];
     if (query?.mineOriginated) {
       where.submittedById = user.id;
     } else if (!hasGlobalStatusRead) {
@@ -2370,8 +2439,19 @@ export class ApprovalsService {
       );
     }
 
-    // Entity scope enforcement for non-ADM approvers
-    if (!isUnrestrictedAdmin(actor)) {
+    const activeTemplateStage = instance.template?.stages.find(
+      (s) => s.stageOrder === instance.currentStageOrder,
+    );
+    const activeStage = activeTemplateStage?.stage || null;
+    const assignedActiveApprover = activeStage
+      ? activeStage.approvers.find((a) => a.userId === actor.id) || null
+      : null;
+
+    // Entity scope enforcement for non-ADM approvers:
+    // Explicitly assigned Stage Approvers are authorized by the SAP B1 Approval Stage definition
+    // to decide approvals routed to them even across companies/outlets (e.g., central Finance Approver
+    // approving Head Office / cross-company documents). Unassigned/fallback approvers stay bound to scope.
+    if (!isUnrestrictedAdmin(actor) && !assignedActiveApprover) {
       if (instance.companyId && actor.companyIds.length > 0 && !actor.companyIds.includes(instance.companyId)) {
         throw new ForbiddenException(
           'You are not authorized to decide approvals outside your assigned Company scope.',
@@ -2397,27 +2477,21 @@ export class ApprovalsService {
       );
     }
 
-    const activeTemplateStage = instance.template?.stages.find(
-      (s) => s.stageOrder === instance.currentStageOrder,
-    );
-    const activeStage = activeTemplateStage?.stage || null;
-
     // Enforce SAP B1 stage assignment & max signing limit for non-ADM approvers
     if (actor.roleCode !== 'ADM') {
       if (activeStage) {
-        const assigned = activeStage.approvers.find((a) => a.userId === actor.id);
-        if (!assigned) {
+        if (!assignedActiveApprover) {
           throw new ForbiddenException(
             `You are not an authorized approver for Stage ${instance.currentStageOrder} ("${activeStage.name}").`,
           );
         }
         if (
           effectiveDto.decision === 'approve' &&
-          toDecimal(assigned.maxLimitBase).gt(0) &&
-          toDecimal(assigned.maxLimitBase).lt(toDecimal(instance.amountBase))
+          toDecimal(assignedActiveApprover.maxLimitBase).gt(0) &&
+          toDecimal(assignedActiveApprover.maxLimitBase).lt(toDecimal(instance.amountBase))
         ) {
           throw new ForbiddenException(
-            `Document amount (${instance.baseCurrencyCode} ${toNumber(instance.amountBase).toFixed(2)}) exceeds your signing limit (${instance.baseCurrencyCode} ${toNumber(assigned.maxLimitBase).toFixed(2)}) for stage "${activeStage.name}".`,
+            `Document amount (${instance.baseCurrencyCode} ${toNumber(instance.amountBase).toFixed(2)}) exceeds your signing limit (${instance.baseCurrencyCode} ${toNumber(assignedActiveApprover.maxLimitBase).toFixed(2)}) for stage "${activeStage.name}".`,
           );
         }
       } else if (!actor.permissions?.approvals?.approve) {
@@ -2885,7 +2959,14 @@ export class ApprovalsService {
     }
 
     const scope = await getEffectiveScope(this.prisma, user);
-    if (!scope.unrestricted) {
+    const isApproverOnAnyStage = (inst.template?.stages || []).some((ts) =>
+      (ts.stage?.approvers || []).some((a) => a.userId === user.id),
+    );
+    const hasDecided = inst.decisions.some((d) => d.decidedById === user.id);
+    const isDirectParticipant =
+      inst.submittedById === user.id || isApproverOnAnyStage || hasDecided;
+
+    if (!scope.unrestricted && !isDirectParticipant) {
       if (inst.companyId && scope.companyIds.length > 0 && !scope.companyIds.includes(inst.companyId)) {
         throw new ForbiddenException('You do not have access to preview documents outside your assigned Company scope.');
       }
@@ -2896,11 +2977,7 @@ export class ApprovalsService {
 
     const serializedInstance = this.serializeInstance(inst, user, outletNameMap);
     const hasGlobalRead = user.roleCode === 'ADM' || Boolean(user.permissions?.approvals?.read);
-    const isApproverOnAnyStage = (inst.template?.stages || []).some((ts) =>
-      (ts.stage?.approvers || []).some((a) => a.userId === user.id),
-    );
-    const hasDecided = inst.decisions.some((d) => d.decidedById === user.id);
-    if (!hasGlobalRead && !serializedInstance.canCurrentUserApprove && inst.submittedById !== user.id && !isApproverOnAnyStage && !hasDecided) {
+    if (!hasGlobalRead && !serializedInstance.canCurrentUserApprove && !isDirectParticipant) {
       throw new ForbiddenException('You do not have permission to preview this approval document.');
     }
 

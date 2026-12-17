@@ -191,4 +191,20 @@ describe('DashboardService', () => {
     expect(summary.outletStatusRows[0].dayEndLock).toBe('Locked');
     expect(summary.outletStatusRows[1].dayEndLock).toBe('Pending Review');
   });
+
+  it('includes explicitly assigned cross-company approval stage items in Dashboard pending approvals for scoped users', async () => {
+    const { prisma, fxResolver } = createMocks();
+    (prisma.cashDeposit.findMany as jest.Mock).mockResolvedValue([]);
+    (prisma.approvalInstance.findMany as jest.Mock).mockResolvedValue([
+      { entityType: 'cashier_settlement' },
+    ]);
+
+    const service = new DashboardService(prisma, fxResolver);
+    const summary = await service.getSummary(scopedCashier, { companyId: 1 });
+
+    expect(summary.kpis.approvalQueue.pendingCount).toBe(1);
+    expect(summary.counts.approvals).toBe(1);
+    const whereArg = (prisma.approvalInstance.findMany as jest.Mock).mock.calls[0][0].where;
+    expect(JSON.stringify(whereArg)).toContain(`"userId":${scopedCashier.id}`);
+  });
 });
