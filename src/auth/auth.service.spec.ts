@@ -120,6 +120,7 @@ describe('AuthService', () => {
       designation: 'Finance Checker',
       roleId: 3,
       employeeId: 4,
+      defaultCompanyId: 1,
       isActive: true,
       role: { id: 3, code: 'FIN-CHK', name: 'Finance Checker', permissions: [] },
       userGroup: null,
@@ -134,6 +135,7 @@ describe('AuthService', () => {
 
     expect(result.accessToken).toBe('signed-jwt-token');
     expect(result.refreshToken).toBeDefined();
+    expect(result.user.defaultCompanyId).toBe(1);
     expect(prisma.refreshToken.create).toHaveBeenCalledTimes(1);
     const storedHash = prisma.refreshToken.create.mock.calls[0][0].data.tokenHash as string;
     expect(storedHash).not.toBe(result.refreshToken);
@@ -168,6 +170,7 @@ describe('AuthService', () => {
       designation: 'Finance Checker',
       roleId: 3,
       employeeId: 4,
+      defaultCompanyId: 1,
       isActive: true,
       role: { id: 3, code: 'FIN-CHK', name: 'Finance Checker', permissions: [] },
       userGroup: null,

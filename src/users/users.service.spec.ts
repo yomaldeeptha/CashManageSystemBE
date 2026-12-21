@@ -55,6 +55,7 @@ const serializedDbUser = {
   twoFactorEnabled: false,
   roleId: 3,
   userGroupId: 1,
+  defaultCompanyId: null as number | null,
   navMenuMode: 'both',
   docSectionMode: 'boxes',
   preferences: {},
@@ -74,6 +75,7 @@ function createMocks() {
       update: jest.fn(),
       findUnique: jest.fn(),
     },
+    company: { findUnique: jest.fn() },
     userCompanyAccess: { createMany: jest.fn(), deleteMany: jest.fn() },
     userBranchAccess: { createMany: jest.fn(), deleteMany: jest.fn() },
     userOutletAccess: { createMany: jest.fn(), deleteMany: jest.fn() },
@@ -88,6 +90,9 @@ function createMocks() {
   const prisma = {
     user: { findMany: jest.fn(), findUnique: jest.fn() },
     role: { findUnique: jest.fn() },
+    company: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([{ id: 1 }, { id: 6 }]) },
+    branch: { findMany: jest.fn().mockResolvedValue([{ id: 1, companyId: 1 }]) },
+    outlet: { findMany: jest.fn().mockResolvedValue([{ id: 1, branchId: 1 }]) },
     userGroup: { findUnique: jest.fn(), findMany: jest.fn() },
     $transaction: jest.fn((fn: (client: typeof tx) => unknown) => fn(tx)),
   } as unknown as PrismaService;
@@ -111,6 +116,7 @@ describe('UsersService', () => {
     expect(list).toHaveLength(1);
     expect(list[0]).toMatchObject({
       userName: 'cashier1',
+      defaultCompanyId: null,
       selectedBusiness: [1],
       selectedBranch: [1],
       selectedOutlet: [1],
@@ -365,6 +371,124 @@ describe('UsersService', () => {
           }),
         }),
       }),
+    );
+  });
+
+  it('validates, persists, and auto-clears defaultCompanyId on create, update, and updateMe', async () => {
+    const { prisma, tx, auditService, changeLogService } = createMocks();
+    const service = new UsersService(prisma, auditService, changeLogService);
+
+    // 1. create with permitted defaultCompanyId succeeds
+    (prisma.role.findUnique as jest.Mock).mockResolvedValueOnce({ id: 3, code: 'CSH', name: 'Outlet Cashier' });
+    tx.company.findUnique.mockResolvedValueOnce({ id: 1 });
+    tx.user.create.mockResolvedValueOnce({ id: 10, username: 'cashier1', isActive: true, defaultCompanyId: 1 });
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({ ...serializedDbUser, defaultCompanyId: 1 });
+
+    const created = await service.create(adminActor, {
+      userName: 'cashier1',
+      fullName: 'Aishath Ali',
+      email: 'aishath@bnf.mv',
+      systemUserRoleId: 3,
+      selectedBusiness: [1],
+      defaultCompanyId: 1,
+    });
+    expect(created.defaultCompanyId).toBe(1);
+    expect(tx.user.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ defaultCompanyId: 1 }) }),
+    );
+
+    // 2. create allows unrestricted ADM to pick any existing company
+    (prisma.role.findUnique as jest.Mock).mockResolvedValueOnce({ id: 1, code: 'ADM', name: 'System Administrator' });
+    tx.company.findUnique.mockResolvedValueOnce({ id: 6 });
+    tx.user.create.mockResolvedValueOnce({ id: 11, username: 'admin2', isActive: true, defaultCompanyId: 6 });
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({
+      ...serializedDbUser,
+      id: 11,
+      role: { id: 1, code: 'ADM', name: 'System Administrator' },
+      companyAccess: [],
+      defaultCompanyId: 6,
+    });
+
+    const createdAdmin = await service.create(adminActor, {
+      userName: 'admin2',
+      fullName: 'Admin Two',
+      email: 'admin2@bnf.mv',
+      systemUserRoleId: 1,
+      selectedBusiness: [],
+      defaultCompanyId: 6,
+    });
+    expect(createdAdmin.defaultCompanyId).toBe(6);
+
+    // 3. create rejects non-existent defaultCompanyId or unpermitted defaultCompanyId
+    (prisma.role.findUnique as jest.Mock).mockResolvedValueOnce({ id: 3, code: 'CSH', name: 'Outlet Cashier' });
+    tx.company.findUnique.mockResolvedValueOnce(null);
+    await expect(
+      service.create(adminActor, {
+        userName: 'badco',
+        fullName: 'Bad Co',
+        email: 'bad@bnf.mv',
+        systemUserRoleId: 3,
+        selectedBusiness: [1],
+        defaultCompanyId: 999,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    (prisma.role.findUnique as jest.Mock).mockResolvedValueOnce({ id: 3, code: 'CSH', name: 'Outlet Cashier' });
+    tx.company.findUnique.mockResolvedValueOnce({ id: 6 });
+    await expect(
+      service.create(adminActor, {
+        userName: 'unperm',
+        fullName: 'Unpermitted',
+        email: 'unperm@bnf.mv',
+        systemUserRoleId: 3,
+        selectedBusiness: [1],
+        defaultCompanyId: 6,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // 4. update rejects defaultCompanyId outside effectiveCompanyIds
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({
+      ...serializedDbUser,
+      defaultCompanyId: 1,
+    });
+    tx.company.findUnique.mockResolvedValueOnce({ id: 6 });
+    await expect(service.update(adminActor, 10, { defaultCompanyId: 6 })).rejects.toThrow(
+      BadRequestException,
+    );
+
+    // 5. update auto-clears defaultCompanyId when removing that company from selectedBusiness
+    (prisma.user.findUnique as jest.Mock)
+      .mockResolvedValueOnce({ ...serializedDbUser, defaultCompanyId: 1 })
+      .mockResolvedValueOnce({ ...serializedDbUser, companyAccess: [{ companyId: 6 }], defaultCompanyId: null });
+    tx.user.update.mockResolvedValueOnce({ ...serializedDbUser, defaultCompanyId: null });
+
+    const updated = await service.update(adminActor, 10, { selectedBusiness: [6] });
+    expect(tx.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 10 },
+        data: expect.objectContaining({ defaultCompanyId: null }),
+      }),
+    );
+    expect(updated.defaultCompanyId).toBeNull();
+
+    // 6. updateMe allows permitted company and blocks restricted user picking unpermitted company
+    const scopedActor: AuthenticatedUser = {
+      ...mgrActor,
+      id: 10,
+      companyIds: [1],
+      branchIds: [1],
+      outletIds: [1],
+    };
+    (prisma.company.findUnique as jest.Mock).mockResolvedValueOnce({ id: 1 });
+    tx.user.findUnique.mockResolvedValueOnce({ ...serializedDbUser, id: 10, defaultCompanyId: null });
+    tx.user.update.mockResolvedValueOnce({ ...serializedDbUser, id: 10, defaultCompanyId: 1 });
+    (prisma.user.findUnique as jest.Mock).mockResolvedValueOnce({ ...serializedDbUser, id: 10, defaultCompanyId: 1 });
+
+    const selfUpdated = await service.updateMe(scopedActor, { defaultCompanyId: 1 });
+    expect(selfUpdated.defaultCompanyId).toBe(1);
+
+    await expect(service.updateMe(scopedActor, { defaultCompanyId: 6 })).rejects.toThrow(
+      ForbiddenException,
     );
   });
 });

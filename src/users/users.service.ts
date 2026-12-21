@@ -13,6 +13,7 @@ import { AuditService } from '../audit/audit.service';
 import { ChangeLogService } from '../common/audit/audit.service';
 import { AuthenticatedUser } from '../common/interfaces/authenticated-user.interface';
 import { invalidateScopeCache, invalidateUserAuthCache } from '../common/utils/app-cache.util';
+import { getEffectiveScope } from '../common/utils/scope.util';
 import {
   CreateUserDto,
   CreateUserGroupDto,
@@ -82,6 +83,34 @@ export class UsersService {
     @Optional() private readonly changeLogService?: ChangeLogService,
   ) {}
 
+  private async validateDefaultCompany(
+    tx: Prisma.TransactionClient,
+    defaultCompanyId: number | null,
+    allowedCompanyIds: number[],
+    isUnrestrictedAdmin: boolean,
+  ): Promise<number | null> {
+    if (defaultCompanyId === null) return null;
+    if (!Number.isInteger(defaultCompanyId) || defaultCompanyId <= 0) {
+      throw new BadRequestException('Default company must be a valid company ID.');
+    }
+    if (tx.company?.findUnique) {
+      const company = await tx.company.findUnique({
+        where: { id: defaultCompanyId },
+        select: { id: true },
+      });
+      if (!company) {
+        throw new BadRequestException(`Default company ID ${defaultCompanyId} does not exist.`);
+      }
+    }
+    if (allowedCompanyIds.length > 0 && !allowedCompanyIds.includes(defaultCompanyId)) {
+      throw new BadRequestException('Default company must be one of the user’s permitted companies.');
+    }
+    if (allowedCompanyIds.length === 0 && !isUnrestrictedAdmin) {
+      throw new BadRequestException('Assign at least one permitted company before setting a default company.');
+    }
+    return defaultCompanyId;
+  }
+
   private serializeUser(
     u: Prisma.UserGetPayload<{
       include: {
@@ -116,6 +145,7 @@ export class UsersService {
       roleCode: u.role.code,
       roleName: u.role.name,
       employeeId: u.employeeId ?? null,
+      defaultCompanyId: u.defaultCompanyId ?? null,
       userGroupId: u.userGroup?.userGroupId || '',
       userGroupName: u.userGroup?.name || '',
       navMenuMode: u.navMenuMode,
@@ -269,6 +299,16 @@ export class UsersService {
       .join('');
 
     const created = await this.prisma.$transaction(async (tx) => {
+      const validatedDefaultCompanyId =
+        dto.defaultCompanyId !== undefined
+          ? await this.validateDefaultCompany(
+              tx,
+              dto.defaultCompanyId,
+              companyIds,
+              role.code === 'ADM' && companyIds.length === 0,
+            )
+          : null;
+
       const user = await tx.user.create({
         data: {
           username: dto.userName.trim().toLowerCase(),
@@ -286,6 +326,7 @@ export class UsersService {
           roleId: role.id,
           userGroupId: userGroupDbId,
           employeeId: dto.employeeId || null,
+          defaultCompanyId: validatedDefaultCompanyId,
           isActive: dto.status === undefined ? true : dto.status === 1,
           isConfirmEmail: dto.isConfirmEmail ?? true,
           navMenuMode: dto.navMenuMode || 'both',
@@ -446,6 +487,7 @@ export class UsersService {
     if (existing.role.code === 'ADM' && actor.roleCode !== 'ADM') {
       throw new ForbiddenException('Only System Administrators can modify ADM accounts.');
     }
+    let nextRoleCode = existing.role.code;
     if (dto.systemUserRoleId !== undefined) {
       const nextRole = await this.prisma.role.findUnique({ where: { id: dto.systemUserRoleId } });
       if (!nextRole) {
@@ -454,6 +496,7 @@ export class UsersService {
       if (nextRole.code === 'ADM' && actor.roleCode !== 'ADM') {
         throw new ForbiddenException('Only System Administrators can assign the ADM role.');
       }
+      nextRoleCode = nextRole.code;
     }
 
     let userGroupDbId: number | null | undefined = undefined;
@@ -469,6 +512,34 @@ export class UsersService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      const effectiveCompanyIds =
+        dto.selectedBusiness !== undefined
+          ? extractNumericIds(dto.selectedBusiness)
+          : existing.companyAccess.map((c) => c.companyId);
+      const isEffectivelyUnrestrictedAdmin =
+        nextRoleCode === 'ADM' && effectiveCompanyIds.length === 0;
+
+      let nextDefaultCompanyId: number | null | undefined = undefined;
+      if (dto.defaultCompanyId !== undefined) {
+        nextDefaultCompanyId = await this.validateDefaultCompany(
+          tx,
+          dto.defaultCompanyId,
+          effectiveCompanyIds,
+          isEffectivelyUnrestrictedAdmin,
+        );
+      } else if (
+        (dto.selectedBusiness !== undefined || dto.systemUserRoleId !== undefined) &&
+        existing.defaultCompanyId !== null
+      ) {
+        const stillPermitted =
+          effectiveCompanyIds.length > 0
+            ? effectiveCompanyIds.includes(existing.defaultCompanyId)
+            : isEffectivelyUnrestrictedAdmin;
+        if (!stillPermitted) {
+          nextDefaultCompanyId = null;
+        }
+      }
+
       const updatedAvatar =
         dto.fullName !== undefined
           ? dto.fullName
@@ -491,6 +562,7 @@ export class UsersService {
           ...(dto.remark !== undefined ? { remark: dto.remark } : {}),
           ...(dto.systemUserRoleId !== undefined ? { roleId: dto.systemUserRoleId } : {}),
           ...(dto.employeeId !== undefined ? { employeeId: dto.employeeId || null } : {}),
+          ...(nextDefaultCompanyId !== undefined ? { defaultCompanyId: nextDefaultCompanyId } : {}),
           ...(userGroupDbId !== undefined ? { userGroupId: userGroupDbId } : {}),
           ...(dto.status !== undefined ? { isActive: dto.status === 1 } : {}),
           ...(dto.isConfirmEmail !== undefined ? { isConfirmEmail: dto.isConfirmEmail } : {}),
@@ -613,6 +685,7 @@ export class UsersService {
             designation: existing.designation,
             roleId: existing.roleId,
             userGroupId: existing.userGroupId,
+            defaultCompanyId: existing.defaultCompanyId ?? null,
             isActive: existing.isActive,
             companyIds: oldCompanies,
             branchIds: oldBranches,
@@ -626,6 +699,7 @@ export class UsersService {
             designation: updatedUser.designation,
             roleId: updatedUser.roleId,
             userGroupId: updatedUser.userGroupId,
+            defaultCompanyId: updatedUser.defaultCompanyId ?? null,
             isActive: updatedUser.isActive,
             companyIds: nextCompanies,
             branchIds: nextBranches,
@@ -654,6 +728,26 @@ export class UsersService {
   }
 
   async updateMe(user: AuthenticatedUser, dto: UpdateProfileDto) {
+    let nextDefaultCompanyId: number | null | undefined = undefined;
+    if (dto.defaultCompanyId !== undefined) {
+      if (dto.defaultCompanyId === null) {
+        nextDefaultCompanyId = null;
+      } else {
+        const scope = await getEffectiveScope(this.prisma, user);
+        if (!scope.unrestricted && !scope.companyIds.includes(dto.defaultCompanyId)) {
+          throw new ForbiddenException(
+            'You can only set a default company within your permitted companies.',
+          );
+        }
+        nextDefaultCompanyId = await this.validateDefaultCompany(
+          this.prisma,
+          dto.defaultCompanyId,
+          scope.unrestricted ? [] : scope.companyIds,
+          scope.unrestricted,
+        );
+      }
+    }
+
     await this.prisma.$transaction(async (tx) => {
       const existing = await tx.user.findUnique({ where: { id: user.id } });
       if (!existing) throw new NotFoundException(`User #${user.id} not found.`);
@@ -676,6 +770,7 @@ export class UsersService {
           ...(dto.navMenuMode !== undefined ? { navMenuMode: dto.navMenuMode } : {}),
           ...(dto.docSectionMode !== undefined ? { docSectionMode: dto.docSectionMode } : {}),
           ...(dto.twoFactorEnabled !== undefined ? { twoFactorEnabled: dto.twoFactorEnabled } : {}),
+          ...(nextDefaultCompanyId !== undefined ? { defaultCompanyId: nextDefaultCompanyId } : {}),
           ...(mergedPreferences !== undefined
             ? { preferences: mergedPreferences as Prisma.InputJsonValue }
             : {}),
@@ -694,6 +789,9 @@ export class UsersService {
         });
       }
     });
+    if (dto.defaultCompanyId !== undefined) {
+      invalidateUserAuthCache(user.id);
+    }
     return this.findOne(user.id);
   }
 

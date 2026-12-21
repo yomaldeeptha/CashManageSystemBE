@@ -31,6 +31,7 @@ export interface AuthenticatedUser {
   roleCode: string;
   roleName: string;
   employeeId: number | null;
+  defaultCompanyId?: number | null;
   companyIds: number[];
   branchIds: number[];
   outletIds: number[];

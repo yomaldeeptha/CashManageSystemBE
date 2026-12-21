@@ -54,6 +54,7 @@ model Company {
   accountingPeriods             AccountingPeriod[]
   accountingPostingEvents       AccountingPostingEvent[]
   openingBalanceBatches         OpeningBalanceBatch[]
+  defaultForUsers               User[]                         @relation("UserDefaultCompany")
 
   @@index([isActive])
   @@index([createUserId])
@@ -1163,6 +1164,7 @@ model User {
   roleId               Int
   userGroupId          Int?
   employeeId           Int?
+  defaultCompanyId     Int?
   isActive             Boolean   @default(true)
   isConfirmEmail       Boolean   @default(true)
   isTemporaryPassword  Boolean   @default(false)
@@ -1180,6 +1182,7 @@ model User {
   role                 Role                         @relation(fields: [roleId], references: [id], onDelete: Restrict)
   userGroup            UserGroup?                   @relation(fields: [userGroupId], references: [id], onDelete: SetNull)
   employee             Employee?                    @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  defaultCompany       Company?                     @relation("UserDefaultCompany", fields: [defaultCompanyId], references: [id], onDelete: SetNull)
   companyAccess        UserCompanyAccess[]
   branchAccess         UserBranchAccess[]
   outletAccess         UserOutletAccess[]
@@ -1199,6 +1202,7 @@ model User {
 
   @@index([roleId])
   @@index([userGroupId])
+  @@index([defaultCompanyId])
   @@index([isActive])
   @@index([createUserId])
   @@index([updateUserId])

@@ -89,6 +89,17 @@ export class CreateUserDto {
   employeeId?: number;
 
   @ApiPropertyOptional()
+  @Transform(({ value }) => {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    const num = Number(value);
+    return Number.isNaN(num) ? value : num;
+  })
+  @IsOptional()
+  @IsInt()
+  defaultCompanyId?: number | null;
+
+  @ApiPropertyOptional()
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -180,6 +191,16 @@ export class UpdateUserDto {
   @IsInt()
   employeeId?: number | null;
 
+  @Transform(({ value }) => {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    const num = Number(value);
+    return Number.isNaN(num) ? value : num;
+  })
+  @IsOptional()
+  @IsInt()
+  defaultCompanyId?: number | null;
+
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -256,6 +277,16 @@ export class UpdateProfileDto {
   @IsOptional()
   @IsBoolean()
   twoFactorEnabled?: boolean;
+
+  @Transform(({ value }) => {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    const num = Number(value);
+    return Number.isNaN(num) ? value : num;
+  })
+  @IsOptional()
+  @IsInt()
+  defaultCompanyId?: number | null;
 
   @IsOptional()
   @IsObject()
