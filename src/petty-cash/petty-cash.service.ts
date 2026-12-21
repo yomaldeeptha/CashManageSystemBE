@@ -48,6 +48,7 @@ import {
   CreatePettyCashReturnDto,
   FloatVoucherInputDto,
   PostBillReturnDto,
+  UpdateFloatReimbursementDto,
 } from './dto/petty-cash.dto';
 
 @Injectable()
@@ -2795,6 +2796,208 @@ export class PettyCashService {
   // STEP 5: FLOAT REIMBURSEMENT & RECONCILIATION
   // ============================================================================
 
+  async listPendingBillsForReimbursement(
+    user: AuthenticatedUser,
+    query?: {
+      companyId?: number;
+      branchId?: number;
+      outletId?: string;
+      floatAccountId?: number;
+      includeDirect?: boolean;
+      fromDate?: string;
+      toDate?: string;
+      search?: string;
+    },
+  ) {
+    const scope = await getEffectiveScope(this.prisma, user);
+    const where: Prisma.PettyCashBillSubmissionWhereInput = {
+      status: 'Verified & Settled',
+      reimbItems: {
+        none: {
+          reimbursement: {
+            status: { notIn: ['Rejected', 'Cancelled'] },
+          },
+        },
+      },
+    };
+    applyEntityScopeToWhere(
+      where as Record<string, unknown>,
+      scope,
+      {
+        companyId: query?.companyId,
+        branchId: query?.branchId,
+        outletId: query?.outletId,
+      },
+      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    );
+
+    const trimmedFrom = query?.fromDate?.trim();
+    const trimmedTo = query?.toDate?.trim();
+    if (trimmedFrom || trimmedTo) {
+      where.docDate = {
+        ...(trimmedFrom ? { gte: parseDateOnly(trimmedFrom) } : {}),
+        ...(trimmedTo ? { lte: parseDateOnly(trimmedTo) } : {}),
+      };
+    }
+
+    const andConditions: Prisma.PettyCashBillSubmissionWhereInput[] = [];
+    if (Array.isArray(where.AND)) {
+      andConditions.push(...where.AND);
+    } else if (where.AND) {
+      andConditions.push(where.AND);
+    }
+
+    if (query?.floatAccountId && Number.isInteger(query.floatAccountId) && query.floatAccountId > 0) {
+      const floatId = query.floatAccountId;
+      const floatAcc = this.prisma.floatAccount?.findUnique
+        ? await this.prisma.floatAccount.findUnique({
+            where: { id: floatId },
+            select: { id: true, name: true },
+          })
+        : null;
+      const floatOr: Prisma.PettyCashBillSubmissionWhereInput[] = [
+        { advance: { floatAccountId: floatId } },
+        { advanceId: null, request: { advances: { some: { floatAccountId: floatId } } } },
+      ];
+      if (floatAcc?.name) {
+        floatOr.push({
+          advance: {
+            floatAccountId: null,
+            bankOrCashAccount: { equals: floatAcc.name, mode: 'insensitive' },
+          },
+        });
+      }
+      if (query.includeDirect) {
+        floatOr.push({ advanceId: null, requestId: null });
+      }
+      andConditions.push({ OR: floatOr });
+    }
+
+    const search = query?.search?.trim();
+    if (search) {
+      andConditions.push({
+        OR: [
+          { docNo: { contains: search, mode: 'insensitive' } },
+          { employeeName: { contains: search, mode: 'insensitive' } },
+          { departmentName: { contains: search, mode: 'insensitive' } },
+          { request: { requestId: { contains: search, mode: 'insensitive' } } },
+          { advance: { docNo: { contains: search, mode: 'insensitive' } } },
+          {
+            lines: {
+              some: {
+                OR: [
+                  { billNo: { contains: search, mode: 'insensitive' } },
+                  { supplierName: { contains: search, mode: 'insensitive' } },
+                  { expenseCategoryName: { contains: search, mode: 'insensitive' } },
+                ],
+              },
+            },
+          },
+        ],
+      });
+    }
+
+    if (andConditions.length > 0) {
+      where.AND = andConditions;
+    }
+
+    const rows = await this.prisma.pettyCashBillSubmission.findMany({
+      where,
+      include: {
+        company: true,
+        branch: true,
+        outlet: true,
+        request: {
+          select: {
+            id: true,
+            requestId: true,
+            advances: {
+              select: {
+                id: true,
+                docNo: true,
+                floatAccountId: true,
+                bankOrCashAccount: true,
+                floatAccount: { select: { id: true, name: true } },
+              },
+              orderBy: { id: 'asc' },
+            },
+          },
+        },
+        advance: {
+          select: {
+            id: true,
+            docNo: true,
+            floatAccountId: true,
+            bankOrCashAccount: true,
+            floatAccount: { select: { id: true, name: true } },
+          },
+        },
+        lines: { orderBy: { id: 'asc' } },
+      },
+      orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
+    });
+
+    const approvalMap = await resolveApprovalStatusMap(
+      this.prisma,
+      'petty_cash_bill',
+      rows.map((b) => b.id),
+    );
+
+    return rows.map((b) => {
+      const meta = approvalMap.get(b.id);
+      const uniqueCategories = Array.from(
+        new Set(b.lines.map((l) => l.expenseCategoryName).filter(Boolean)),
+      );
+      const uniqueSuppliers = Array.from(
+        new Set(b.lines.map((l) => l.supplierName).filter(Boolean)),
+      );
+      const uniqueBillNos = Array.from(
+        new Set(b.lines.map((l) => l.billNo).filter(Boolean)),
+      );
+      const firstLineDesc = b.lines.find((l) => l.description)?.description || '';
+      const requestAdvances = Array.isArray(b.request?.advances) ? b.request.advances : [];
+      const resolvedAdvance =
+        b.advance ||
+        requestAdvances.find((a) => a.floatAccountId) ||
+        requestAdvances[0] ||
+        null;
+
+      return {
+        id: b.id,
+        docNo: b.docNo,
+        docDate: formatIsoDate(b.docDate),
+        companyId: b.companyId,
+        company: b.company.name,
+        branchId: b.branchId,
+        branch: b.branch.name,
+        outletId: b.outletId,
+        outlet: b.outlet?.name || '',
+        department: b.departmentName,
+        employeeName: b.employeeName,
+        employeeId: b.employeeNo,
+        submissionType: b.submissionType,
+        requestId: b.requestId,
+        pettyCashRequestNo: b.request?.requestId || '',
+        advanceId: b.advanceId,
+        pettyVoucherNo: b.advance?.docNo || '',
+        floatAccountId: resolvedAdvance?.floatAccountId ?? null,
+        floatAccountName:
+          resolvedAdvance?.floatAccount?.name || resolvedAdvance?.bankOrCashAccount || '',
+        baseCurrency: b.baseCurrencyCode || 'MVR',
+        totalBillAmount: toNumber(b.totalBillAmount),
+        totalAdvanceSettlement: toNumber(b.totalAdvanceSettlement),
+        taxTotal: toNumber(b.taxTotal),
+        billCount: b.lines.length,
+        expenseCategory: uniqueCategories.join(', ') || 'General Expense',
+        supplierSummary: uniqueSuppliers.join(', '),
+        billNos: uniqueBillNos,
+        status: b.status,
+        approvalStatus: meta?.approvalStatus || 'Approved',
+        remark: firstLineDesc || b.approverRemark || '',
+      };
+    });
+  }
+
   async listReimbursements(
     user: AuthenticatedUser,
     query?: { companyId?: number; outletId?: string },
@@ -2835,6 +3038,7 @@ export class PettyCashService {
         outletId: r.outletId,
         outlet: r.outlet?.name || '',
         location: r.locationName || '',
+        floatAccountId: r.floatAccountId ?? null,
         floatAccountName: r.floatAccountName,
         baseCurrency: r.baseCurrencyCode,
         floatAmount: toNumber(r.floatAmount),
@@ -2849,6 +3053,7 @@ export class PettyCashService {
         approvalStageName: meta?.approvalStageName ?? null,
         vouchers: r.vouchers.map((v) => ({
           id: v.id,
+          billSubmissionId: v.billSubmissionId ?? null,
           voucherNo: v.voucherNo,
           pcrNo: v.requestRef || '',
           date: v.voucherDate,
@@ -2889,6 +3094,47 @@ export class PettyCashService {
     });
 
     const createdId = await this.prisma.$transaction(async (tx) => {
+      const linkedBillIds = (dto.vouchers || [])
+        .map((v) => v.billSubmissionId)
+        .filter((id): id is number => Boolean(id));
+      if (linkedBillIds.length > 0) {
+        const uniqueBillIds = new Set(linkedBillIds);
+        if (uniqueBillIds.size !== linkedBillIds.length) {
+          throw new BadRequestException(
+            'Duplicate Bill Submission selected in the same Float Reimbursement claim.',
+          );
+        }
+        if (tx.pettyCashBillSubmission?.findMany) {
+          const bills = await tx.pettyCashBillSubmission.findMany({
+            where: { id: { in: Array.from(uniqueBillIds) } },
+            select: { id: true, docNo: true, status: true },
+          });
+          if (bills.length !== uniqueBillIds.size) {
+            throw new BadRequestException('One or more selected Bill Submissions do not exist.');
+          }
+          const unverified = bills.find((b) => b.status !== 'Verified & Settled');
+          if (unverified) {
+            throw new BadRequestException(
+              `Bill Submission ${unverified.docNo} is "${unverified.status}". Only "Verified & Settled" bills can be reimbursed.`,
+            );
+          }
+        }
+        if (tx.floatReimbursementVoucher?.findFirst) {
+          const existingClaim = await tx.floatReimbursementVoucher.findFirst({
+            where: {
+              billSubmissionId: { in: Array.from(uniqueBillIds) },
+              reimbursement: { status: { notIn: ['Rejected', 'Cancelled'] } },
+            },
+            include: { reimbursement: { select: { docNo: true } } },
+          });
+          if (existingClaim) {
+            throw new BadRequestException(
+              `Bill Submission #${existingClaim.billSubmissionId} is already included in Float Reimbursement ${existingClaim.reimbursement?.docNo || existingClaim.reimbursementId}.`,
+            );
+          }
+        }
+      }
+
       const docNo =
         dto.docNo && !(await tx.floatReimbursement.findUnique({ where: { docNo: dto.docNo } }))
           ? dto.docNo
@@ -2986,6 +3232,96 @@ export class PettyCashService {
     return list.find((r) => r.id === createdId);
   }
 
+  async updateReimbursement(
+    user: AuthenticatedUser,
+    id: number,
+    dto: UpdateFloatReimbursementDto,
+  ) {
+    const existing = await this.prisma.floatReimbursement.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException(`Float Reimbursement #${id} not found.`);
+    await assertEntityScope(this.prisma, user, existing);
+    if (existing.status !== 'Draft') {
+      throw new BadRequestException(
+        `Float Reimbursement ${existing.docNo} cannot be modified in status "${existing.status}".`,
+      );
+    }
+
+    const nextScope =
+      dto.companyId !== undefined || dto.branchId !== undefined || dto.outletId !== undefined
+        ? await assertEntityScope(this.prisma, user, {
+            companyId: dto.companyId ?? existing.companyId,
+            branchId: dto.branchId ?? existing.branchId,
+            outletId: dto.outletId === undefined ? existing.outletId : dto.outletId,
+          })
+        : {
+            companyId: existing.companyId,
+            branchId: existing.branchId,
+            outletId: existing.outletId,
+          };
+
+    let nextFloatAccountId = existing.floatAccountId;
+    let nextFloatAccountName = dto.floatAccountName?.trim() || existing.floatAccountName;
+    let nextFloatAmount =
+      dto.floatAmount !== undefined ? toPrismaDecimal(dto.floatAmount) : existing.floatAmount;
+    let nextCashInHand =
+      dto.balanceCashInHand !== undefined
+        ? toPrismaDecimal(dto.balanceCashInHand)
+        : existing.balanceCashInHand;
+
+    if (dto.floatAccountId !== undefined) {
+      const floatAcc = await this.prisma.floatAccount.findUnique({
+        where: { id: dto.floatAccountId },
+      });
+      if (!floatAcc) {
+        throw new BadRequestException(`Float Account ID ${dto.floatAccountId} does not exist.`);
+      }
+      nextFloatAccountId = floatAcc.id;
+      nextFloatAccountName = floatAcc.name;
+      nextFloatAmount =
+        dto.floatAmount !== undefined
+          ? toPrismaDecimal(dto.floatAmount)
+          : toPrismaDecimal(toNumber(floatAcc.baseLimit) || toNumber(floatAcc.currentBalance));
+      nextCashInHand =
+        dto.balanceCashInHand !== undefined
+          ? toPrismaDecimal(dto.balanceCashInHand)
+          : toPrismaDecimal(toNumber(floatAcc.currentBalance));
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.floatReimbursement.update({
+        where: { id },
+        data: {
+          companyId: nextScope.companyId,
+          branchId: nextScope.branchId,
+          outletId: nextScope.outletId,
+          ...(dto.locationName !== undefined ? { locationName: dto.locationName.trim() || null } : {}),
+          ...(dto.fromDate !== undefined ? { fromDate: parseDateOnly(dto.fromDate) } : {}),
+          ...(dto.toDate !== undefined ? { toDate: parseDateOnly(dto.toDate) } : {}),
+          floatAccountId: nextFloatAccountId,
+          floatAccountName: nextFloatAccountName,
+          floatAmount: nextFloatAmount,
+          balanceCashInHand: nextCashInHand,
+          ...(dto.narration !== undefined ? { narration: dto.narration } : {}),
+          updateUserId: user.id,
+        },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logUpdate({
+          tableName: 'FloatReimbursement',
+          recordId: id,
+          recordCode: existing.docNo,
+          oldValues: existing,
+          newValues: updated,
+          actor: user,
+          tx,
+        });
+      }
+    });
+
+    const list = await this.listReimbursements(user);
+    return list.find((r) => r.id === id);
+  }
+
   async addReimbursementVoucher(
     user: AuthenticatedUser,
     reimbursementId: number,
@@ -3003,12 +3339,30 @@ export class PettyCashService {
       );
     }
     if (dto.billSubmissionId) {
+      if (this.prisma.pettyCashBillSubmission?.findUnique) {
+        const bill = await this.prisma.pettyCashBillSubmission.findUnique({
+          where: { id: dto.billSubmissionId },
+          select: { id: true, docNo: true, status: true },
+        });
+        if (!bill) {
+          throw new BadRequestException(`Bill Submission #${dto.billSubmissionId} does not exist.`);
+        }
+        if (bill.status !== 'Verified & Settled') {
+          throw new BadRequestException(
+            `Bill Submission ${bill.docNo} is "${bill.status}". Only "Verified & Settled" bills can be reimbursed.`,
+          );
+        }
+      }
       const duplicateClaim = await this.prisma.floatReimbursementVoucher.findFirst({
-        where: { billSubmissionId: dto.billSubmissionId },
+        where: {
+          billSubmissionId: dto.billSubmissionId,
+          reimbursement: { status: { notIn: ['Rejected', 'Cancelled'] } },
+        },
+        include: { reimbursement: { select: { docNo: true } } },
       });
       if (duplicateClaim) {
         throw new BadRequestException(
-          `Bill Submission #${dto.billSubmissionId} has already been included in a Float Reimbursement claim.`,
+          `Bill Submission #${dto.billSubmissionId} is already included in Float Reimbursement ${duplicateClaim.reimbursement?.docNo || duplicateClaim.reimbursementId}.`,
         );
       }
     }
@@ -3039,6 +3393,61 @@ export class PettyCashService {
       const updated = await tx.floatReimbursement.update({
         where: { id: reimbursementId },
         data: { reimburseAmount: toPrismaDecimal(nextTotal), updateUserId: user.id },
+      });
+      if (this.changeLogService) {
+        await this.changeLogService.logUpdate({
+          tableName: 'FloatReimbursement',
+          recordId: reimbursementId,
+          recordCode: existing.docNo,
+          oldValues: existing,
+          newValues: updated,
+          actor: user,
+          tx,
+        });
+      }
+    });
+
+    const list = await this.listReimbursements(user);
+    return list.find((r) => r.id === reimbursementId);
+  }
+
+  async removeReimbursementVoucher(
+    user: AuthenticatedUser,
+    reimbursementId: number,
+    voucherId: number,
+  ) {
+    const existing = await this.prisma.floatReimbursement.findUnique({
+      where: { id: reimbursementId },
+      include: { vouchers: { orderBy: { id: 'asc' } } },
+    });
+    if (!existing) throw new NotFoundException(`Float Reimbursement #${reimbursementId} not found.`);
+    await assertEntityScope(this.prisma, user, existing);
+    if (existing.status !== 'Draft') {
+      throw new BadRequestException(
+        `Cannot remove vouchers from Float Reimbursement ${existing.docNo} in status "${existing.status}".`,
+      );
+    }
+    const targetVoucher = existing.vouchers.find((v) => v.id === voucherId);
+    if (!targetVoucher) {
+      throw new NotFoundException(
+        `Voucher #${voucherId} not found on Float Reimbursement ${existing.docNo}.`,
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.floatReimbursementVoucher.delete({ where: { id: voucherId } });
+      const remaining = existing.vouchers.filter((v) => v.id !== voucherId);
+      let running = new Decimal(0);
+      for (const v of remaining) {
+        running = running.plus(toDecimal(v.amount));
+        await tx.floatReimbursementVoucher.update({
+          where: { id: v.id },
+          data: { runningTotal: toPrismaDecimal(running), updateUserId: user.id },
+        });
+      }
+      const updated = await tx.floatReimbursement.update({
+        where: { id: reimbursementId },
+        data: { reimburseAmount: toPrismaDecimal(running), updateUserId: user.id },
       });
       if (this.changeLogService) {
         await this.changeLogService.logUpdate({

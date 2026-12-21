@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseIntPipe,
@@ -21,6 +22,7 @@ import {
   CreatePettyCashReturnDto,
   FloatVoucherInputDto,
   PostBillReturnDto,
+  UpdateFloatReimbursementDto,
 } from './dto/petty-cash.dto';
 
 @ApiTags('Process 02 — Petty Cash Management & IOU Aging')
@@ -218,6 +220,32 @@ export class PettyCashController {
   }
 
   // ---- Step 5: Float Reimbursements ----
+  @Get('reimbursements/pending-bills')
+  @RequirePermission('pettyCash', 'read')
+  @ApiOperation({ summary: 'List verified & settled Petty Cash Bill Submissions pending Float Reimbursement' })
+  listPendingBillsForReimbursement(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId?: string,
+    @Query('branchId') branchId?: string,
+    @Query('outletId') outletId?: string,
+    @Query('floatAccountId') floatAccountId?: string,
+    @Query('includeDirect') includeDirect?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+    @Query('search') search?: string,
+  ) {
+    return this.service.listPendingBillsForReimbursement(user, {
+      companyId: companyId ? Number(companyId) : undefined,
+      branchId: branchId ? Number(branchId) : undefined,
+      outletId,
+      floatAccountId: floatAccountId ? Number(floatAccountId) : undefined,
+      includeDirect: includeDirect === 'true' || includeDirect === '1',
+      fromDate,
+      toDate,
+      search,
+    });
+  }
+
   @Get('reimbursements')
   @RequirePermission('pettyCash', 'read')
   @ApiOperation({ summary: 'List Float Account Reimbursement Claims' })
@@ -242,6 +270,17 @@ export class PettyCashController {
     return this.service.createReimbursement(user, dto);
   }
 
+  @Patch('reimbursements/:id')
+  @RequirePermission('pettyCash', 'update')
+  @ApiOperation({ summary: 'Update a Draft Float Reimbursement Claim header (float account, cycle dates, scope, narration)' })
+  updateReimbursement(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateFloatReimbursementDto,
+  ) {
+    return this.service.updateReimbursement(user, id, dto);
+  }
+
   @Post('reimbursements/:id/vouchers')
   @RequirePermission('pettyCash', 'update')
   @ApiOperation({ summary: 'Append an individual verified voucher to a Float Reimbursement Claim' })
@@ -251,6 +290,17 @@ export class PettyCashController {
     @Body() dto: FloatVoucherInputDto,
   ) {
     return this.service.addReimbursementVoucher(user, id, dto);
+  }
+
+  @Delete('reimbursements/:id/vouchers/:voucherId')
+  @RequirePermission('pettyCash', 'update')
+  @ApiOperation({ summary: 'Remove a voucher from a Draft Float Reimbursement Claim and recalculate totals' })
+  removeVoucher(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('voucherId', ParseIntPipe) voucherId: number,
+  ) {
+    return this.service.removeReimbursementVoucher(user, id, voucherId);
   }
 
   @Post('reimbursements/:id/submit')

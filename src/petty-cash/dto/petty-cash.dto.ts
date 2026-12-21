@@ -634,3 +634,57 @@ export class CreateFloatReimbursementDto {
   @Type(() => FloatVoucherInputDto)
   vouchers?: FloatVoucherInputDto[];
 }
+
+export class UpdateFloatReimbursementDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  companyId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  branchId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  outletId?: number | null;
+
+  @IsOptional()
+  @IsString()
+  locationName?: string;
+
+  @IsOptional()
+  @IsString()
+  fromDate?: string;
+
+  @IsOptional()
+  @IsString()
+  toDate?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  floatAccountId?: number;
+
+  @IsOptional()
+  @IsString()
+  floatAccountName?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  floatAmount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  balanceCashInHand?: number;
+
+  @IsOptional()
+  @IsString()
+  narration?: string;
+}
