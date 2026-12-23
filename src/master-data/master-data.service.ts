@@ -227,6 +227,7 @@ export class MasterDataService {
           name: o.name,
           branch: o.branch.name,
           type: o.outletType,
+          outletType: o.outletLocationType || '',
           posTerminals: o.posTerminals,
           cashiersCount: o.cashiersCount,
           status: o.isActive ? 'Active' : 'Inactive',
@@ -863,6 +864,10 @@ export class MasterDataService {
               throw new BadRequestException(`GL Account "${glRec.code} - ${glRec.name}" is a header account. Please link a posting-level account.`);
             }
           }
+          const rawOutletLocationType = this.str(payload.outletType);
+          if (rawOutletLocationType && !['Local', 'Airport'].includes(rawOutletLocationType)) {
+            throw new BadRequestException('Outlet Type must be either "Local" or "Airport".');
+          }
           created = await tx.outlet.create({
             data: {
               branchId: this.num(payload.branchId, 1),
@@ -870,6 +875,7 @@ export class MasterDataService {
               code: this.str(payload.code).toUpperCase(),
               name: this.str(payload.name),
               outletType: this.str(payload.type, 'Dine-in & GrabGo'),
+              outletLocationType: rawOutletLocationType || null,
               posTerminals: this.num(payload.posTerminals, 1),
               cashiersCount: this.num(payload.cashiersCount, 2),
               isActive,
@@ -1498,6 +1504,14 @@ export class MasterDataService {
               }
             }
           }
+          let nextOutletLocationType: string | null | undefined;
+          if (payload.outletType !== undefined) {
+            const rawOutletLocationType = this.str(payload.outletType);
+            if (rawOutletLocationType && !['Local', 'Airport'].includes(rawOutletLocationType)) {
+              throw new BadRequestException('Outlet Type must be either "Local" or "Airport".');
+            }
+            nextOutletLocationType = rawOutletLocationType || null;
+          }
           updatedRecord = await tx.outlet.update({
             where: { id },
             data: {
@@ -1506,6 +1520,7 @@ export class MasterDataService {
               ...(payload.code !== undefined ? { code: this.str(payload.code).toUpperCase() } : {}),
               ...(payload.name !== undefined ? { name: this.str(payload.name) } : {}),
               ...(payload.type !== undefined ? { outletType: this.str(payload.type) } : {}),
+              ...(nextOutletLocationType !== undefined ? { outletLocationType: nextOutletLocationType } : {}),
               ...(payload.posTerminals !== undefined
                 ? { posTerminals: this.num(payload.posTerminals) }
                 : {}),

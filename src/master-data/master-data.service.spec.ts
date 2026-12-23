@@ -30,6 +30,7 @@ function createMocks() {
   const tx = {
     company: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     currency: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
+    outlet: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     floatAccount: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     vendor: { findUnique: jest.fn(), delete: jest.fn() },
     jobRole: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
@@ -183,6 +184,7 @@ describe('MasterDataService', () => {
         code: 'OUT-A1',
         name: 'Company A Outlet',
         outletType: 'Cafe',
+        outletLocationType: 'Airport',
         posTerminals: 2,
         cashiersCount: 4,
         isActive: true,
@@ -209,6 +211,8 @@ describe('MasterDataService', () => {
       glAccountCode: '1005 - Outlet Cash Clearing A/C',
       name: 'Company A Outlet',
       branch: 'Company A Branch',
+      type: 'Cafe',
+      outletType: 'Airport',
     });
   });
 
@@ -320,5 +324,57 @@ describe('MasterDataService', () => {
         designation: 'Main Cashier',
       }),
     );
+  });
+
+  it('validates Outlet Type strictly as Local or Airport on outlet create', async () => {
+    const { prisma, tx, auditService, fxResolver, changeLogService } = createMocks();
+    const service = new MasterDataService(prisma, auditService, fxResolver, changeLogService);
+
+    await expect(
+      service.createRecord('outlet', adminUser, {
+        code: 'OUT-BAD',
+        name: 'Bad Outlet Type',
+        branchId: 1,
+        outletType: 'Resort',
+      }),
+    ).rejects.toThrow(/Local.*Airport/i);
+
+    tx.outlet.create = jest.fn().mockResolvedValue({
+      id: 99,
+      code: 'OUT-AIR',
+      name: 'Velana Airport',
+      outletLocationType: 'Airport',
+    });
+    (prisma.outlet.findMany as jest.Mock).mockResolvedValue([
+      {
+        id: 99,
+        branchId: 1,
+        glAccountId: null,
+        glAccount: null,
+        code: 'OUT-AIR',
+        name: 'Velana Airport',
+        outletType: 'Dine-in & GrabGo',
+        outletLocationType: 'Airport',
+        posTerminals: 1,
+        cashiersCount: 2,
+        isActive: true,
+        branch: { id: 1, companyId: 1, name: 'Main' },
+      },
+    ]);
+
+    const res = await service.createRecord('outlet', adminUser, {
+      code: 'OUT-AIR',
+      name: 'Velana Airport',
+      branchId: 1,
+      outletType: 'Airport',
+    });
+    expect(tx.outlet.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          outletLocationType: 'Airport',
+        }),
+      }),
+    );
+    expect(res).toMatchObject({ outletType: 'Airport' });
   });
 });

@@ -111,8 +111,9 @@ model Outlet {
   glAccountId   Int?
   code          String   @unique @db.VarChar(50)
   name          String   @db.VarChar(150)
-  outletType    String   @default("Dine-in & GrabGo") @db.VarChar(100)
-  posTerminals  Int      @default(1)
+  outletType         String   @default("Dine-in & GrabGo") @db.VarChar(100)
+  outletLocationType String?  @db.VarChar(50)
+  posTerminals       Int      @default(1)
   cashiersCount Int      @default(2)
   isActive      Boolean  @default(true)
   createdAt     DateTime @default(now())
