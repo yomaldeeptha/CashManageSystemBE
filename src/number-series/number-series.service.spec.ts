@@ -251,4 +251,66 @@ describe('NumberSeriesService', () => {
     await expect(service.toggleLock(actor, 999)).rejects.toThrow(NotFoundException);
     await expect(service.setDefault(actor, 999)).rejects.toThrow(NotFoundException);
   });
+
+  it('lists active series by form with auto before manual and correct defaultSeriesId', async () => {
+    const { prisma, auditService, generator, changeLogService } = createMocks();
+    (prisma.numberSeries.findMany as jest.Mock).mockResolvedValue([
+      { ...sampleSeries, id: 2, seriesId: 'SER-MAN-CCD', seriesName: 'Manual - CCD', isDefault: false, isManual: true, prefix: 'MANUAL' },
+      { ...sampleSeries, id: 1, seriesId: 'SER-CCD-001', seriesName: 'Primary CCD', isDefault: true, isManual: false, nextNumber: 12 },
+    ]);
+    const service = new NumberSeriesService(prisma, auditService, generator, changeLogService);
+
+    const res = await service.listSeriesByForm('frm-ccd-collect');
+    expect(res.formId).toBe('FRM-CCD-COLLECT');
+    expect(res.defaultSeriesId).toBe('SER-CCD-001');
+    expect(res.series[0].preview).toBe('CCD-2026-0012');
+    expect(res.series[1].isManual).toBe(true);
+    expect(res.series[1].preview).toBe('Manual Entry');
+  });
+
+  it('ensureManualSeriesForAllForms creates manual series only for forms missing one', async () => {
+    const { prisma, auditService, generator, changeLogService } = createMocks();
+    (prisma.formMaster.findMany as jest.Mock).mockResolvedValue([
+      { formId: 'FRM-CCD-COLLECT', formName: 'Outlet Cash Collection', defaultNumDigits: 4 },
+      { formId: 'FRM-MAIN-SETTLE', formName: 'Main Cashier Settlement', defaultNumDigits: 4 },
+    ]);
+    (prisma.numberSeries.findMany as jest.Mock).mockResolvedValue([
+      { formId: 'FRM-CCD-COLLECT', seriesId: 'SER-MAN-CCD-COLLECT' },
+    ]);
+    (prisma.numberSeries as unknown as { findUnique: jest.Mock }).findUnique = jest.fn().mockResolvedValue(null);
+    (prisma.numberSeries as unknown as { create: jest.Mock }).create = jest.fn().mockResolvedValue({});
+
+    const service = new NumberSeriesService(prisma, auditService, generator, changeLogService);
+    const res = await service.ensureManualSeriesForAllForms(actor);
+
+    expect(res.createdCount).toBe(1);
+    expect(res.created[0]).toEqual({ formId: 'FRM-MAIN-SETTLE', seriesId: 'SER-MAN-MAIN-SETTLE' });
+  });
+
+  it('allows creating a manual series without prefix and blocks incrementNext on manual series', async () => {
+    const { prisma, tx, auditService, generator, changeLogService } = createMocks();
+    (prisma.formMaster.findUnique as jest.Mock).mockResolvedValue({ formId: 'FRM-MAIN-SETTLE', defaultNumDigits: 4 });
+    (prisma.numberSeries.count as jest.Mock).mockResolvedValue(5);
+    tx.numberSeries.create.mockResolvedValue({
+      ...sampleSeries,
+      seriesId: 'SER-MAIN-SET-006',
+      seriesName: 'Manual Override',
+      formId: 'FRM-MAIN-SETTLE',
+      prefix: 'MANUAL',
+      isManual: true,
+      isDefault: false,
+    });
+    const service = new NumberSeriesService(prisma, auditService, generator, changeLogService);
+
+    const created = await service.createSeries(actor, {
+      seriesName: 'Manual Override',
+      formId: 'FRM-MAIN-SETTLE',
+      isManual: true,
+    });
+    expect(created.isManual).toBe(true);
+    expect(created.preview).toBe('Manual Entry');
+
+    tx.numberSeries.findUnique.mockResolvedValueOnce({ ...sampleSeries, isManual: true });
+    await expect(service.incrementNext(actor, 1)).rejects.toThrow(/manual/i);
+  });
 });

@@ -565,13 +565,23 @@ export class PettyCashService {
 
     const createdId = await this.prisma.$transaction(async (tx) => {
       const requestId =
-        dto.requestId && !(await tx.pettyCashRequest.findUnique({ where: { requestId: dto.requestId } }))
-          ? dto.requestId
-          : await this.numberSeries.allocateNextNumber('FRM-PCR-REQ', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'REQ-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-PCR-REQ', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.requestId,
+              tx,
+              fallbackPrefix: 'REQ-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.pettyCashRequest.findUnique({ where: { requestId: candidate } })),
+            })
+          : dto.requestId && dto.requestId !== 'AUTO' && !(await tx.pettyCashRequest.findUnique({ where: { requestId: dto.requestId } }))
+            ? dto.requestId
+            : await this.numberSeries.allocateNextNumber('FRM-PCR-REQ', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'REQ-',
+              });
 
       const created = await tx.pettyCashRequest.create({
         data: {
@@ -1217,13 +1227,23 @@ export class PettyCashService {
       }
 
       const docNo =
-        dto.docNo && !(await tx.pettyCashAdvance.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-PCA-ADV', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'PCA-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-PCA-ADV', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'PCA-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.pettyCashAdvance.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.pettyCashAdvance.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-PCA-ADV', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'PCA-2026-',
+              });
 
       const approvedAmt = linkedReq
         ? toDecimal(linkedReq.approvedAmount ?? linkedReq.requestAmount)
@@ -1715,13 +1735,23 @@ export class PettyCashService {
 
     const createdId = await this.prisma.$transaction(async (tx) => {
       const docNo =
-        dto.docNo && !(await tx.pettyCashBillSubmission.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-BSUB-BILL', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'BSUB-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-BSUB-BILL', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'BSUB-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.pettyCashBillSubmission.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.pettyCashBillSubmission.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-BSUB-BILL', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'BSUB-2026-',
+              });
 
       let finalTotalAdvanceSettlement = totalAdvanceSettlement;
       let finalRemaining = initialRemaining;
@@ -2510,13 +2540,23 @@ export class PettyCashService {
       }
 
       const docNo =
-        dto.docNo && !(await tx.pettyCashReturn.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-RET-CASH', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'RET-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-RET-CASH', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'RET-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.pettyCashReturn.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.pettyCashReturn.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-RET-CASH', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'RET-2026-',
+              });
 
       const advAmt = toDecimal(dto.advanceAmount ?? adv?.amountPaid ?? 0);
       const settledAmt = toDecimal(dto.settledAmount ?? adv?.settledAmount ?? 0);
@@ -3136,13 +3176,23 @@ export class PettyCashService {
       }
 
       const docNo =
-        dto.docNo && !(await tx.floatReimbursement.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-FLT-REIMB', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'REIMB-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-FLT-REIMB', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'REIMB-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.floatReimbursement.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.floatReimbursement.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-FLT-REIMB', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'REIMB-2026-',
+              });
 
       const created = await tx.floatReimbursement.create({
         data: {

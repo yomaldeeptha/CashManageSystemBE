@@ -22,9 +22,13 @@ export class SaveNumberSeriesDto {
   @IsNotEmpty()
   formId!: string;
 
+  @IsOptional()
+  @IsBoolean()
+  isManual?: boolean;
+
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  prefix!: string;
+  prefix?: string;
 
   @IsOptional()
   @IsString()
@@ -36,10 +40,11 @@ export class SaveNumberSeriesDto {
   @Min(1)
   initialNumber?: number;
 
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  nextNumber!: number;
+  nextNumber?: number;
 
   @IsOptional()
   @Type(() => Number)
@@ -47,11 +52,12 @@ export class SaveNumberSeriesDto {
   @Min(1)
   lastNumber?: number;
 
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(2)
   @Max(8)
-  numDigits!: number;
+  numDigits?: number;
 
   @IsOptional()
   @IsString()

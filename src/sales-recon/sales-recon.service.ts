@@ -469,13 +469,23 @@ export class SalesReconService {
         }
       } else {
         docNo =
-          dto.docNo && !(await tx.salesReconciliation.findUnique({ where: { docNo: dto.docNo } }))
-            ? dto.docNo
-            : await this.numberSeries.allocateNextNumber('FRM-SREC-DAYEND', {
-              branchId: scope.branchId,
-              tx,
-              fallbackPrefix: 'SREC-2026-',
-            });
+          typeof this.numberSeries.resolveDocumentNumber === 'function'
+            ? await this.numberSeries.resolveDocumentNumber('FRM-SREC-DAYEND', {
+                branchId: scope.branchId,
+                seriesId: dto.seriesId,
+                manualDocNo: dto.docNo,
+                tx,
+                fallbackPrefix: 'SREC-2026-',
+                existsFn: async (candidate) =>
+                  Boolean(await tx.salesReconciliation.findUnique({ where: { docNo: candidate } })),
+              })
+            : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.salesReconciliation.findUnique({ where: { docNo: dto.docNo } }))
+              ? dto.docNo
+              : await this.numberSeries.allocateNextNumber('FRM-SREC-DAYEND', {
+                  branchId: scope.branchId,
+                  tx,
+                  fallbackPrefix: 'SREC-2026-',
+                });
         const created = await tx.salesReconciliation.create({
           data: {
             docNo,

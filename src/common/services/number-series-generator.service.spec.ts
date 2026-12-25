@@ -101,4 +101,113 @@ describe('NumberSeriesGeneratorService', () => {
 
     await expect(service.allocateNextNumber('FRM-1')).rejects.toThrow(BadRequestException);
   });
+
+  it('returns "Manual Entry" from formatDocumentNo when isManual is true', () => {
+    const service = new NumberSeriesGeneratorService(createMockPrisma());
+    expect(
+      service.formatDocumentNo({
+        prefix: 'MANUAL',
+        suffix: '',
+        nextNumber: 1,
+        numDigits: 4,
+        isManual: true,
+      }),
+    ).toBe('Manual Entry');
+  });
+
+  it('excludes manual series from automatic allocation and rejects explicit manual seriesId', async () => {
+    const prisma = createMockPrisma();
+    const candidates = [
+      { id: 1, seriesId: 'SER-MAN', seriesName: 'Manual Series', formId: 'FRM-1', branchId: null, isDefault: true, isManual: true, prefix: 'MANUAL', suffix: '', nextNumber: 1, lastNumber: 999999, numDigits: 4 },
+      { id: 2, seriesId: 'SER-AUTO', seriesName: 'Auto Series', formId: 'FRM-1', branchId: null, isDefault: false, isManual: false, prefix: 'AUTO-', suffix: '', nextNumber: 250, lastNumber: 9999, numDigits: 4 },
+    ];
+    (prisma.numberSeries.findMany as jest.Mock).mockResolvedValue(candidates);
+    (prisma.numberSeries.update as jest.Mock).mockResolvedValue({ ...candidates[1], nextNumber: 251 });
+
+    const service = new NumberSeriesGeneratorService(prisma);
+
+    await expect(
+      service.allocateNextNumber('FRM-1', { preferredSeriesId: 'SER-MAN' }),
+    ).rejects.toThrow(BadRequestException);
+
+    expect(await service.allocateNextNumber('FRM-1')).toBe('AUTO-0250');
+  });
+
+  it('resolveDocumentNumber ignores stale preview docNo for Auto series and enforces unique non-empty docNo for Manual series', async () => {
+    const prisma = createMockPrisma();
+    const autoSeries = {
+      id: 10,
+      seriesId: 'SER-MSET-014',
+      seriesName: 'Primary-MSET-2026',
+      formId: 'FRM-MAIN-SETTLE',
+      branchId: null,
+      isDefault: true,
+      isManual: false,
+      prefix: 'MSET-2026-',
+      suffix: '',
+      nextNumber: 250,
+      lastNumber: 99999,
+      numDigits: 4,
+    };
+    const manualSeries = {
+      id: 11,
+      seriesId: 'SER-MAN-MAIN-SETTLE',
+      seriesName: 'Manual - Main Cashier Settlement',
+      formId: 'FRM-MAIN-SETTLE',
+      branchId: null,
+      isDefault: false,
+      isManual: true,
+      prefix: 'MANUAL',
+      suffix: '',
+      nextNumber: 1,
+      lastNumber: 999999,
+      numDigits: 4,
+    };
+    const service = new NumberSeriesGeneratorService(prisma);
+
+    // Auto series ignores frontend preview 'MSET-2026-0001' and allocates 'MSET-2026-0250'
+    (prisma.numberSeries.findMany as jest.Mock).mockResolvedValue([autoSeries]);
+    (prisma.numberSeries.update as jest.Mock).mockResolvedValue({ ...autoSeries, nextNumber: 251 });
+    expect(
+      await service.resolveDocumentNumber('FRM-MAIN-SETTLE', {
+        seriesId: 'SER-MSET-014',
+        manualDocNo: 'MSET-2026-0001',
+      }),
+    ).toBe('MSET-2026-0250');
+
+    // Manual series rejects empty or 'AUTO'
+    (prisma.numberSeries.findMany as jest.Mock).mockResolvedValue([manualSeries]);
+    await expect(
+      service.resolveDocumentNumber('FRM-MAIN-SETTLE', { seriesId: 'SER-MAN-MAIN-SETTLE', manualDocNo: '' }),
+    ).rejects.toThrow(/required/i);
+    await expect(
+      service.resolveDocumentNumber('FRM-MAIN-SETTLE', { seriesId: 'SER-MAN-MAIN-SETTLE', manualDocNo: 'AUTO' }),
+    ).rejects.toThrow(/required/i);
+
+    // Manual series rejects duplicate docNo
+    await expect(
+      service.resolveDocumentNumber('FRM-MAIN-SETTLE', {
+        seriesId: 'SER-MAN-MAIN-SETTLE',
+        manualDocNo: 'MAN-001',
+        existsFn: async () => true,
+      }),
+    ).rejects.toThrow(/already exists/i);
+
+    // Manual series accepts unique typed docNo without advancing counter
+    (prisma.numberSeries.update as jest.Mock).mockClear();
+    expect(
+      await service.resolveDocumentNumber('FRM-MAIN-SETTLE', {
+        seriesId: 'SER-MAN-MAIN-SETTLE',
+        manualDocNo: 'MAN-001',
+        existsFn: async () => false,
+      }),
+    ).toBe('MAN-001');
+    expect(prisma.numberSeries.update).not.toHaveBeenCalled();
+
+    // Omitted seriesId with Manual default rejects empty docNo
+    (prisma.numberSeries.findMany as jest.Mock).mockResolvedValue([{ ...manualSeries, isDefault: true }]);
+    await expect(
+      service.resolveDocumentNumber('FRM-MAIN-SETTLE', { manualDocNo: '' }),
+    ).rejects.toThrow(/Manual/i);
+  });
 });

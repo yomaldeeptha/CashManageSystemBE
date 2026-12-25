@@ -29,11 +29,13 @@ export class NumberSeriesService {
     periodIndicator: string;
     branchId: number | null;
     isDefault: boolean;
+    isManual?: boolean;
     isLocked: boolean;
     status: string;
     formMaster?: { formName: string; category: string; module: string } | null;
     branch?: { name: string } | null;
   }) {
+    const isManual = Boolean(s.isManual);
     return {
       id: s.id,
       seriesId: s.seriesId,
@@ -52,18 +54,117 @@ export class NumberSeriesService {
       branchId: s.branchId,
       branch: s.branch?.name || 'All Branches',
       isDefault: s.isDefault,
+      isManual,
       isLocked: s.isLocked,
       status: s.status,
-      preview: this.generator.formatDocumentNo(s),
+      preview: this.generator.formatDocumentNo({ ...s, isManual }),
     };
   }
 
-  async listSeries() {
+  async listSeries(query?: { formId?: string; branchId?: number; activeOnly?: boolean }) {
     const rows = await this.prisma.numberSeries.findMany({
+      where: {
+        ...(query?.formId ? { formId: query.formId } : {}),
+        ...(query?.activeOnly ? { isLocked: false, status: 'Active' } : {}),
+        ...(query?.branchId ? { OR: [{ branchId: null }, { branchId: query.branchId }] } : {}),
+      },
       include: { formMaster: true, branch: true },
       orderBy: [{ formId: 'asc' }, { isDefault: 'desc' }, { id: 'asc' }],
     });
     return rows.map((r) => this.serializeSeries(r));
+  }
+
+  async listSeriesByForm(formId: string, branchId?: number | null) {
+    const cleanFormId = formId.trim().toUpperCase();
+    const rows = await this.prisma.numberSeries.findMany({
+      where: {
+        formId: cleanFormId,
+        isLocked: false,
+        status: 'Active',
+        ...(branchId ? { OR: [{ branchId: null }, { branchId }] } : {}),
+      },
+      include: { formMaster: true, branch: true },
+      orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
+    });
+    const sorted = [...rows].sort((a, b) => {
+      const aBr = branchId && a.branchId === branchId ? 0 : 1;
+      const bBr = branchId && b.branchId === branchId ? 0 : 1;
+      if (aBr !== bBr) return aBr - bBr;
+      if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+      if (Boolean(a.isManual) !== Boolean(b.isManual)) return a.isManual ? 1 : -1;
+      return a.id - b.id;
+    });
+    const series = sorted.map((r) => this.serializeSeries(r));
+    const defaultPick =
+      (branchId ? series.find((s) => s.branchId === branchId) : undefined) ||
+      series.find((s) => s.isDefault) ||
+      series[0] ||
+      null;
+    return {
+      formId: cleanFormId,
+      defaultSeriesId: defaultPick?.seriesId || null,
+      series,
+    };
+  }
+
+  async ensureManualSeriesForAllForms(actor: AuthenticatedUser) {
+    const forms = await this.prisma.formMaster.findMany({
+      where: { isTransactional: true, isActive: true },
+      orderBy: { formId: 'asc' },
+    });
+    const existing = await this.prisma.numberSeries.findMany({
+      where: { isManual: true },
+      select: { formId: true, seriesId: true },
+    });
+    const formsWithManual = new Set(existing.map((e) => e.formId));
+    const created: Array<{ formId: string; seriesId: string }> = [];
+
+    for (const fm of forms) {
+      if (formsWithManual.has(fm.formId)) continue;
+      let seriesId = `SER-MAN-${fm.formId.replace(/^FRM-/, '').toUpperCase()}`;
+      let attempt = 1;
+      while (await this.prisma.numberSeries.findUnique({ where: { seriesId } })) {
+        attempt += 1;
+        seriesId = `SER-MAN-${fm.formId.replace(/^FRM-/, '').toUpperCase()}-${attempt}`;
+      }
+      await this.prisma.numberSeries.create({
+        data: {
+          seriesId,
+          seriesName: `Manual - ${fm.formName}`,
+          formId: fm.formId,
+          prefix: 'MANUAL',
+          suffix: '',
+          initialNumber: 1,
+          nextNumber: 1,
+          lastNumber: 999999,
+          numDigits: fm.defaultNumDigits || 4,
+          periodIndicator: `FY${new Date().getFullYear()}`,
+          branchId: null,
+          isDefault: false,
+          isManual: true,
+          isLocked: false,
+          status: 'Active',
+          createUserId: actor.id,
+          updateUserId: actor.id,
+        },
+      });
+      created.push({ formId: fm.formId, seriesId });
+    }
+
+    return { createdCount: created.length, created };
+  }
+
+  private async generateUniqueSeriesId(formId: string): Promise<string> {
+    const base = `SER-${formId.replace(/^FRM-/, '').slice(0, 8).toUpperCase()}`;
+    const count = await this.prisma.numberSeries.count();
+    let seq = count + 1;
+    let candidate = `${base}-${String(seq).padStart(3, '0')}`;
+    if (!this.prisma.numberSeries.findUnique) return candidate;
+    while (await this.prisma.numberSeries.findUnique({ where: { seriesId: candidate } })) {
+      seq += 1;
+      candidate = `${base}-${String(seq).padStart(3, '0')}`;
+    }
+    return candidate;
   }
 
   async createSeries(actor: AuthenticatedUser, dto: SaveNumberSeriesDto) {
@@ -72,10 +173,17 @@ export class NumberSeriesService {
       throw new BadRequestException(`Form Master "${dto.formId}" does not exist.`);
     }
 
+    const isManual = Boolean(dto.isManual);
+    const effectivePrefix = isManual ? (dto.prefix?.trim() || 'MANUAL') : dto.prefix?.trim();
+    if (!isManual && !effectivePrefix) {
+      throw new BadRequestException('Prefix is required for an Auto number series.');
+    }
+
     const initVal = dto.initialNumber ?? 1;
-    const nextVal = dto.nextNumber;
-    const lastVal = dto.lastNumber ?? 99999;
-    if (nextVal < initVal || nextVal > lastVal || initVal > lastVal) {
+    const nextVal = isManual ? (dto.nextNumber ?? 1) : (dto.nextNumber ?? 1);
+    const lastVal = dto.lastNumber ?? (isManual ? 999999 : 99999);
+    const numDigits = dto.numDigits ?? form.defaultNumDigits ?? 4;
+    if (!isManual && (nextVal < initVal || nextVal > lastVal || initVal > lastVal)) {
       throw new BadRequestException(
         `Invalid series bounds: must satisfy initialNumber (${initVal}) <= nextNumber (${nextVal}) <= lastNumber (${lastVal}).`,
       );
@@ -89,8 +197,7 @@ export class NumberSeriesService {
       branchId = br?.id ?? null;
     }
 
-    const count = await this.prisma.numberSeries.count();
-    const seriesId = dto.seriesId || `SER-${dto.formId.slice(4, 8)}-${String(count + 1).padStart(3, '0')}`;
+    const seriesId = dto.seriesId?.trim() || (await this.generateUniqueSeriesId(dto.formId));
 
     const created = await this.prisma.$transaction(async (tx) => {
       if (dto.isDefault) {
@@ -104,15 +211,16 @@ export class NumberSeriesService {
           seriesId,
           seriesName: dto.seriesName.trim(),
           formId: dto.formId,
-          prefix: dto.prefix,
-          suffix: dto.suffix || '',
-          initialNumber: dto.initialNumber || 1,
-          nextNumber: dto.nextNumber,
-          lastNumber: dto.lastNumber || 99999,
-          numDigits: dto.numDigits || 4,
+          prefix: effectivePrefix || 'MANUAL',
+          suffix: isManual ? '' : (dto.suffix || ''),
+          initialNumber: initVal,
+          nextNumber: nextVal,
+          lastNumber: lastVal,
+          numDigits,
           periodIndicator: dto.periodIndicator || 'FY2026',
           branchId,
           isDefault: Boolean(dto.isDefault),
+          isManual,
           isLocked: Boolean(dto.isLocked),
           status: dto.isLocked ? 'Locked' : 'Active',
           createUserId: actor.id,
@@ -156,10 +264,18 @@ export class NumberSeriesService {
         `Number series "${existing.seriesName}" is locked. Unlock it before modifying configuration.`,
       );
     }
+    const nextIsManual = dto.isManual ?? existing.isManual;
+    const effectivePrefix = nextIsManual
+      ? (dto.prefix?.trim() || existing.prefix || 'MANUAL')
+      : (dto.prefix?.trim() || existing.prefix);
+    if (!nextIsManual && !effectivePrefix) {
+      throw new BadRequestException('Prefix is required for an Auto number series.');
+    }
     const nextInit = dto.initialNumber ?? existing.initialNumber;
-    const nextVal = dto.nextNumber;
+    const nextVal = dto.nextNumber ?? existing.nextNumber;
     const nextLast = dto.lastNumber ?? existing.lastNumber;
-    if (nextVal < nextInit || nextVal > nextLast || nextInit > nextLast) {
+    const nextDigits = dto.numDigits ?? existing.numDigits;
+    if (!nextIsManual && (nextVal < nextInit || nextVal > nextLast || nextInit > nextLast)) {
       throw new BadRequestException(
         `Invalid series bounds: must satisfy initialNumber (${nextInit}) <= nextNumber (${nextVal}) <= lastNumber (${nextLast}).`,
       );
@@ -189,15 +305,16 @@ export class NumberSeriesService {
         data: {
           seriesName: dto.seriesName.trim(),
           formId: dto.formId,
-          prefix: dto.prefix,
-          suffix: dto.suffix || '',
-          initialNumber: dto.initialNumber || existing.initialNumber,
-          nextNumber: dto.nextNumber,
-          lastNumber: dto.lastNumber || existing.lastNumber,
-          numDigits: dto.numDigits,
+          prefix: effectivePrefix,
+          suffix: nextIsManual ? '' : (dto.suffix || ''),
+          initialNumber: nextInit,
+          nextNumber: nextVal,
+          lastNumber: nextLast,
+          numDigits: nextDigits,
           periodIndicator: dto.periodIndicator !== undefined ? dto.periodIndicator : existing.periodIndicator,
           branchId,
           isDefault: dto.isDefault ?? existing.isDefault,
+          isManual: nextIsManual,
           isLocked: dto.isLocked ?? existing.isLocked,
           status: (dto.isLocked ?? existing.isLocked) ? 'Locked' : 'Active',
           updateUserId: actor.id,
@@ -350,6 +467,11 @@ export class NumberSeriesService {
       if (!existing) throw new NotFoundException(`Number series #${id} not found.`);
       if (existing.isLocked) {
         throw new BadRequestException(`Number series "${existing.seriesName}" is locked.`);
+      }
+      if (existing.isManual) {
+        throw new BadRequestException(
+          `Number series "${existing.seriesName}" is Manual and cannot auto-increment.`,
+        );
       }
       const generatedNumber = await this.generator.allocateNextNumber(existing.formId, {
         preferredSeriesId: existing.seriesId,

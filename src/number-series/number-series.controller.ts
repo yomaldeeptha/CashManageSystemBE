@@ -7,6 +7,7 @@ import {
   ParseIntPipe,
   Patch,
   Post,
+  Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -22,9 +23,36 @@ export class NumberSeriesController {
   constructor(private readonly service: NumberSeriesService) {}
 
   @Get('number-series')
-  @ApiOperation({ summary: 'List all configured document number series' })
-  listSeries() {
-    return this.service.listSeries();
+  @ApiOperation({ summary: 'List configured document number series (optionally filtered by formId / branchId)' })
+  listSeries(
+    @Query('formId') formId?: string,
+    @Query('branchId') branchId?: string,
+    @Query('activeOnly') activeOnly?: string,
+  ) {
+    return this.service.listSeries({
+      formId: formId?.trim() || undefined,
+      branchId: branchId ? Number(branchId) : undefined,
+      activeOnly: activeOnly === 'true' || activeOnly === '1',
+    });
+  }
+
+  @Get('number-series/by-form/:formId')
+  @ApiOperation({ summary: 'Get active number series (auto + manual) and live preview numbers for a document formId' })
+  listSeriesByForm(
+    @Param('formId') formId: string,
+    @Query('branchId') branchId?: string,
+  ) {
+    return this.service.listSeriesByForm(
+      formId,
+      branchId ? Number(branchId) : undefined,
+    );
+  }
+
+  @Post('number-series/ensure-manual')
+  @RequirePermission('masterData', 'create')
+  @ApiOperation({ summary: 'Provision a Manual number series for every active transactional Form Master that lacks one' })
+  ensureManualSeries(@CurrentUser() actor: AuthenticatedUser) {
+    return this.service.ensureManualSeriesForAllForms(actor);
   }
 
   @Post('number-series')

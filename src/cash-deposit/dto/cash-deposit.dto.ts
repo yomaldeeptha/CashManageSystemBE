@@ -42,6 +42,10 @@ export class CreateCashDepositDto {
 
   @IsOptional()
   @IsString()
+  seriesId?: string;
+
+  @IsOptional()
+  @IsString()
   docDate?: string;
 
   @IsOptional()
@@ -126,6 +130,10 @@ export class CreateCashierPaymentDto {
   @IsOptional()
   @IsString()
   docNo?: string;
+
+  @IsOptional()
+  @IsString()
+  seriesId?: string;
 
   @IsOptional()
   @IsString()
@@ -285,6 +293,10 @@ export class CreateCashierSettlementDto {
 
   @IsOptional()
   @IsString()
+  seriesId?: string;
+
+  @IsOptional()
+  @IsString()
   docDate?: string;
 
   @IsString()
@@ -395,6 +407,10 @@ export class CreateCollectionReceiptDto {
 
   @IsOptional()
   @IsString()
+  seriesId?: string;
+
+  @IsOptional()
+  @IsString()
   docDate?: string;
 
   @IsOptional()
@@ -478,6 +494,10 @@ export class CreateMainCashierSettlementDto {
 
   @IsOptional()
   @IsString()
+  seriesId?: string;
+
+  @IsOptional()
+  @IsString()
   docDate?: string;
 
   @IsString()
@@ -553,6 +573,10 @@ export class CreateOutletBankDepositDto {
   @IsOptional()
   @IsString()
   docNo?: string;
+
+  @IsOptional()
+  @IsString()
+  seriesId?: string;
 
   @IsOptional()
   @IsString()
@@ -673,6 +697,10 @@ export class CreatePayoutReimbursementDto {
   @IsOptional()
   @IsString()
   docNo?: string;
+
+  @IsOptional()
+  @IsString()
+  seriesId?: string;
 
   @IsOptional()
   @IsString()

@@ -1253,14 +1253,26 @@ export class AccountingService {
 
     const entryId = await this.prisma.$transaction(async (tx) => {
       let entryNo: string;
-      try {
-        entryNo = await this.numberSeries.allocateNextNumber('FRM-GL-MJE', {
+      if (typeof this.numberSeries.resolveDocumentNumber === 'function') {
+        entryNo = await this.numberSeries.resolveDocumentNumber('FRM-GL-MJE', {
           branchId: dto.branchId ?? undefined,
+          seriesId: dto.seriesId,
+          manualDocNo: dto.entryNo,
           tx,
           fallbackPrefix: `MJE-${new Date().getUTCFullYear()}-`,
+          existsFn: async (candidate) =>
+            Boolean(await tx.glJournalEntry.findUnique({ where: { entryNo: candidate } })),
         });
-      } catch {
-        entryNo = `MJE-${new Date().getUTCFullYear()}-${Date.now().toString().slice(-5)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      } else {
+        try {
+          entryNo = await this.numberSeries.allocateNextNumber('FRM-GL-MJE', {
+            branchId: dto.branchId ?? undefined,
+            tx,
+            fallbackPrefix: `MJE-${new Date().getUTCFullYear()}-`,
+          });
+        } catch {
+          entryNo = `MJE-${new Date().getUTCFullYear()}-${Date.now().toString().slice(-5)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+        }
       }
 
       const period = await tx.accountingPeriod.findFirst({

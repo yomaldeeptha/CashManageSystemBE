@@ -76,6 +76,10 @@ export class CreateSalesReconDto {
 
   @IsOptional()
   @IsString()
+  seriesId?: string;
+
+  @IsOptional()
+  @IsString()
   docDate?: string;
 
   @Type(() => Number)

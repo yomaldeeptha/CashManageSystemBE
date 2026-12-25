@@ -230,6 +230,16 @@ export class ManualJournalLineDto {
 }
 
 export class SaveManualJournalDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  entryNo?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  seriesId?: string;
+
   @Type(() => Number)
   @IsInt()
   companyId!: number;

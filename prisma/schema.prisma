@@ -1354,6 +1354,7 @@ model NumberSeries {
   periodIndicator String   @default("FY2026") @db.VarChar(30)
   branchId        Int?
   isDefault       Boolean  @default(false)
+  isManual        Boolean  @default(false)
   isLocked        Boolean  @default(false)
   status          String   @default("Active") @db.VarChar(30)
   createdAt       DateTime @default(now())

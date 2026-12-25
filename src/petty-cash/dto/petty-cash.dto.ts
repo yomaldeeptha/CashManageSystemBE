@@ -18,6 +18,10 @@ export class CreatePettyCashRequestDto {
 
   @IsOptional()
   @IsString()
+  seriesId?: string;
+
+  @IsOptional()
+  @IsString()
   requestDate?: string;
 
   @Type(() => Number)
@@ -90,6 +94,10 @@ export class CreatePettyCashAdvanceDto {
   @IsOptional()
   @IsString()
   docNo?: string;
+
+  @IsOptional()
+  @IsString()
+  seriesId?: string;
 
   @IsOptional()
   @IsString()
@@ -299,6 +307,10 @@ export class CreateBillSubmissionDto {
 
   @IsOptional()
   @IsString()
+  seriesId?: string;
+
+  @IsOptional()
+  @IsString()
   docDate?: string;
 
   @Type(() => Number)
@@ -408,6 +420,10 @@ export class CreatePettyCashReturnDto {
   @IsOptional()
   @IsString()
   docNo?: string;
+
+  @IsOptional()
+  @IsString()
+  seriesId?: string;
 
   @IsOptional()
   @IsString()
@@ -565,6 +581,10 @@ export class CreateFloatReimbursementDto {
   @IsOptional()
   @IsString()
   docNo?: string;
+
+  @IsOptional()
+  @IsString()
+  seriesId?: string;
 
   @IsOptional()
   @IsString()

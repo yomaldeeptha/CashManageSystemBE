@@ -1102,15 +1102,31 @@ export class CashDepositService {
     }
 
     const createdId = await this.prisma.$transaction(async (tx) => {
-      const suppliedDocNo = dto.docNo && dto.docNo !== 'AUTO' ? dto.docNo.trim() : '';
       const docNo =
-        suppliedDocNo && !(await tx.cashDeposit.findUnique({ where: { docNo: suppliedDocNo } }))
-          ? suppliedDocNo
-          : await this.numberSeries.allocateNextNumber('FRM-CCD-COLLECT', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'CCD-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-CCD-COLLECT', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'CCD-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.cashDeposit.findUnique({ where: { docNo: candidate } })),
+            })
+          : (() => {
+              return null;
+            })() ||
+            (await (async () => {
+              const suppliedDocNo = dto.docNo && dto.docNo !== 'AUTO' ? dto.docNo.trim() : '';
+              return suppliedDocNo &&
+                !(await tx.cashDeposit.findUnique({ where: { docNo: suppliedDocNo } }))
+                ? suppliedDocNo
+                : this.numberSeries.allocateNextNumber('FRM-CCD-COLLECT', {
+                    branchId: scope.branchId,
+                    tx,
+                    fallbackPrefix: 'CCD-2026-',
+                  });
+            })());
 
       const dep = await tx.cashDeposit.create({
         data: {
@@ -2199,13 +2215,23 @@ export class CashDepositService {
       }
 
       const docNo =
-        dto.docNo && !(await tx.cashierPayment.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-CCD-PAY', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'CPAY-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-CCD-PAY', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'CPAY-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.cashierPayment.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.cashierPayment.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-CCD-PAY', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'CPAY-2026-',
+              });
 
       const voucherNo =
         dto.paymentVoucherNo &&
@@ -3756,13 +3782,23 @@ export class CashDepositService {
 
     const createdId = await this.prisma.$transaction(async (tx) => {
       const docNo =
-        dto.docNo && !(await tx.cashierSettlement.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-CCD-SETTLE', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'CST-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-CCD-SETTLE', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'CST-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.cashierSettlement.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.cashierSettlement.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-CCD-SETTLE', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'CST-2026-',
+              });
 
       const settlement = await tx.cashierSettlement.create({
         data: {
@@ -4149,13 +4185,23 @@ export class CashDepositService {
       }
 
       const docNo =
-        dto.docNo && !(await tx.cashCollectionReceipt.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-CCD-RECEIPT', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'REC-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-MAIN-COLL', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'MCR-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.cashCollectionReceipt.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.cashCollectionReceipt.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-MAIN-COLL', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'MCR-2026-',
+              });
       const voucherNo =
         dto.receiptVoucherNo &&
           !(await tx.cashCollectionReceipt.findUnique({ where: { receiptVoucherNo: dto.receiptVoucherNo } }))
@@ -4901,13 +4947,23 @@ export class CashDepositService {
       }
 
       const docNo =
-        dto.docNo && !(await tx.mainCashierPayment.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-MAIN-PAY', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'MPAY-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-MAIN-PAY', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'MPAY-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.mainCashierPayment.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.mainCashierPayment.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-MAIN-PAY', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'MPAY-2026-',
+              });
       const voucherNo =
         dto.paymentVoucherNo &&
           !(await tx.mainCashierPayment.findUnique({ where: { paymentVoucherNo: dto.paymentVoucherNo } }))
@@ -5320,13 +5376,23 @@ export class CashDepositService {
         }
       } else {
         docNo =
-          dto.docNo && !(await tx.mainCashierSettlement.findUnique({ where: { docNo: dto.docNo } }))
-            ? dto.docNo
-            : await this.numberSeries.allocateNextNumber('FRM-MAIN-SETTLE', {
-              branchId: scope.branchId,
-              tx,
-              fallbackPrefix: 'MSET-2026-',
-            });
+          typeof this.numberSeries.resolveDocumentNumber === 'function'
+            ? await this.numberSeries.resolveDocumentNumber('FRM-MAIN-SETTLE', {
+                branchId: scope.branchId,
+                seriesId: dto.seriesId,
+                manualDocNo: dto.docNo,
+                tx,
+                fallbackPrefix: 'MSET-2026-',
+                existsFn: async (candidate) =>
+                  Boolean(await tx.mainCashierSettlement.findUnique({ where: { docNo: candidate } })),
+              })
+            : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.mainCashierSettlement.findUnique({ where: { docNo: dto.docNo } }))
+              ? dto.docNo
+              : await this.numberSeries.allocateNextNumber('FRM-MAIN-SETTLE', {
+                  branchId: scope.branchId,
+                  tx,
+                  fallbackPrefix: 'MSET-2026-',
+                });
         const created = await tx.mainCashierSettlement.create({
           data: {
             docNo,
@@ -5961,13 +6027,23 @@ export class CashDepositService {
       }
 
       const docNo =
-        dto.docNo && !(await tx.outletBankDeposit.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-CCD-BANK', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: 'BD-2026-',
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-CCD-BANK', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: 'BD-2026-',
+              existsFn: async (candidate) =>
+                Boolean(await tx.outletBankDeposit.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.outletBankDeposit.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-CCD-BANK', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: 'BD-2026-',
+              });
 
       const bankDep = await tx.outletBankDeposit.create({
         data: {
@@ -7004,13 +7080,23 @@ export class CashDepositService {
       }
 
       const docNo =
-        dto.docNo && !(await tx.cashierPayoutReimbursement.findUnique({ where: { docNo: dto.docNo } }))
-          ? dto.docNo
-          : await this.numberSeries.allocateNextNumber('FRM-CCD-REIMB', {
-            branchId: scope.branchId,
-            tx,
-            fallbackPrefix: `PRD-${new Date().getUTCFullYear()}-`,
-          });
+        typeof this.numberSeries.resolveDocumentNumber === 'function'
+          ? await this.numberSeries.resolveDocumentNumber('FRM-PAY-REIMB', {
+              branchId: scope.branchId,
+              seriesId: dto.seriesId,
+              manualDocNo: dto.docNo,
+              tx,
+              fallbackPrefix: `PRB-${new Date().getUTCFullYear()}-`,
+              existsFn: async (candidate) =>
+                Boolean(await tx.cashierPayoutReimbursement.findUnique({ where: { docNo: candidate } })),
+            })
+          : dto.docNo && dto.docNo !== 'AUTO' && !(await tx.cashierPayoutReimbursement.findUnique({ where: { docNo: dto.docNo } }))
+            ? dto.docNo
+            : await this.numberSeries.allocateNextNumber('FRM-PAY-REIMB', {
+                branchId: scope.branchId,
+                tx,
+                fallbackPrefix: `PRB-${new Date().getUTCFullYear()}-`,
+              });
 
       const isDraft = dto.status === 'Draft';
       const reimb = await tx.cashierPayoutReimbursement.create({
@@ -7622,10 +7708,10 @@ export class CashDepositService {
       authTotalPay = roundMoney(authTotalPay);
       const authBalance = roundMoney(authTotalReceive.minus(authTotalPay));
 
-      const docNo = await this.numberSeries.allocateNextNumber('FRM-CCD-DCR', {
+      const docNo = await this.numberSeries.allocateNextNumber('FRM-CCD-BRECON', {
         branchId: scope.branchId,
         tx,
-        fallbackPrefix: `DCR-${new Date().getUTCFullYear()}-`,
+        fallbackPrefix: `BREC-${new Date().getUTCFullYear()}-`,
       });
       const recon = await tx.depositControlReconciliation.create({
         data: {
