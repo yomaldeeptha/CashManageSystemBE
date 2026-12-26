@@ -2468,6 +2468,252 @@ describe('CashDepositService', () => {
     );
   });
 
+  it('supports Cash reconciliation (Assistant & Main Cashier on-hand) with isolated isCashReconciled flag', async () => {
+    const reconCreated = {
+      id: 91,
+      docNo: 'BREC-2026-0091',
+      reconciliationDate: new Date('2026-12-25T00:00:00Z'),
+      fromDate: new Date('2026-12-01T00:00:00Z'),
+      toDate: new Date('2026-12-25T00:00:00Z'),
+      companyId: 1,
+      company: { name: 'BFM' },
+      reconciliationType: 'cash',
+      reconciliationAccountName: 'Cash on Hand (Assistant & Main Cashier)',
+      currencyCode: 'MVR',
+      totalReceiveAmount: new Prisma.Decimal(10000),
+      totalPayAmount: new Prisma.Decimal(4000),
+      balanceAmount: new Prisma.Decimal(6000),
+      remarks: 'Cash count check',
+      status: 'Reconciled',
+      reconciledByName: 'Ahmed Shujau',
+      items: [],
+    };
+    const txMock = {
+      cashDeposit: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 10,
+          companyId: 1,
+          docNo: 'CCD-2026-0010',
+          collectionDate: new Date('2026-12-24T00:00:00Z'),
+          baseCurrencyCode: 'MVR',
+          totalBaseAmount: new Prisma.Decimal(10000),
+          isReconciled: false,
+          outlet: { name: 'HOF' },
+          cashier: { name: 'Asst Cashier' },
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      mainCashierSettlement: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 20,
+          companyId: 1,
+          docNo: 'MSET-2026-0020',
+          docDate: new Date('2026-12-24T00:00:00Z'),
+          fromCashierName: 'Main Cashier',
+          toBankName: 'Main Bank',
+          baseCurrencyCode: 'MVR',
+          totalTransferBase: new Prisma.Decimal(4000),
+          isCashReconciled: false,
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      depositControlReconciliation: { create: jest.fn().mockResolvedValue(reconCreated) },
+      depositControlReconciliationItem: { createMany: jest.fn().mockResolvedValue({ count: 2 }) },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: { ...makeScopeMocks().outlet, findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }) },
+      cashDeposit: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 10,
+            docNo: 'CCD-2026-0010',
+            collectionDate: new Date('2026-12-24T00:00:00Z'),
+            envelopeNo: 'ENV-1',
+            baseCurrencyCode: 'MVR',
+            totalBaseAmount: new Prisma.Decimal(10000),
+            outlet: { name: 'HOF' },
+            cashier: { name: 'Asst Cashier' },
+          },
+        ]),
+      },
+      cashierPayment: { findMany: jest.fn().mockResolvedValue([]) },
+      cashierSettlement: { findMany: jest.fn().mockResolvedValue([]) },
+      cashCollectionReceipt: { findMany: jest.fn().mockResolvedValue([]) },
+      mainCashierPayment: { findMany: jest.fn().mockResolvedValue([]) },
+      mainCashierSettlement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 20,
+            docNo: 'MSET-2026-0020',
+            docDate: new Date('2026-12-24T00:00:00Z'),
+            fromCashierName: 'Main Cashier',
+            toBankName: 'Main Bank',
+            baseCurrencyCode: 'MVR',
+            totalTransferBase: new Prisma.Decimal(4000),
+          },
+        ]),
+      },
+      depositControlReconciliation: { findMany: jest.fn().mockResolvedValue([reconCreated]) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) => cb(txMock)),
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('BREC-2026-0091') } as unknown as NumberSeriesGeneratorService,
+    );
+
+    const list = await service.getDepositControlTransactions(outletCashier, {
+      companyId: 1,
+      reconciliationType: 'cash',
+      cashierRole: 'all',
+    });
+    expect(list.reconciliationType).toBe('cash');
+    expect(list.receive[0].glAccountCode).toBe('ASAC');
+    expect(list.pay[0].sourceType).toBe('main_cash_settlement_cash');
+
+    await service.executeDepositControlReconciliation(outletCashier, {
+      fromDate: '2026-12-01',
+      toDate: '2026-12-25',
+      companyId: 1,
+      reconciliationType: 'cash',
+      reconciliationAccountName: 'Cash on Hand (Assistant & Main Cashier)',
+      items: [
+        { side: 'receive', sourceType: 'assistant_cash_collection', sourceId: 10, documentType: 'Assistant Cash Collection', documentNo: 'CCD-2026-0010', documentDate: '2026-12-24', currencyCode: 'MVR', amount: 10000 },
+        { side: 'pay', sourceType: 'main_cash_settlement_cash', sourceId: 20, documentType: 'Main Cashier Settlement (to Bank)', documentNo: 'MSET-2026-0020', documentDate: '2026-12-24', currencyCode: 'MVR', amount: 4000 },
+      ],
+    });
+    expect(txMock.mainCashierSettlement.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 20, isCashReconciled: false } }),
+    );
+    expect(txMock.depositControlReconciliation.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ reconciliationType: 'cash', balanceAmount: new Prisma.Decimal(6000) }) }),
+    );
+  });
+
+  it('supports Reimbursement reconciliation (Payout Reimbursement Receive + Float Reimbursement Pay) with isolated isReimbReconciled flag', async () => {
+    const reconCreated = {
+      id: 92,
+      docNo: 'BREC-2026-0092',
+      reconciliationDate: new Date('2026-12-25T00:00:00Z'),
+      fromDate: new Date('2026-12-01T00:00:00Z'),
+      toDate: new Date('2026-12-25T00:00:00Z'),
+      companyId: 1,
+      company: { name: 'BFM' },
+      reconciliationType: 'reimbursement',
+      reconciliationAccountName: 'All Reimbursement Accounts',
+      currencyCode: 'MVR',
+      totalReceiveAmount: new Prisma.Decimal(2500),
+      totalPayAmount: new Prisma.Decimal(2150),
+      balanceAmount: new Prisma.Decimal(350),
+      remarks: '',
+      status: 'Reconciled',
+      reconciledByName: 'Ahmed Shujau',
+      items: [],
+    };
+    const txMock = {
+      cashierPayoutReimbursement: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 3,
+          companyId: 1,
+          docNo: 'PRD-2026-0003',
+          docDate: new Date('2026-12-24T00:00:00Z'),
+          bankAccountName: 'Corporate Bank',
+          baseCurrencyCode: 'MVR',
+          totalSettledAmount: new Prisma.Decimal(2500),
+          isReimbReconciled: false,
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      floatReimbursement: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 5,
+          companyId: 1,
+          docNo: 'REIMB-2026-0005',
+          docDate: new Date('2026-12-24T00:00:00Z'),
+          floatAccountName: 'FLOAT HOF',
+          baseCurrencyCode: 'MVR',
+          reimburseAmount: new Prisma.Decimal(2150),
+          isReconciled: false,
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      depositControlReconciliation: { create: jest.fn().mockResolvedValue(reconCreated) },
+      depositControlReconciliationItem: { createMany: jest.fn().mockResolvedValue({ count: 2 }) },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: { ...makeScopeMocks().outlet, findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }) },
+      cashierPayoutReimbursement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 3,
+            docNo: 'PRD-2026-0003',
+            docDate: new Date('2026-12-24T00:00:00Z'),
+            bankAccountName: 'Corporate Bank',
+            baseCurrencyCode: 'MVR',
+            totalSettledAmount: new Prisma.Decimal(2500),
+          },
+        ]),
+      },
+      floatReimbursement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 5,
+            docNo: 'REIMB-2026-0005',
+            docDate: new Date('2026-12-24T00:00:00Z'),
+            floatAccountName: 'FLOAT HOF',
+            baseCurrencyCode: 'MVR',
+            reimburseAmount: new Prisma.Decimal(2150),
+            outlet: { name: 'HOF' },
+          },
+        ]),
+      },
+      depositControlReconciliation: { findMany: jest.fn().mockResolvedValue([reconCreated]) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) => cb(txMock)),
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('BREC-2026-0092') } as unknown as NumberSeriesGeneratorService,
+    );
+
+    const list = await service.getDepositControlTransactions(outletCashier, {
+      companyId: 1,
+      reconciliationType: 'reimbursement',
+    });
+    expect(list.receive[0].sourceType).toBe('payout_reimbursement_recon');
+    expect(list.pay[0].sourceType).toBe('float_reimbursement_recon');
+
+    await service.executeDepositControlReconciliation(outletCashier, {
+      fromDate: '2026-12-01',
+      toDate: '2026-12-25',
+      companyId: 1,
+      reconciliationType: 'reimbursement',
+      reconciliationAccountName: 'All Reimbursement Accounts',
+      items: [
+        { side: 'receive', sourceType: 'payout_reimbursement_recon', sourceId: 3, documentType: 'Cashier Payout Reimbursement', documentNo: 'PRD-2026-0003', documentDate: '2026-12-24', currencyCode: 'MVR', amount: 2500 },
+        { side: 'pay', sourceType: 'float_reimbursement_recon', sourceId: 5, documentType: 'Petty Cash Float Reimbursement', documentNo: 'REIMB-2026-0005', documentDate: '2026-12-24', currencyCode: 'MVR', amount: 2150 },
+      ],
+    });
+    expect(txMock.cashierPayoutReimbursement.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 3, isReimbReconciled: false } }),
+    );
+    expect(txMock.floatReimbursement.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 5, isReconciled: false } }),
+    );
+  });
+
   it('TC-CC-11: Zero-limit cash drawer float (baseLimit=0, currentBalance=0) never fabricates phantom opening add-back on unreimbursed payments', async () => {
     const mvr = { id: 1, code: 'MVR', name: 'Maldivian Rufiyaa', symbol: 'Rf', isBase: true };
     const prisma = {
@@ -3725,24 +3971,24 @@ describe('CashDepositService', () => {
         findUnique: jest.fn(({ where }: { where: { id?: number } }) =>
           where.id === 20
             ? Promise.resolve({
-                id: 20,
-                docNo: 'CPAY-2026-9020',
-                paymentVoucherNo: 'PV-9020',
-                paymentDate: new Date('2026-12-15T00:00:00Z'),
-                companyId: 1,
-                branchId: 1,
-                outletId: 1,
-                toOutletId: 1,
-                cashierId: 2,
-                cashierName: 'Assistant Cashier',
-                floatAccountId: null,
-                floatAccountName: 'Primary Float',
-                cashAdvanceType: 'Gen Purchase',
-                amount: new Prisma.Decimal(100),
-                isReimbursed: false,
-                narration: '',
-                currency: usdCur,
-              })
+              id: 20,
+              docNo: 'CPAY-2026-9020',
+              paymentVoucherNo: 'PV-9020',
+              paymentDate: new Date('2026-12-15T00:00:00Z'),
+              companyId: 1,
+              branchId: 1,
+              outletId: 1,
+              toOutletId: 1,
+              cashierId: 2,
+              cashierName: 'Assistant Cashier',
+              floatAccountId: null,
+              floatAccountName: 'Primary Float',
+              cashAdvanceType: 'Gen Purchase',
+              amount: new Prisma.Decimal(100),
+              isReimbursed: false,
+              narration: '',
+              currency: usdCur,
+            })
             : Promise.resolve(null),
         ),
         create: jest.fn().mockResolvedValue({

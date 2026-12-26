@@ -750,8 +750,33 @@ export class ExecuteDepositControlReconciliationItemDto {
   @IsIn(['receive', 'pay'])
   side!: 'receive' | 'pay';
 
-  @IsIn(['cashier_deposit', 'payout_reimbursement', 'direct_sales_deposit', 'outlet_bank_settlement'])
-  sourceType!: 'cashier_deposit' | 'payout_reimbursement' | 'direct_sales_deposit' | 'outlet_bank_settlement';
+  @IsIn([
+    'cashier_deposit',
+    'payout_reimbursement',
+    'direct_sales_deposit',
+    'outlet_bank_settlement',
+    'assistant_cash_collection',
+    'main_cash_collection',
+    'assistant_cash_payment',
+    'assistant_cash_settlement',
+    'main_cash_payment',
+    'main_cash_settlement_cash',
+    'payout_reimbursement_recon',
+    'float_reimbursement_recon',
+  ])
+  sourceType!:
+    | 'cashier_deposit'
+    | 'payout_reimbursement'
+    | 'direct_sales_deposit'
+    | 'outlet_bank_settlement'
+    | 'assistant_cash_collection'
+    | 'main_cash_collection'
+    | 'assistant_cash_payment'
+    | 'assistant_cash_settlement'
+    | 'main_cash_payment'
+    | 'main_cash_settlement_cash'
+    | 'payout_reimbursement_recon'
+    | 'float_reimbursement_recon';
 
   @Type(() => Number)
   @IsInt()
@@ -783,6 +808,10 @@ export class ExecuteDepositControlReconciliationItemDto {
 }
 
 export class ExecuteDepositControlReconciliationDto {
+  @IsOptional()
+  @IsIn(['bank', 'cash', 'reimbursement'])
+  reconciliationType?: 'bank' | 'cash' | 'reimbursement';
+
   @IsOptional()
   @IsString()
   reconciliationDate?: string;

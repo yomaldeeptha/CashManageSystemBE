@@ -553,6 +553,17 @@ export class CashDepositController {
     return this.service.executeDepositControlReconciliation(user, dto);
   }
 
+  @Get('cash-deposit/deposit-reconciliation/document')
+  @RequirePermission('cashDeposit', 'read')
+  @ApiOperation({ summary: 'View full document details and GL entries for a reconciliation line item' })
+  getDepositControlDocument(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('sourceType') sourceType: string,
+    @Query('sourceId', ParseIntPipe) sourceId: number,
+  ) {
+    return this.service.getDepositControlDocument(user, sourceType, sourceId);
+  }
+
   @Get('cash-deposit/deposit-reconciliation/history')
   @RequirePermission('cashDeposit', 'read')
   @ApiOperation({ summary: 'List completed Deposit Control Account reconciliation batches' })
