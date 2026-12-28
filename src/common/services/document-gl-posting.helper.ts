@@ -1001,6 +1001,7 @@ export async function finalizeAndPostApprovedPayoutReimbursementGl(
       if (salesCashDepositPortion.gt(0)) {
         glLines.push(
           {
+            glAccountId: reimb.glAccountId ?? undefined,
             mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
             currencyCode: item.currencyCode,
             debitAmount: salesCashDepositPortion,
@@ -1040,6 +1041,7 @@ export async function finalizeAndPostApprovedPayoutReimbursementGl(
     } else if (item.sourceTable === 'cashier_settlement') {
       glLines.push(
         {
+          glAccountId: reimb.glAccountId ?? undefined,
           mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
           currencyCode: item.currencyCode,
           debitAmount: settleDec,
@@ -1056,6 +1058,7 @@ export async function finalizeAndPostApprovedPayoutReimbursementGl(
     } else {
       glLines.push(
         {
+          glAccountId: reimb.glAccountId ?? undefined,
           mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
           currencyCode: item.currencyCode,
           debitAmount: settleDec,

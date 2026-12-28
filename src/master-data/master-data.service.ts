@@ -501,6 +501,7 @@ export class MasterDataService {
             isControlAccount: Boolean(g.isControlAccount),
             isCashBank: g.isCashBank,
             isBankAccount: Boolean(g.isBankAccount),
+            isReimbursementAccount: Boolean(g.isReimbursementAccount),
             allowManualPosting: Boolean(g.allowManualPosting),
             allowNegativeBalance: Boolean(g.allowNegativeBalance),
             currencyCode: g.currencyCode || '',
@@ -1108,6 +1109,7 @@ export class MasterDataService {
               category: this.str(payload.category, 'Asset'),
               normalBalance: this.str(payload.normalBalance, 'Debit'),
               isCashBank: this.bool(payload.isCashBank, false),
+              isReimbursementAccount: this.bool(payload.isReimbursementAccount, false),
               allowNegativeBalance: this.bool(payload.allowNegativeBalance, false),
               isActive,
               ...auditStamp,
@@ -1882,6 +1884,9 @@ export class MasterDataService {
                 : {}),
               ...(payload.isCashBank !== undefined
                 ? { isCashBank: this.bool(payload.isCashBank) }
+                : {}),
+              ...(payload.isReimbursementAccount !== undefined
+                ? { isReimbursementAccount: this.bool(payload.isReimbursementAccount) }
                 : {}),
               ...(payload.allowNegativeBalance !== undefined
                 ? { allowNegativeBalance: this.bool(payload.allowNegativeBalance) }

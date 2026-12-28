@@ -72,6 +72,10 @@ export class SaveCoaAccountDto {
 
   @IsOptional()
   @IsBoolean()
+  isReimbursementAccount?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
   allowManualPosting?: boolean;
 
   @IsOptional()

@@ -170,6 +170,7 @@ export class AccountingService {
           isCashBank: acc.isCashBank,
           isBankAccount: acc.isBankAccount,
           isReconciliationAccount: acc.isReconciliationAccount,
+          isReimbursementAccount: Boolean(acc.isReimbursementAccount),
           allowManualPosting: acc.allowManualPosting,
           allowNegativeBalance: acc.allowNegativeBalance,
           currencyCode: acc.currencyCode || null,
@@ -242,6 +243,7 @@ export class AccountingService {
           isCashBank: Boolean(dto.isCashBank || dto.isBankAccount),
           isBankAccount: Boolean(dto.isBankAccount),
           isReconciliationAccount: Boolean(dto.isReconciliationAccount),
+          isReimbursementAccount: Boolean(dto.isReimbursementAccount),
           allowManualPosting: dto.allowManualPosting !== undefined ? Boolean(dto.allowManualPosting) : !dto.isHeader,
           allowNegativeBalance: dto.allowNegativeBalance !== undefined ? Boolean(dto.allowNegativeBalance) : !dto.isCashBank,
           currencyCode: dto.currencyCode?.trim().toUpperCase() || null,
@@ -344,6 +346,10 @@ export class AccountingService {
             dto.isReconciliationAccount !== undefined
               ? Boolean(dto.isReconciliationAccount)
               : existing.isReconciliationAccount,
+          isReimbursementAccount:
+            dto.isReimbursementAccount !== undefined
+              ? Boolean(dto.isReimbursementAccount)
+              : existing.isReimbursementAccount,
           allowManualPosting:
             dto.allowManualPosting !== undefined ? Boolean(dto.allowManualPosting) : existing.allowManualPosting,
           allowNegativeBalance:

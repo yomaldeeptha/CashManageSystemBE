@@ -1643,6 +1643,79 @@ describe('CashDepositService', () => {
     expect(rep.pendingReimbursements).toHaveLength(2);
   });
 
+  it('rejects non-reimbursement GL account and posts debit to selected reimbursement GL account', async () => {
+    const mvr = { id: 1, code: 'MVR', symbol: 'Rf' };
+    const cpRow = {
+      id: 950, docNo: 'PV-GL-01', paymentVoucherNo: 'PV-GL-01',
+      docDate: new Date('2026-12-25T00:00:00Z'), paymentDate: new Date('2026-12-25T00:00:00Z'),
+      companyId: 1, branchId: 1, outletId: 1, toOutletId: 1, cashierId: 1,
+      cashierName: 'Asst', requesterName: 'Asst', floatAccountId: null, floatAccountName: 'Asst Cash',
+      vendorName: 'V1', departmentName: 'HO', cashAdvanceType: 'Gen Purchase',
+      approvalStatus: 'Approved', isReimbursed: false, reimbursedAmount: new Prisma.Decimal(0),
+      amount: new Prisma.Decimal(1000), baseAmount: new Prisma.Decimal(1000), currency: mvr,
+    };
+    const glFindUnique = jest.fn();
+    const postJournalEntry = jest.fn().mockResolvedValue({ id: 1 });
+    const createReimbMock = jest.fn().mockResolvedValue({ id: 800, docNo: 'PRB-GL-01', docDate: new Date('2026-12-25T00:00:00Z') });
+    const txMock = {
+      glAccount: { findUnique: glFindUnique },
+      cashierPayment: { findUnique: jest.fn().mockResolvedValue(cpRow), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      cashierPayoutReimbursementItem: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      cashierPayoutReimbursement: { findUnique: jest.fn().mockResolvedValue(null), create: createReimbMock },
+      outlet: { findUnique: jest.fn().mockResolvedValue({ id: 1, glAccountId: null }) },
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 1, glAccountId: null }) },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: { ...makeScopeMocks().outlet, findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }) },
+      cashierPayoutReimbursement: { findMany: jest.fn().mockResolvedValue([]) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('PRB-GL-01') } as unknown as NumberSeriesGeneratorService,
+      undefined,
+      { postJournalEntry } as unknown as GlAccountingService,
+    );
+
+    // 1. Rejects GL account without isReimbursementAccount=true
+    glFindUnique.mockResolvedValueOnce({ id: 7, code: '1040', name: 'Main Bank', isActive: true, isHeader: false, isReimbursementAccount: false });
+    await expect(
+      service.createPayoutReimbursement(outletCashier, {
+        docDate: '2026-12-25', fromDate: '2026-12-01', toDate: '2026-12-31',
+        companyId: 1, branchId: 1, glAccountId: 7,
+        items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 950, settleAmount: 1000 }],
+      }),
+    ).rejects.toThrow(/Reimbursement Account/i);
+
+    // 2. Accepts GL account with isReimbursementAccount=true and debits that exact glAccountId
+    glFindUnique.mockResolvedValueOnce({ id: 7, code: '1040', name: 'Main Bank', isActive: true, isHeader: false, isReimbursementAccount: true });
+    await service.createPayoutReimbursement(outletCashier, {
+      docDate: '2026-12-25', fromDate: '2026-12-01', toDate: '2026-12-31',
+      companyId: 1, branchId: 1, glAccountId: 7,
+      items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 950, settleAmount: 1000 }],
+    });
+    expect(createReimbMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ glAccountId: 7, bankAccountName: '1040 - Main Bank' }),
+      }),
+    );
+    expect(postJournalEntry).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lines: expect.arrayContaining([
+          expect.objectContaining({ glAccountId: 7, debitAmount: new Decimal(1000) }),
+        ]),
+      }),
+    );
+  });
+
   it('computes cashier-specific Balance in Hand and Collector Current Balance when cashierId or cashierName is provided', async () => {
     const prisma = {
       ...makeScopeMocks(),

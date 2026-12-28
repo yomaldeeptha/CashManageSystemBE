@@ -6767,7 +6767,7 @@ export class CashDepositService {
 
     const rows = await this.prisma.cashierPayoutReimbursement.findMany({
       where,
-      include: { company: true, branch: true, items: true },
+      include: { company: true, branch: true, glAccount: true, items: true },
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
@@ -6790,6 +6790,9 @@ export class CashDepositService {
         branchId: r.branchId,
         branch: r.branch.name,
         bankAccountId: r.bankAccountId,
+        glAccountId: r.glAccountId ?? null,
+        glAccountCode: r.glAccount?.code || null,
+        glAccountName: r.glAccount?.name || null,
         bankAccountName: r.bankAccountName,
         baseCurrency: r.baseCurrencyCode,
         totalAmount: toNumber(r.totalAmount),
@@ -7132,6 +7135,26 @@ export class CashDepositService {
             });
 
       const isDraft = dto.status === 'Draft';
+      let selectedGlAccount: { id: number; code: string; name: string } | null = null;
+      if (dto.glAccountId) {
+        if (typeof tx.glAccount?.findUnique === 'function') {
+          const glRow = await tx.glAccount.findUnique({ where: { id: dto.glAccountId } });
+          if (!glRow || !glRow.isActive || glRow.isHeader) {
+            throw new BadRequestException(`Selected GL Account #${dto.glAccountId} is inactive, a header, or does not exist.`);
+          }
+          if (!glRow.isReimbursementAccount) {
+            throw new BadRequestException(
+              `GL Account "${glRow.code} - ${glRow.name}" is not marked as a Reimbursement Account.`,
+            );
+          }
+          selectedGlAccount = { id: glRow.id, code: glRow.code, name: glRow.name };
+        }
+      }
+      const resolvedAccountName =
+        selectedGlAccount
+          ? `${selectedGlAccount.code} - ${selectedGlAccount.name}`
+          : dto.bankAccountName?.trim() || 'Deposit Control Clearing A/C';
+
       const reimb = await tx.cashierPayoutReimbursement.create({
         data: {
           docNo,
@@ -7141,7 +7164,8 @@ export class CashDepositService {
           companyId: scope.companyId,
           branchId: scope.branchId,
           bankAccountId: dto.bankAccountId || null,
-          bankAccountName: dto.bankAccountName,
+          glAccountId: selectedGlAccount?.id ?? dto.glAccountId ?? null,
+          bankAccountName: resolvedAccountName,
           baseCurrencyCode: baseInfo.code,
           totalAmount: toPrismaDecimal(totalAmountBase),
           totalSettledAmount: toPrismaDecimal(totalSettledBase),
@@ -7292,11 +7316,12 @@ export class CashDepositService {
               if (salesCashDepositPortion.gt(0)) {
                 glLines.push(
                   {
+                    glAccountId: selectedGlAccount?.id ?? dto.glAccountId ?? undefined,
                     mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
                     currencyCode: i.currencyCode,
                     debitAmount: salesCashDepositPortion,
                     bankAccountId: dto.bankAccountId ?? null,
-                    description: `Payout Reimbursement Deposit via ${dto.bankAccountName} (${i.paymentDocNo})`,
+                    description: `Payout Reimbursement Deposit via ${resolvedAccountName} (${i.paymentDocNo})`,
                   },
                   {
                     glAccountId: i.targetOutletGlAccountId ?? undefined,
@@ -7332,6 +7357,7 @@ export class CashDepositService {
             } else if (i.sourceTable === 'cashier_settlement') {
               glLines.push(
                 {
+                  glAccountId: selectedGlAccount?.id ?? dto.glAccountId ?? undefined,
                   mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
                   currencyCode: i.currencyCode,
                   debitAmount: i.settleAmount,
@@ -7348,6 +7374,7 @@ export class CashDepositService {
             } else {
               glLines.push(
                 {
+                  glAccountId: selectedGlAccount?.id ?? dto.glAccountId ?? undefined,
                   mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
                   currencyCode: i.currencyCode,
                   debitAmount: i.settleAmount,

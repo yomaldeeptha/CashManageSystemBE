@@ -511,6 +511,7 @@ model GlAccount {
   isCashBank              Boolean   @default(false)
   isBankAccount           Boolean   @default(false)
   isReconciliationAccount Boolean   @default(false)
+  isReimbursementAccount  Boolean   @default(false)
   allowManualPosting      Boolean   @default(true)
   allowNegativeBalance    Boolean   @default(false)
   currencyCode            String?   @db.VarChar(10)
@@ -533,8 +534,9 @@ model GlAccount {
   floatAccounts      FloatAccount[]
   bankAccounts       BankAccount[]
   accountMappings    GlAccountMapping[]
-  journalLines       GlJournalLine[]
-  openingBalanceRows OpeningBalanceLine[]
+  journalLines                GlJournalLine[]
+  openingBalanceRows          OpeningBalanceLine[]
+  cashierPayoutReimbursements CashierPayoutReimbursement[]
 
   @@index([companyId])
   @@index([parentAccountId])
@@ -2131,6 +2133,7 @@ model CashierPayoutReimbursement {
   companyId          Int
   branchId           Int
   bankAccountId      Int?
+  glAccountId        Int?
   bankAccountName    String   @db.VarChar(200)
   baseCurrencyCode   String   @default("USD") @db.VarChar(10)
   totalAmount        Decimal  @default(0) @db.Decimal(18, 4)
@@ -2148,9 +2151,11 @@ model CashierPayoutReimbursement {
   company     Company                          @relation(fields: [companyId], references: [id], onDelete: Restrict)
   branch      Branch                           @relation(fields: [branchId], references: [id], onDelete: Restrict)
   bankAccount BankAccount?                     @relation(fields: [bankAccountId], references: [id], onDelete: SetNull)
+  glAccount   GlAccount?                       @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
   items       CashierPayoutReimbursementItem[]
 
   @@index([companyId, branchId])
+  @@index([glAccountId])
   @@index([docDate])
   @@index([isReconciled])
   @@map("cashier_payout_reimbursements")

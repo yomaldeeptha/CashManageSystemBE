@@ -728,9 +728,14 @@ export class CreatePayoutReimbursementDto {
   @IsInt()
   bankAccountId?: number;
 
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  glAccountId?: number;
+
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  bankAccountName!: string;
+  bankAccountName?: string;
 
   @IsOptional()
   @IsString()
