@@ -1534,6 +1534,115 @@ describe('CashDepositService', () => {
     );
   });
 
+  it('getSettlementControlReport balances Pending Bank Settlement - Asst On-Hand - Main On-Hand - Pending Reimbursement = 0', async () => {
+    const mvr = { id: 1, code: 'MVR', symbol: 'Rf' };
+    // Full cycle: Collected 100,000; Asst paid 20,000; Asst settled 60,000; Main receipted 60,000;
+    // Main paid 15,000; Main settled to bank 45,000; Payout Reimb 25,000 (partial of 35,000);
+    // Bank deposit settled 70,000 (= 45,000 + 25,000).
+    // Expected: Pending Bank = 30,000; Asst = 20,000; Main = 0; Pending Reimb = 10,000 -> Control Balance = 0!
+    const prisma = {
+      ...makeScopeMocks(),
+      cashDeposit: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 1, docNo: 'CCD-1', collectionDate: new Date('2026-12-20T00:00:00Z'),
+            totalBaseAmount: new Prisma.Decimal(100000), status: 'Approved', envelopeNo: 'ENV-1',
+            cashierId: 3, cashier: { name: 'Asst' }, outlet: { name: 'HOF' }, fromOutlet: { name: 'Out1' },
+          },
+        ]),
+      },
+      cashierPayment: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 10, docNo: 'PV-1', paymentVoucherNo: 'PV-1', paymentDate: new Date('2026-12-21T00:00:00Z'),
+            amount: new Prisma.Decimal(20000), baseAmount: new Prisma.Decimal(20000), approvalStatus: 'Approved',
+            cashierId: 3, cashierName: 'Asst', cashier: { name: 'Asst' }, vendorName: 'V1', currency: mvr,
+          },
+        ]),
+      },
+      cashierSettlement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 20, docNo: 'DS-1', docDate: new Date('2026-12-22T00:00:00Z'),
+            totalTransferBase: new Prisma.Decimal(60000), status: 'Accepted',
+            fromCashierId: 3, fromCashierName: 'Asst', toCashierName: 'Main',
+          },
+        ]),
+      },
+      cashCollectionReceipt: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 30, docNo: 'MCR-1', receiptVoucherNo: 'MCR-1', receiptDate: new Date('2026-12-22T00:00:00Z'),
+            settlementBaseAmt: new Prisma.Decimal(60000), receiptBaseAmt: new Prisma.Decimal(60000),
+            differenceBaseAmt: new Prisma.Decimal(0), postedStatus: 'Posted', receivedFromName: 'Asst',
+            settledDocNo: 'DS-1', postedByName: 'Main',
+          },
+        ]),
+      },
+      mainCashierPayment: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 40, docNo: 'MPAY-1', paymentVoucherNo: 'MPAY-1', paymentDate: new Date('2026-12-23T00:00:00Z'),
+            amount: new Prisma.Decimal(15000), baseAmount: new Prisma.Decimal(15000), approvalStatus: 'Approved',
+            cashierId: 4, cashierName: 'Main', cashier: { name: 'Main' }, vendorName: 'V2', currency: mvr,
+          },
+        ]),
+      },
+      mainCashierSettlement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 50, docNo: 'MSET-1', docDate: new Date('2026-12-24T00:00:00Z'),
+            totalTransferBase: new Prisma.Decimal(45000), status: 'Submitted',
+            fromCashierId: 4, fromCashierName: 'Main', toBankName: 'Bank',
+          },
+        ]),
+      },
+      outletBankDeposit: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 60, docNo: 'BD-1', depositDate: new Date('2026-12-25T00:00:00Z'),
+            settledAmount: new Prisma.Decimal(70000), totalCollectionAmount: new Prisma.Decimal(70000),
+            currency: mvr, collectionItems: [{ cashDepositId: 1, settledAmount: new Prisma.Decimal(70000) }],
+          },
+        ]),
+      },
+      cashierPayoutReimbursement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 70, docNo: 'PRB-1', docDate: new Date('2026-12-25T00:00:00Z'),
+            totalSettledAmount: new Prisma.Decimal(25000), status: 'Completed',
+            items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 10, settleAmount: new Prisma.Decimal(15000) },
+                    { sourceTable: 'main_cashier_payment', sourcePaymentId: 40, settleAmount: new Prisma.Decimal(10000) }],
+          },
+        ]),
+      },
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    const rep = await service.getSettlementControlReport(outletCashier, { toDate: '2026-12-25', companyId: 1 });
+    expect(rep.summary).toEqual({
+      pendingSettlement: 30000,
+      assistantCashierOnHand: 20000,
+      mainCashierOnHand: 0,
+      pendingReimbursement: 10000,
+      controlBalance: 0,
+      isBalanced: true,
+    });
+    expect(rep.bridge.cashInTransit).toBe(0);
+    expect(rep.bridge.depositControlVariance).toBe(0);
+    expect(rep.pendingReimbursements).toHaveLength(2);
+  });
+
   it('computes cashier-specific Balance in Hand and Collector Current Balance when cashierId or cashierName is provided', async () => {
     const prisma = {
       ...makeScopeMocks(),

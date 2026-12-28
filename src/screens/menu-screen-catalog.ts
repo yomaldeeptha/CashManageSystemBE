@@ -145,6 +145,18 @@ export const CANONICAL_MENU_SCREENS: CanonicalMenuScreen[] = [
     isTransactional: true,
     description: 'Bank statement matching and deposit clearance control',
   },
+  {
+    screenId: 'SCR-CASH-011',
+    formId: 'FRM-CCD-SCTRL',
+    screenName: 'Cash Settlement Control Report',
+    category: 'Operations',
+    module: 'Cash Deposit',
+    routeKey: 'cash-deposit:step9-settlement-control',
+    makerCheckerType: 'Standard',
+    defaultPrefix: 'SCTL-',
+    isTransactional: false,
+    description: 'As-of-date detail report reconciling Pending Bank Settlement against Assistant Cashier On-Hand, Main Cashier On-Hand, and Pending Payout Reimbursements',
+  },
 
   // 3. Petty Cash & IOUs (6 Menus)
   {

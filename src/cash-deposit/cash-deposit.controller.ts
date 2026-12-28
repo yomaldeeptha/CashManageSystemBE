@@ -564,6 +564,25 @@ export class CashDepositController {
     return this.service.getDepositControlDocument(user, sourceType, sourceId);
   }
 
+  @Get('cash-deposit/settlement-control-report')
+  @RequirePermission('cashDeposit', 'read')
+  @ApiOperation({
+    summary:
+      'As-of-date Cash Settlement Control Report: Pending Bank Settlement - Assistant Cashier On-Hand - Main Cashier On-Hand - Pending Reimbursement = 0',
+  })
+  getSettlementControlReport(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('toDate') toDate?: string,
+    @Query('companyId') companyId?: string,
+    @Query('includePending') includePending?: string,
+  ) {
+    return this.service.getSettlementControlReport(user, {
+      toDate,
+      companyId: companyId ? Number(companyId) : undefined,
+      includePending: includePending === undefined ? true : includePending === 'true' || includePending === '1',
+    });
+  }
+
   @Get('cash-deposit/deposit-reconciliation/history')
   @RequirePermission('cashDeposit', 'read')
   @ApiOperation({ summary: 'List completed Deposit Control Account reconciliation batches' })

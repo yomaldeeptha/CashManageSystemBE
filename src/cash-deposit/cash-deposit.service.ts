@@ -8877,6 +8877,509 @@ export class CashDepositService {
     return history.find((h) => h.id === createdId);
   }
 
+  async getSettlementControlReport(
+    user: AuthenticatedUser,
+    query?: { toDate?: string; companyId?: number; includePending?: boolean },
+  ) {
+    const scope = await getEffectiveScope(this.prisma, user);
+    const asOfDateStr =
+      query?.toDate && /^\d{4}-\d{2}-\d{2}$/.test(query.toDate.trim())
+        ? query.toDate.trim()
+        : formatIsoDate(new Date());
+    const asOfDate = parseDateOnly(asOfDateStr);
+    const includePending = query?.includePending !== false;
+
+    const excludedStatuses = includePending
+      ? ['Draft', 'Rejected', 'Cancelled', 'Reversed']
+      : ['Draft', 'Pending Approval', 'Rejected', 'Cancelled', 'Reversed'];
+
+    const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+    const baseCodeUpper = String(baseInfo.code || '').toUpperCase();
+
+    const cdWhere: Prisma.CashDepositWhereInput = {
+      collectionDate: { lte: asOfDate },
+      status: { notIn: excludedStatuses },
+    };
+    const cpWhere: Prisma.CashierPaymentWhereInput = {
+      paymentDate: { lte: asOfDate },
+      approvalStatus: { notIn: excludedStatuses },
+    };
+    const csWhere: Prisma.CashierSettlementWhereInput = {
+      docDate: { lte: asOfDate },
+      status: { notIn: excludedStatuses },
+    };
+    const ccrWhere: Prisma.CashCollectionReceiptWhereInput = {
+      receiptDate: { lte: asOfDate },
+      postedStatus: { notIn: excludedStatuses },
+    };
+    const mpWhere: Prisma.MainCashierPaymentWhereInput = {
+      paymentDate: { lte: asOfDate },
+      approvalStatus: { notIn: excludedStatuses },
+    };
+    const mcsWhere: Prisma.MainCashierSettlementWhereInput = {
+      docDate: { lte: asOfDate },
+      status: { notIn: excludedStatuses },
+    };
+    const obdWhere: Prisma.OutletBankDepositWhereInput = {
+      depositDate: { lte: asOfDate },
+      processFlowDecision: 'bank',
+      status: { notIn: excludedStatuses },
+    };
+    const prWhere: Prisma.CashierPayoutReimbursementWhereInput = {
+      docDate: { lte: asOfDate },
+      status: { notIn: excludedStatuses },
+    };
+
+    applyEntityScopeToWhere(cdWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeOutlet: true });
+    applyEntityScopeToWhere(cpWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeOutlet: true });
+    applyEntityScopeToWhere(csWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeOutlet: true });
+    applyEntityScopeToWhere(ccrWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeOutlet: true });
+    applyEntityScopeToWhere(mpWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeOutlet: true });
+    applyEntityScopeToWhere(mcsWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeOutlet: true });
+    applyEntityScopeToWhere(obdWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeBranch: true, allowNullOutlet: true });
+    applyEntityScopeToWhere(prWhere as Record<string, unknown>, scope, { companyId: query?.companyId }, { includeBranch: true, includeOutlet: false });
+
+    const [
+      cashDeposits,
+      cashierPayments,
+      cashierSettlements,
+      mainReceipts,
+      mainPayments,
+      mainSettlements,
+      bankDeposits,
+      payoutReimbs,
+    ] = await Promise.all([
+      this.prisma.cashDeposit.findMany({
+        where: cdWhere,
+        include: { outlet: true, fromOutlet: true, cashier: true },
+        orderBy: [{ collectionDate: 'desc' }, { id: 'desc' }],
+      }),
+      this.prisma.cashierPayment.findMany({
+        where: cpWhere,
+        include: { currency: true, cashier: true },
+        orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
+      }),
+      this.prisma.cashierSettlement.findMany({
+        where: csWhere,
+        orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
+      }),
+      this.prisma.cashCollectionReceipt.findMany({
+        where: ccrWhere,
+        orderBy: [{ receiptDate: 'desc' }, { id: 'desc' }],
+      }),
+      this.prisma.mainCashierPayment.findMany({
+        where: mpWhere,
+        include: { currency: true, cashier: true },
+        orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
+      }),
+      this.prisma.mainCashierSettlement.findMany({
+        where: mcsWhere,
+        orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
+      }),
+      this.prisma.outletBankDeposit.findMany({
+        where: obdWhere,
+        include: { currency: true, collectionItems: true },
+        orderBy: [{ depositDate: 'desc' }, { id: 'desc' }],
+      }),
+      this.prisma.cashierPayoutReimbursement.findMany({
+        where: prWhere,
+        include: { items: true },
+        orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
+      }),
+    ]);
+
+    const toBase = async (amt: Decimal | number, curCode?: string | null) => {
+      const code = String(curCode || baseCodeUpper).toUpperCase();
+      const dec = toDecimal(amt || 0);
+      if (code === baseCodeUpper || typeof this.fxResolver?.convertToBase !== 'function') {
+        return roundMoney(dec);
+      }
+      const conv = await this.fxResolver.convertToBase(dec, code);
+      return roundMoney(conv.baseAmount);
+    };
+
+    // 1. Pending Bank Settlement as of toDate
+    const settledByDepositId = new Map<number, Decimal>();
+    let totalBankDepositsBase = new Decimal(0);
+    for (const bd of bankDeposits) {
+      const bdCur = bd.currency?.code || baseCodeUpper;
+      const bdTotalDec = toDecimal(bd.settledAmount || bd.totalCollectionAmount || 0);
+      totalBankDepositsBase = totalBankDepositsBase.plus(await toBase(bdTotalDec, bdCur));
+      for (const item of bd.collectionItems || []) {
+        if (!item.cashDepositId) continue;
+        const itemBase = await toBase(toDecimal(item.settledAmount || 0), bdCur);
+        const prev = settledByDepositId.get(item.cashDepositId) || new Decimal(0);
+        settledByDepositId.set(item.cashDepositId, prev.plus(itemBase));
+      }
+    }
+
+    const asOfMs = asOfDate.getTime();
+    let totalCollectionsBase = new Decimal(0);
+    let pendingSettlementTotal = new Decimal(0);
+    const pendingSettlementRows: Array<{
+      id: number;
+      docNo: string;
+      collectionDate: string | null;
+      fromOutlet: string;
+      outlet: string;
+      envelopeNo: string;
+      cashierName: string;
+      status: string;
+      originalBase: number;
+      settledAsOfDate: number;
+      pendingBalance: number;
+      daysPending: number;
+    }> = [];
+
+    for (const d of cashDeposits) {
+      const origBase = roundMoney(toDecimal(d.totalBaseAmount || 0));
+      totalCollectionsBase = totalCollectionsBase.plus(origBase);
+      const settledBase = roundMoney(settledByDepositId.get(d.id) || new Decimal(0));
+      const pendingBal = roundMoney(origBase.minus(settledBase));
+      if (pendingBal.gt(0.009)) {
+        pendingSettlementTotal = pendingSettlementTotal.plus(pendingBal);
+        const daysPending = Math.max(
+          0,
+          Math.floor((asOfMs - new Date(d.collectionDate).getTime()) / (1000 * 60 * 60 * 24)),
+        );
+        pendingSettlementRows.push({
+          id: d.id,
+          docNo: d.docNo,
+          collectionDate: formatIsoDate(d.collectionDate),
+          fromOutlet: d.fromOutlet?.name || d.outlet?.name || '-',
+          outlet: d.outlet?.name || '-',
+          envelopeNo: d.envelopeNo || '-',
+          cashierName: d.cashier?.name || '-',
+          status: d.status,
+          originalBase: toNumber(origBase),
+          settledAsOfDate: toNumber(settledBase),
+          pendingBalance: toNumber(pendingBal),
+          daysPending,
+        });
+      }
+    }
+
+    // 2. Assistant Cashier On-Hand Balance as of toDate
+    const asstByCashier = new Map<
+      string,
+      { cashierId: number | null; cashierName: string; collectionsIn: Decimal; paymentsOut: Decimal; settlementsOut: Decimal }
+    >();
+    const touchAsst = (id: number | null, name: string) => {
+      const key = id != null ? `id:${id}` : `name:${(name || 'Unknown').toLowerCase()}`;
+      if (!asstByCashier.has(key)) {
+        asstByCashier.set(key, {
+          cashierId: id,
+          cashierName: name || 'Assistant Cashier',
+          collectionsIn: new Decimal(0),
+          paymentsOut: new Decimal(0),
+          settlementsOut: new Decimal(0),
+        });
+      }
+      return asstByCashier.get(key)!;
+    };
+    const assistantMovements: Array<{
+      date: string | null;
+      docType: string;
+      docNo: string;
+      cashierName: string;
+      direction: 'IN' | 'OUT';
+      amountBase: number;
+      status: string;
+      description: string;
+    }> = [];
+
+    for (const d of cashDeposits) {
+      const amt = roundMoney(toDecimal(d.totalBaseAmount || 0));
+      const cName = d.cashier?.name || 'Assistant Cashier';
+      touchAsst(d.cashierId ?? null, cName).collectionsIn = touchAsst(d.cashierId ?? null, cName).collectionsIn.plus(amt);
+      assistantMovements.push({
+        date: formatIsoDate(d.collectionDate),
+        docType: 'Outlet Cash Collection',
+        docNo: d.docNo,
+        cashierName: cName,
+        direction: 'IN',
+        amountBase: toNumber(amt),
+        status: d.status,
+        description: `Collected from ${d.fromOutlet?.name || d.outlet?.name || 'Outlet'} (Env: ${d.envelopeNo || '-'})`,
+      });
+    }
+
+    let totalAsstPaymentsBase = new Decimal(0);
+    for (const p of cashierPayments) {
+      const amt = roundMoney(toDecimal(p.baseAmount || 0));
+      totalAsstPaymentsBase = totalAsstPaymentsBase.plus(amt);
+      const cName = p.cashier?.name || p.cashierName || p.requesterName || 'Assistant Cashier';
+      touchAsst(p.cashierId ?? null, cName).paymentsOut = touchAsst(p.cashierId ?? null, cName).paymentsOut.plus(amt);
+      assistantMovements.push({
+        date: formatIsoDate(p.paymentDate),
+        docType: 'Cashier Payment',
+        docNo: p.paymentVoucherNo || p.docNo,
+        cashierName: cName,
+        direction: 'OUT',
+        amountBase: toNumber(amt),
+        status: p.approvalStatus,
+        description: `${p.vendorName || '-'} (${p.cashAdvanceType})`,
+      });
+    }
+
+    let totalAsstSettlementsBase = new Decimal(0);
+    for (const s of cashierSettlements) {
+      const amt = roundMoney(toDecimal(s.totalTransferBase || 0));
+      totalAsstSettlementsBase = totalAsstSettlementsBase.plus(amt);
+      const cName = s.fromCashierName || 'Assistant Cashier';
+      touchAsst(s.fromCashierId ?? null, cName).settlementsOut = touchAsst(s.fromCashierId ?? null, cName).settlementsOut.plus(amt);
+      assistantMovements.push({
+        date: formatIsoDate(s.docDate),
+        docType: 'Cashier Settlement',
+        docNo: s.docNo,
+        cashierName: cName,
+        direction: 'OUT',
+        amountBase: toNumber(amt),
+        status: s.status,
+        description: `Handover to ${s.toCashierName || 'Main Cashier'}`,
+      });
+    }
+
+    const assistantCashierSummary = Array.from(asstByCashier.values()).map((a) => ({
+      cashierId: a.cashierId,
+      cashierName: a.cashierName,
+      collectionsIn: toNumber(roundMoney(a.collectionsIn)),
+      paymentsOut: toNumber(roundMoney(a.paymentsOut)),
+      settlementsOut: toNumber(roundMoney(a.settlementsOut)),
+      onHandBalance: toNumber(roundMoney(a.collectionsIn.minus(a.paymentsOut).minus(a.settlementsOut))),
+    }));
+    const assistantCashierOnHandTotal = roundMoney(
+      totalCollectionsBase.minus(totalAsstPaymentsBase).minus(totalAsstSettlementsBase),
+    );
+    assistantMovements.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+
+    // 3. Main Cashier On-Hand Balance as of toDate
+    const mainByCashier = new Map<
+      string,
+      { cashierId: number | null; cashierName: string; collectionsIn: Decimal; paymentsOut: Decimal; settlementsOut: Decimal }
+    >();
+    const touchMain = (id: number | null, name: string) => {
+      const key = id != null ? `id:${id}` : `name:${(name || 'Main Cashier').toLowerCase()}`;
+      if (!mainByCashier.has(key)) {
+        mainByCashier.set(key, {
+          cashierId: id,
+          cashierName: name || 'Main Cashier',
+          collectionsIn: new Decimal(0),
+          paymentsOut: new Decimal(0),
+          settlementsOut: new Decimal(0),
+        });
+      }
+      return mainByCashier.get(key)!;
+    };
+    const mainMovements: Array<{
+      date: string | null;
+      docType: string;
+      docNo: string;
+      cashierName: string;
+      direction: 'IN' | 'OUT';
+      amountBase: number;
+      status: string;
+      description: string;
+    }> = [];
+
+    let totalMainReceiptsBase = new Decimal(0);
+    let totalMainReceiptsSettlementBase = new Decimal(0);
+    let totalMainReceiptDiffBase = new Decimal(0);
+    for (const r of mainReceipts) {
+      const amt = roundMoney(toDecimal(r.receiptBaseAmt || 0));
+      totalMainReceiptsBase = totalMainReceiptsBase.plus(amt);
+      totalMainReceiptsSettlementBase = totalMainReceiptsSettlementBase.plus(toDecimal(r.settlementBaseAmt || 0));
+      totalMainReceiptDiffBase = totalMainReceiptDiffBase.plus(toDecimal(r.differenceBaseAmt || 0));
+      const cName = r.postedByName || 'Main Cashier';
+      touchMain(null, cName).collectionsIn = touchMain(null, cName).collectionsIn.plus(amt);
+      mainMovements.push({
+        date: formatIsoDate(r.receiptDate),
+        docType: 'Main Cash Collection Receipt',
+        docNo: r.receiptVoucherNo || r.docNo,
+        cashierName: cName,
+        direction: 'IN',
+        amountBase: toNumber(amt),
+        status: r.postedStatus,
+        description: `Collected from ${r.receivedFromName || '-'} (${r.settledDocNo || '-'})`,
+      });
+    }
+
+    let totalMainPaymentsBase = new Decimal(0);
+    for (const p of mainPayments) {
+      const amt = roundMoney(toDecimal(p.baseAmount || 0));
+      totalMainPaymentsBase = totalMainPaymentsBase.plus(amt);
+      const cName = p.cashier?.name || p.cashierName || p.requesterName || 'Main Cashier';
+      touchMain(p.cashierId ?? null, cName).paymentsOut = touchMain(p.cashierId ?? null, cName).paymentsOut.plus(amt);
+      mainMovements.push({
+        date: formatIsoDate(p.paymentDate),
+        docType: 'Main Cashier Payment',
+        docNo: p.paymentVoucherNo || p.docNo,
+        cashierName: cName,
+        direction: 'OUT',
+        amountBase: toNumber(amt),
+        status: p.approvalStatus,
+        description: `${p.vendorName || '-'} (${p.cashAdvanceType})`,
+      });
+    }
+
+    let totalMainSettlementsBase = new Decimal(0);
+    for (const s of mainSettlements) {
+      const amt = roundMoney(toDecimal(s.totalTransferBase || 0));
+      totalMainSettlementsBase = totalMainSettlementsBase.plus(amt);
+      const cName = s.fromCashierName || 'Main Cashier';
+      touchMain(s.fromCashierId ?? null, cName).settlementsOut = touchMain(s.fromCashierId ?? null, cName).settlementsOut.plus(amt);
+      mainMovements.push({
+        date: formatIsoDate(s.docDate),
+        docType: 'Main Cashier Settlement',
+        docNo: s.docNo,
+        cashierName: cName,
+        direction: 'OUT',
+        amountBase: toNumber(amt),
+        status: s.status,
+        description: `Deposit to ${s.toBankName || 'Bank'}`,
+      });
+    }
+
+    const mainCashierSummary = Array.from(mainByCashier.values()).map((m) => ({
+      cashierId: m.cashierId,
+      cashierName: m.cashierName,
+      collectionsIn: toNumber(roundMoney(m.collectionsIn)),
+      paymentsOut: toNumber(roundMoney(m.paymentsOut)),
+      settlementsOut: toNumber(roundMoney(m.settlementsOut)),
+      onHandBalance: toNumber(roundMoney(m.collectionsIn.minus(m.paymentsOut).minus(m.settlementsOut))),
+    }));
+    const mainCashierOnHandTotal = roundMoney(
+      totalMainReceiptsBase.minus(totalMainPaymentsBase).minus(totalMainSettlementsBase),
+    );
+    mainMovements.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+
+    // 4. Pending Payout Reimbursements as of toDate (supports partial reimbursements!)
+    const reimbSumByKey = new Map<string, Decimal>();
+    let totalPayoutReimbBase = new Decimal(0);
+    for (const pr of payoutReimbs) {
+      totalPayoutReimbBase = totalPayoutReimbBase.plus(toDecimal(pr.totalSettledAmount || 0));
+      for (const item of pr.items || []) {
+        const k = `${item.sourceTable}:${item.sourcePaymentId}`;
+        const prev = reimbSumByKey.get(k) || new Decimal(0);
+        reimbSumByKey.set(k, prev.plus(toDecimal(item.settleAmount || 0)));
+      }
+    }
+
+    let pendingReimbursementTotal = new Decimal(0);
+    const pendingReimbursementRows: Array<{
+      key: string;
+      sourceTable: 'cashier_payment' | 'main_cashier_payment';
+      paymentDocNo: string;
+      docNo: string;
+      paymentDate: string | null;
+      cashierName: string;
+      cashierLevel: string;
+      vendor: string;
+      currencyCode: string;
+      originalAmount: number;
+      reimbursedAsOfDate: number;
+      pendingBalance: number;
+      originalBase: number;
+      reimbursedBaseAsOfDate: number;
+      pendingBalanceBase: number;
+      status: string;
+    }> = [];
+
+    const pushPendingReimb = (
+      sourceTable: 'cashier_payment' | 'main_cashier_payment',
+      p: (typeof cashierPayments)[number] | (typeof mainPayments)[number],
+    ) => {
+      const origAmt = roundMoney(toDecimal(p.amount || 0));
+      const origBase = roundMoney(toDecimal(p.baseAmount || 0));
+      const reimbAmt = roundMoney(reimbSumByKey.get(`${sourceTable}:${p.id}`) || new Decimal(0));
+      const remAmt = roundMoney(origAmt.minus(reimbAmt));
+      if (remAmt.lte(0.009)) return;
+      const ratio = origAmt.gt(0) ? remAmt.div(origAmt) : new Decimal(1);
+      const remBase = roundMoney(origBase.times(ratio));
+      const reimbBase = roundMoney(origBase.minus(remBase));
+      pendingReimbursementTotal = pendingReimbursementTotal.plus(remBase);
+      pendingReimbursementRows.push({
+        key: `${sourceTable}:${p.id}`,
+        sourceTable,
+        paymentDocNo: p.paymentVoucherNo || p.docNo,
+        docNo: p.docNo,
+        paymentDate: formatIsoDate(p.paymentDate),
+        cashierName: p.cashier?.name || p.cashierName || p.requesterName || '-',
+        cashierLevel: sourceTable === 'main_cashier_payment' ? 'Main Cashier' : 'Assistant Cashier',
+        vendor: p.vendorName || '-',
+        currencyCode: p.currency?.code || baseCodeUpper,
+        originalAmount: toNumber(origAmt),
+        reimbursedAsOfDate: toNumber(reimbAmt),
+        pendingBalance: toNumber(remAmt),
+        originalBase: toNumber(origBase),
+        reimbursedBaseAsOfDate: toNumber(reimbBase),
+        pendingBalanceBase: toNumber(remBase),
+        status: reimbAmt.gt(0) ? 'Partially Reimbursed' : p.approvalStatus,
+      });
+    };
+
+    for (const p of cashierPayments) pushPendingReimb('cashier_payment', p);
+    for (const p of mainPayments) pushPendingReimb('main_cashier_payment', p);
+    pendingReimbursementRows.sort((a, b) => String(b.paymentDate || '').localeCompare(String(a.paymentDate || '')));
+
+    // Exact Control Formula:
+    // Pending Bank Settlement - Assistant Cashier On-Hand - Main Cashier On-Hand - Pending Reimbursement = 0
+    const formulaBalance = roundMoney(
+      pendingSettlementTotal
+        .minus(assistantCashierOnHandTotal)
+        .minus(mainCashierOnHandTotal)
+        .minus(pendingReimbursementTotal),
+    );
+    const cashInTransit = roundMoney(totalAsstSettlementsBase.minus(totalMainReceiptsSettlementBase));
+    const receiptVariance = roundMoney(totalMainReceiptDiffBase);
+    const depositControlVariance = roundMoney(
+      totalMainSettlementsBase.plus(totalPayoutReimbBase).minus(totalBankDepositsBase),
+    );
+    const residualVariance = roundMoney(
+      formulaBalance.minus(cashInTransit).minus(depositControlVariance).plus(receiptVariance),
+    );
+
+    return {
+      toDate: asOfDateStr,
+      baseCurrency: baseInfo.code,
+      includePending,
+      summary: {
+        pendingSettlement: toNumber(pendingSettlementTotal),
+        assistantCashierOnHand: toNumber(assistantCashierOnHandTotal),
+        mainCashierOnHand: toNumber(mainCashierOnHandTotal),
+        pendingReimbursement: toNumber(pendingReimbursementTotal),
+        controlBalance: toNumber(formulaBalance),
+        isBalanced: formulaBalance.abs().lte(0.01),
+      },
+      bridge: {
+        cashInTransit: toNumber(cashInTransit),
+        receiptVariance: toNumber(receiptVariance),
+        depositControlVariance: toNumber(depositControlVariance),
+        residualVariance: toNumber(residualVariance),
+        totals: {
+          collectionsBase: toNumber(roundMoney(totalCollectionsBase)),
+          bankDepositsBase: toNumber(roundMoney(totalBankDepositsBase)),
+          assistantPaymentsBase: toNumber(roundMoney(totalAsstPaymentsBase)),
+          assistantSettlementsBase: toNumber(roundMoney(totalAsstSettlementsBase)),
+          mainReceiptsBase: toNumber(roundMoney(totalMainReceiptsBase)),
+          mainPaymentsBase: toNumber(roundMoney(totalMainPaymentsBase)),
+          mainSettlementsBase: toNumber(roundMoney(totalMainSettlementsBase)),
+          payoutReimbursementsBase: toNumber(roundMoney(totalPayoutReimbBase)),
+        },
+      },
+      pendingSettlements: pendingSettlementRows,
+      assistantCashiers: {
+        summary: assistantCashierSummary,
+        movements: assistantMovements,
+      },
+      mainCashiers: {
+        summary: mainCashierSummary,
+        movements: mainMovements,
+      },
+      pendingReimbursements: pendingReimbursementRows,
+    };
+  }
+
   async listDepositControlHistory(
     user: AuthenticatedUser,
     query?: { companyId?: number; reconciliationType?: 'bank' | 'cash' | 'reimbursement' },
