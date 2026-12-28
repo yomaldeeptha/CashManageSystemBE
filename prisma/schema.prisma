@@ -2177,7 +2177,7 @@ model CashierPayoutReimbursementItem {
 
   reimbursement CashierPayoutReimbursement @relation(fields: [reimbursementId], references: [id], onDelete: Cascade)
 
-  @@unique([sourceTable, sourcePaymentId])
+  @@index([sourceTable, sourcePaymentId])
   @@index([reimbursementId])
   @@map("cashier_payout_reimbursement_items")
 }

@@ -6638,30 +6638,31 @@ export class CashDepositService {
     if (query?.toDate) dateFilter.lte = parseDateOnly(query.toDate);
     const hasDate = Boolean(query?.fromDate || query?.toDate);
 
-    // Exclude any Cashier Payment or Main Cashier Payment already present in reimbursement items
+    // Sum active (non-Draft/Rejected/Cancelled) partial or full reimbursement amounts per source payment
     const reimbursedPaymentItems = await this.prisma.cashierPayoutReimbursementItem.findMany({
       where: {
         sourceTable: { in: ['cashier_payment', 'main_cashier_payment'] },
+        reimbursement: {
+          status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
+        },
       },
-      select: { sourceTable: true, sourcePaymentId: true },
+      select: { sourceTable: true, sourcePaymentId: true, settleAmount: true },
     });
-    const reimbursedCpIds = reimbursedPaymentItems
-      .filter((i) => i.sourceTable === 'cashier_payment')
-      .map((i) => i.sourcePaymentId);
-    const reimbursedMpIds = reimbursedPaymentItems
-      .filter((i) => i.sourceTable === 'main_cashier_payment')
-      .map((i) => i.sourcePaymentId);
+    const reimbursedMap = new Map<string, Decimal>();
+    for (const ri of reimbursedPaymentItems) {
+      const k = `${ri.sourceTable}:${ri.sourcePaymentId}`;
+      const prev = reimbursedMap.get(k) || new Decimal(0);
+      reimbursedMap.set(k, prev.plus(toDecimal(ri.settleAmount || 0)));
+    }
 
     const cpWhere: Prisma.CashierPaymentWhereInput = {
       isReimbursed: false,
       approvalStatus: { notIn: ['Rejected', 'Cancelled', 'Reimbursed'] },
-      ...(reimbursedCpIds.length > 0 ? { id: { notIn: reimbursedCpIds } } : {}),
       ...(hasDate ? { paymentDate: dateFilter } : {}),
     };
     const mpWhere: Prisma.MainCashierPaymentWhereInput = {
       isReimbursed: false,
       approvalStatus: { notIn: ['Rejected', 'Cancelled', 'Reimbursed'] },
-      ...(reimbursedMpIds.length > 0 ? { id: { notIn: reimbursedMpIds } } : {}),
       ...(hasDate ? { paymentDate: dateFilter } : {}),
     };
 
@@ -6691,58 +6692,54 @@ export class CashDepositService {
       }),
     ]);
 
+    const mapPendingPayment = (
+      sourceTable: 'cashier_payment' | 'main_cashier_payment',
+      p: (typeof cpRows)[number] | (typeof mpRows)[number],
+    ) => {
+      const originalAmt = toDecimal(p.amount);
+      const fromItems = reimbursedMap.get(`${sourceTable}:${p.id}`) || new Decimal(0);
+      const previouslyReimbursed = roundMoney(
+        Decimal.max(fromItems, toDecimal(p.reimbursedAmount || 0)),
+      );
+      const remainingBalance = roundMoney(originalAmt.minus(previouslyReimbursed));
+      if (remainingBalance.lte(0.009)) return null;
+      const ratio = originalAmt.gt(0) ? remainingBalance.div(originalAmt) : new Decimal(1);
+      const remainingBase = roundMoney(toDecimal(p.baseAmount).times(ratio));
+      const isMain = sourceTable === 'main_cashier_payment';
+      return {
+        key: `${sourceTable}:${p.id}`,
+        sourceTable,
+        sourcePaymentId: p.id,
+        documentType: isMain ? 'Main Cashier Payment' : 'Cashier Payment',
+        cashierName: isMain ? p.requesterName : (p.cashierName || p.requesterName),
+        cashierLevel: p.cashierLevel || (isMain ? 'Main Cashier' : 'Assistant Cashier'),
+        cashierAccount: p.floatAccountName || (isMain ? 'Main Cash Control Account' : 'Cash Control Account'),
+        currencyCode: p.currency.code,
+        currencyBreakdown: `${p.currency.code} ${toNumber(remainingBalance)}`,
+        paymentDocNo: p.paymentVoucherNo || p.docNo,
+        docNo: p.docNo,
+        docDate: formatIsoDate(p.docDate),
+        paymentDate: formatIsoDate(p.paymentDate),
+        cashAdvanceType: p.cashAdvanceType,
+        status: previouslyReimbursed.gt(0) ? 'Partially Reimbursed' : p.approvalStatus,
+        vendor: p.vendorName || '',
+        department: p.departmentName || '',
+        amount: toNumber(originalAmt),
+        originalAmount: toNumber(originalAmt),
+        previouslyReimbursed: toNumber(previouslyReimbursed),
+        remainingBalance: toNumber(remainingBalance),
+        baseAmount: toNumber(remainingBase),
+        settleAmount: toNumber(remainingBalance),
+        remark: p.narration || '',
+        companyId: p.companyId,
+        branchId: p.branchId,
+      };
+    };
+
     const items = [
-      ...cpRows.map((p) => ({
-        key: `cashier_payment:${p.id}`,
-        sourceTable: 'cashier_payment' as const,
-        sourcePaymentId: p.id,
-        documentType: 'Cashier Payment',
-        cashierName: p.cashierName || p.requesterName,
-        cashierLevel: p.cashierLevel || 'Assistant Cashier',
-        cashierAccount: p.floatAccountName || 'Cash Control Account',
-        currencyCode: p.currency.code,
-        currencyBreakdown: `${p.currency.code} ${toNumber(p.amount)}`,
-        paymentDocNo: p.paymentVoucherNo || p.docNo,
-        docNo: p.docNo,
-        docDate: formatIsoDate(p.docDate),
-        paymentDate: formatIsoDate(p.paymentDate),
-        cashAdvanceType: p.cashAdvanceType,
-        status: p.approvalStatus,
-        vendor: p.vendorName || '',
-        department: p.departmentName || '',
-        amount: toNumber(p.amount),
-        baseAmount: toNumber(p.baseAmount),
-        settleAmount: toNumber(p.amount),
-        remark: p.narration || '',
-        companyId: p.companyId,
-        branchId: p.branchId,
-      })),
-      ...mpRows.map((p) => ({
-        key: `main_cashier_payment:${p.id}`,
-        sourceTable: 'main_cashier_payment' as const,
-        sourcePaymentId: p.id,
-        documentType: 'Main Cashier Payment',
-        cashierName: p.requesterName,
-        cashierLevel: p.cashierLevel || 'Main Cashier',
-        cashierAccount: p.floatAccountName || 'Main Cash Control Account',
-        currencyCode: p.currency.code,
-        currencyBreakdown: `${p.currency.code} ${toNumber(p.amount)}`,
-        paymentDocNo: p.paymentVoucherNo || p.docNo,
-        docNo: p.docNo,
-        docDate: formatIsoDate(p.docDate),
-        paymentDate: formatIsoDate(p.paymentDate),
-        cashAdvanceType: p.cashAdvanceType,
-        status: p.approvalStatus,
-        vendor: p.vendorName || '',
-        department: p.departmentName || '',
-        amount: toNumber(p.amount),
-        baseAmount: toNumber(p.baseAmount),
-        settleAmount: toNumber(p.amount),
-        remark: p.narration || '',
-        companyId: p.companyId,
-        branchId: p.branchId,
-      })),
-    ];
+      ...cpRows.map((p) => mapPendingPayment('cashier_payment', p)),
+      ...mpRows.map((p) => mapPendingPayment('main_cashier_payment', p)),
+    ].filter((x): x is NonNullable<typeof x> => x !== null);
 
     items.sort((a, b) => String(b.paymentDate || '').localeCompare(String(a.paymentDate || '')));
     return items;
@@ -6844,6 +6841,31 @@ export class CashDepositService {
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
 
     const createdId = await this.prisma.$transaction(async (tx) => {
+      const getPreviouslyReimbursed = async (
+        sourceTable: string,
+        sourcePaymentId: number,
+        recordedAmount?: Decimal | number | null,
+      ) => {
+        if (typeof tx.cashierPayoutReimbursementItem?.findMany === 'function') {
+          const priorRows = await tx.cashierPayoutReimbursementItem.findMany({
+            where: {
+              sourceTable,
+              sourcePaymentId,
+              reimbursement: {
+                status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
+              },
+            },
+            select: { settleAmount: true },
+          });
+          const summed = priorRows.reduce(
+            (acc, r) => acc.plus(toDecimal(r.settleAmount || 0)),
+            new Decimal(0),
+          );
+          return roundMoney(Decimal.max(summed, toDecimal(recordedAmount || 0)));
+        }
+        return roundMoney(toDecimal(recordedAmount || 0));
+      };
+
       const preparedItems: Array<{
         sourceTable:
         | 'cashier_settlement'
@@ -6858,6 +6880,7 @@ export class CashDepositService {
         paymentDate: Date;
         cashAdvanceType: string;
         amount: Decimal;
+        previouslyReimbursed: Decimal;
         settleAmount: Decimal;
         settleBaseAmount: Decimal;
         amountBaseAmount: Decimal;
@@ -6892,28 +6915,23 @@ export class CashDepositService {
             throw new BadRequestException(`Cashier Settlement ${s.docNo} is ${s.status} and cannot be reimbursed.`);
           }
           await assertEntityScope(this.prisma, user, s);
-          const already = await tx.cashierPayoutReimbursementItem.findUnique({
-            where: {
-              sourceTable_sourcePaymentId: {
-                sourceTable: 'cashier_settlement',
-                sourcePaymentId: s.id,
-              },
-            },
-          });
-          if (already) {
+          const details = await this.resolveSettlementReimbursableDetails(s);
+          const prevReimb = await getPreviouslyReimbursed('cashier_settlement', s.id, 0);
+          const remaining = roundMoney(details.amount.minus(prevReimb));
+          if (remaining.lte(0.009)) {
             throw new BadRequestException(
-              `Cashier Settlement ${s.docNo} has already been reimbursed and cannot be selected again.`,
+              `Cashier Settlement ${s.docNo} has already been fully reimbursed and cannot be selected again.`,
             );
           }
-          const details = await this.resolveSettlementReimbursableDetails(s);
           const settleDec = toDecimal(item.settleAmount);
-          if (settleDec.gt(details.amount.plus(0.009))) {
+          if (settleDec.gt(remaining.plus(0.009))) {
             throw new BadRequestException(
-              `Settle amount (${toNumber(settleDec)} ${details.currencyCode}) exceeds Cashier Settlement ${s.docNo} amount (${toNumber(details.amount)} ${details.currencyCode}).`,
+              `Settle amount (${toNumber(settleDec)} ${details.currencyCode}) exceeds Cashier Settlement ${s.docNo} remaining balance (${toNumber(remaining)} ${details.currencyCode}).`,
             );
           }
           const { baseAmount: settleBase } = await this.fxResolver.convertToBase(settleDec, details.currencyCode);
-          totalAmountBase = totalAmountBase.plus(details.baseAmount);
+          const { baseAmount: remBase } = await this.fxResolver.convertToBase(remaining, details.currencyCode);
+          totalAmountBase = totalAmountBase.plus(remBase);
           totalSettledBase = totalSettledBase.plus(settleBase);
 
           preparedItems.push({
@@ -6926,9 +6944,10 @@ export class CashDepositService {
             paymentDate: s.docDate,
             cashAdvanceType: 'Cashier Settlement',
             amount: details.amount,
+            previouslyReimbursed: prevReimb,
             settleAmount: settleDec,
             settleBaseAmount: settleBase,
-            amountBaseAmount: details.baseAmount,
+            amountBaseAmount: remBase,
             floatAccountId: null,
             remark: item.remark || s.narration || '',
           });
@@ -6944,28 +6963,23 @@ export class CashDepositService {
             throw new BadRequestException(`Main Cashier Settlement ${ms.docNo} is ${ms.status} and cannot be reimbursed.`);
           }
           await assertEntityScope(this.prisma, user, ms);
-          const already = await tx.cashierPayoutReimbursementItem.findUnique({
-            where: {
-              sourceTable_sourcePaymentId: {
-                sourceTable: 'main_cashier_settlement',
-                sourcePaymentId: ms.id,
-              },
-            },
-          });
-          if (already) {
+          const details = await this.resolveSettlementReimbursableDetails(ms);
+          const prevReimb = await getPreviouslyReimbursed('main_cashier_settlement', ms.id, 0);
+          const remaining = roundMoney(details.amount.minus(prevReimb));
+          if (remaining.lte(0.009)) {
             throw new BadRequestException(
-              `Main Cashier Settlement ${ms.docNo} has already been reimbursed and cannot be selected again.`,
+              `Main Cashier Settlement ${ms.docNo} has already been fully reimbursed and cannot be selected again.`,
             );
           }
-          const details = await this.resolveSettlementReimbursableDetails(ms);
           const settleDec = toDecimal(item.settleAmount);
-          if (settleDec.gt(details.amount.plus(0.009))) {
+          if (settleDec.gt(remaining.plus(0.009))) {
             throw new BadRequestException(
-              `Settle amount (${toNumber(settleDec)} ${details.currencyCode}) exceeds Main Cashier Settlement ${ms.docNo} amount (${toNumber(details.amount)} ${details.currencyCode}).`,
+              `Settle amount (${toNumber(settleDec)} ${details.currencyCode}) exceeds Main Cashier Settlement ${ms.docNo} remaining balance (${toNumber(remaining)} ${details.currencyCode}).`,
             );
           }
           const { baseAmount: settleBase } = await this.fxResolver.convertToBase(settleDec, details.currencyCode);
-          totalAmountBase = totalAmountBase.plus(details.baseAmount);
+          const { baseAmount: remBase } = await this.fxResolver.convertToBase(remaining, details.currencyCode);
+          totalAmountBase = totalAmountBase.plus(remBase);
           totalSettledBase = totalSettledBase.plus(settleBase);
 
           preparedItems.push({
@@ -6978,9 +6992,10 @@ export class CashDepositService {
             paymentDate: ms.docDate,
             cashAdvanceType: 'Main Cashier Settlement',
             amount: details.amount,
+            previouslyReimbursed: prevReimb,
             settleAmount: settleDec,
             settleBaseAmount: settleBase,
-            amountBaseAmount: details.baseAmount,
+            amountBaseAmount: remBase,
             floatAccountId: null,
             remark: item.remark || ms.narration || '',
           });
@@ -6994,18 +7009,26 @@ export class CashDepositService {
           }
           if (p.isReimbursed) {
             throw new BadRequestException(
-              `Cashier Payment ${p.paymentVoucherNo} has already been reimbursed and cannot be selected again.`,
+              `Cashier Payment ${p.paymentVoucherNo} has already been fully reimbursed and cannot be selected again.`,
+            );
+          }
+          const originalAmt = toDecimal(p.amount);
+          const prevReimb = await getPreviouslyReimbursed('cashier_payment', p.id, p.reimbursedAmount);
+          const remaining = roundMoney(originalAmt.minus(prevReimb));
+          if (remaining.lte(0.009)) {
+            throw new BadRequestException(
+              `Cashier Payment ${p.paymentVoucherNo} has already been fully reimbursed and cannot be selected again.`,
             );
           }
           const settleDec = toDecimal(item.settleAmount);
-          if (settleDec.gt(toDecimal(p.amount).plus(0.009))) {
+          if (settleDec.gt(remaining.plus(0.009))) {
             throw new BadRequestException(
-              `Settle amount (${toNumber(settleDec)} ${p.currency.code}) exceeds Cashier Payment ${p.paymentVoucherNo} amount (${toNumber(p.amount)} ${p.currency.code}).`,
+              `Settle amount (${toNumber(settleDec)} ${p.currency.code}) exceeds Cashier Payment ${p.paymentVoucherNo} remaining balance (${toNumber(remaining)} ${p.currency.code}).`,
             );
           }
           const { baseAmount: settleBase } = await this.fxResolver.convertToBase(settleDec, p.currency.code);
-          const { baseAmount: amtBase } = await this.fxResolver.convertToBase(toDecimal(p.amount), p.currency.code);
-          totalAmountBase = totalAmountBase.plus(amtBase);
+          const { baseAmount: remBase } = await this.fxResolver.convertToBase(remaining, p.currency.code);
+          totalAmountBase = totalAmountBase.plus(remBase);
           totalSettledBase = totalSettledBase.plus(settleBase);
 
           const [payTargetOutletGlId, payCashierGlId] = await Promise.all([
@@ -7021,10 +7044,11 @@ export class CashDepositService {
             paymentDocNo: p.paymentVoucherNo || p.docNo,
             paymentDate: p.paymentDate,
             cashAdvanceType: p.cashAdvanceType,
-            amount: toDecimal(p.amount),
+            amount: originalAmt,
+            previouslyReimbursed: prevReimb,
             settleAmount: settleDec,
             settleBaseAmount: settleBase,
-            amountBaseAmount: amtBase,
+            amountBaseAmount: remBase,
             floatAccountId: p.floatAccountId,
             targetOutletGlAccountId: payTargetOutletGlId,
             cashierGlAccountId: payCashierGlId,
@@ -7040,18 +7064,26 @@ export class CashDepositService {
           }
           if (p.isReimbursed) {
             throw new BadRequestException(
-              `Main Cashier Payment ${p.paymentVoucherNo} has already been reimbursed and cannot be selected again.`,
+              `Main Cashier Payment ${p.paymentVoucherNo} has already been fully reimbursed and cannot be selected again.`,
+            );
+          }
+          const originalAmt = toDecimal(p.amount);
+          const prevReimb = await getPreviouslyReimbursed('main_cashier_payment', p.id, p.reimbursedAmount);
+          const remaining = roundMoney(originalAmt.minus(prevReimb));
+          if (remaining.lte(0.009)) {
+            throw new BadRequestException(
+              `Main Cashier Payment ${p.paymentVoucherNo} has already been fully reimbursed and cannot be selected again.`,
             );
           }
           const settleDec = toDecimal(item.settleAmount);
-          if (settleDec.gt(toDecimal(p.amount).plus(0.009))) {
+          if (settleDec.gt(remaining.plus(0.009))) {
             throw new BadRequestException(
-              `Settle amount (${toNumber(settleDec)} ${p.currency.code}) exceeds Main Cashier Payment ${p.paymentVoucherNo} amount (${toNumber(p.amount)} ${p.currency.code}).`,
+              `Settle amount (${toNumber(settleDec)} ${p.currency.code}) exceeds Main Cashier Payment ${p.paymentVoucherNo} remaining balance (${toNumber(remaining)} ${p.currency.code}).`,
             );
           }
           const { baseAmount: settleBase } = await this.fxResolver.convertToBase(settleDec, p.currency.code);
-          const { baseAmount: amtBase } = await this.fxResolver.convertToBase(toDecimal(p.amount), p.currency.code);
-          totalAmountBase = totalAmountBase.plus(amtBase);
+          const { baseAmount: remBase } = await this.fxResolver.convertToBase(remaining, p.currency.code);
+          totalAmountBase = totalAmountBase.plus(remBase);
           totalSettledBase = totalSettledBase.plus(settleBase);
 
           const [mainTargetOutletGlId, mainCashierGlId] = await Promise.all([
@@ -7067,10 +7099,11 @@ export class CashDepositService {
             paymentDocNo: p.paymentVoucherNo || p.docNo,
             paymentDate: p.paymentDate,
             cashAdvanceType: p.cashAdvanceType,
-            amount: toDecimal(p.amount),
+            amount: originalAmt,
+            previouslyReimbursed: prevReimb,
             settleAmount: settleDec,
             settleBaseAmount: settleBase,
-            amountBaseAmount: amtBase,
+            amountBaseAmount: remBase,
             floatAccountId: p.floatAccountId,
             targetOutletGlAccountId: mainTargetOutletGlId,
             cashierGlAccountId: mainCashierGlId,
@@ -7188,13 +7221,15 @@ export class CashDepositService {
         }> = [];
         for (const i of preparedItems) {
           if (i.sourceTable === 'cashier_payment') {
+            const nextTotalReimb = roundMoney(i.previouslyReimbursed.plus(i.settleAmount));
+            const isFullyReimbursed = nextTotalReimb.gte(i.amount.minus(0.009));
             const upd = await tx.cashierPayment.updateMany({
               where: { id: i.sourcePaymentId, isReimbursed: false },
               data: {
-                isReimbursed: true,
-                reimbursedAmount: toPrismaDecimal(i.settleAmount),
+                isReimbursed: isFullyReimbursed,
+                reimbursedAmount: toPrismaDecimal(nextTotalReimb),
                 reimbursementId: reimb.id,
-                approvalStatus: 'Reimbursed',
+                ...(isFullyReimbursed ? { approvalStatus: 'Reimbursed' } : {}),
                 updateUserId: user.id,
               },
             });
@@ -7202,13 +7237,15 @@ export class CashDepositService {
               throw new BadRequestException(`Duplicate reimbursement blocked for ${i.paymentDocNo}.`);
             }
           } else if (i.sourceTable === 'main_cashier_payment') {
+            const nextTotalReimb = roundMoney(i.previouslyReimbursed.plus(i.settleAmount));
+            const isFullyReimbursed = nextTotalReimb.gte(i.amount.minus(0.009));
             const upd = await tx.mainCashierPayment.updateMany({
               where: { id: i.sourcePaymentId, isReimbursed: false },
               data: {
-                isReimbursed: true,
-                reimbursedAmount: toPrismaDecimal(i.settleAmount),
+                isReimbursed: isFullyReimbursed,
+                reimbursedAmount: toPrismaDecimal(nextTotalReimb),
                 reimbursementId: reimb.id,
-                approvalStatus: 'Reimbursed',
+                ...(isFullyReimbursed ? { approvalStatus: 'Reimbursed' } : {}),
                 updateUserId: user.id,
               },
             });

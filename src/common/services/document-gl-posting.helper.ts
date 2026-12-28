@@ -931,13 +931,15 @@ export async function finalizeAndPostApprovedPayoutReimbursementGl(
           resolveEmployeeGlAccountId(tx, p.cashierId),
         ]);
         if (!p.isReimbursed) {
+          const nextTotalReimb = roundMoney(toDecimal(p.reimbursedAmount || 0).plus(settleDec));
+          const isFullyReimbursed = nextTotalReimb.gte(toDecimal(p.amount).minus(0.009));
           await tx.cashierPayment.updateMany({
             where: { id: p.id, isReimbursed: false },
             data: {
-              isReimbursed: true,
-              reimbursedAmount: toPrismaDecimal(settleDec),
+              isReimbursed: isFullyReimbursed,
+              reimbursedAmount: toPrismaDecimal(nextTotalReimb),
               reimbursementId: reimb.id,
-              approvalStatus: 'Reimbursed',
+              ...(isFullyReimbursed ? { approvalStatus: 'Reimbursed' } : {}),
               updateUserId: userId,
             },
           });
@@ -952,13 +954,15 @@ export async function finalizeAndPostApprovedPayoutReimbursementGl(
           resolveEmployeeGlAccountId(tx, p.cashierId),
         ]);
         if (!p.isReimbursed) {
+          const nextTotalReimb = roundMoney(toDecimal(p.reimbursedAmount || 0).plus(settleDec));
+          const isFullyReimbursed = nextTotalReimb.gte(toDecimal(p.amount).minus(0.009));
           await tx.mainCashierPayment.updateMany({
             where: { id: p.id, isReimbursed: false },
             data: {
-              isReimbursed: true,
-              reimbursedAmount: toPrismaDecimal(settleDec),
+              isReimbursed: isFullyReimbursed,
+              reimbursedAmount: toPrismaDecimal(nextTotalReimb),
               reimbursementId: reimb.id,
-              approvalStatus: 'Reimbursed',
+              ...(isFullyReimbursed ? { approvalStatus: 'Reimbursed' } : {}),
               updateUserId: userId,
             },
           });

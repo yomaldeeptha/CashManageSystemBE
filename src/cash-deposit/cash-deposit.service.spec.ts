@@ -1088,8 +1088,8 @@ describe('CashDepositService', () => {
       ...makeScopeMocks(),
       cashierPayoutReimbursementItem: {
         findMany: jest.fn().mockResolvedValue([
-          { sourceTable: 'cashier_payment', sourcePaymentId: 30 },
-          { sourceTable: 'main_cashier_payment', sourcePaymentId: 11 },
+          { sourceTable: 'cashier_payment', sourcePaymentId: 30, settleAmount: new Prisma.Decimal(100) },
+          { sourceTable: 'main_cashier_payment', sourcePaymentId: 11, settleAmount: new Prisma.Decimal(250) },
         ]),
       },
       cashierPayment: { findMany: cpFindMany },
@@ -1119,7 +1119,6 @@ describe('CashDepositService', () => {
       expect.objectContaining({
         where: expect.objectContaining({
           isReimbursed: false,
-          id: { notIn: [30] },
           paymentDate: expect.objectContaining({
             gte: new Date('2026-12-01T00:00:00.000Z'),
             lte: new Date('2026-12-07T00:00:00.000Z'),
@@ -1131,7 +1130,6 @@ describe('CashDepositService', () => {
       expect.objectContaining({
         where: expect.objectContaining({
           isReimbursed: false,
-          id: { notIn: [11] },
         }),
       }),
     );
@@ -1282,6 +1280,7 @@ describe('CashDepositService', () => {
         }),
       },
       cashierPayoutReimbursementItem: {
+        findMany: jest.fn().mockResolvedValue([]),
         findUnique: jest.fn().mockResolvedValue(null),
         createMany: createItemsMock,
       },
@@ -1395,8 +1394,10 @@ describe('CashDepositService', () => {
       }),
     );
 
-    // Duplicate reimbursement attempt must be blocked
-    txMock.cashierPayoutReimbursementItem.findUnique = jest.fn().mockResolvedValue({ id: 1 });
+    // Duplicate / fully reimbursed attempt must be blocked
+    txMock.cashierPayoutReimbursementItem.findMany = jest
+      .fn()
+      .mockResolvedValue([{ settleAmount: new Prisma.Decimal(700) }]);
     await expect(
       service.createPayoutReimbursement(outletCashier, {
         docDate: '2026-12-07',
@@ -1408,6 +1409,129 @@ describe('CashDepositService', () => {
         items: [{ sourceTable: 'cashier_settlement', sourcePaymentId: 50, settleAmount: 700 }],
       }),
     ).rejects.toThrow(BadRequestException);
+  });
+
+  it('supports partial payout reimbursement (100,000 -> 75,000 -> loads 25,000 balance -> blocks over-settlement -> completes final 25,000)', async () => {
+    const mvr = { id: 1, code: 'MVR', symbol: 'Rf' };
+    const cpRow = {
+      id: 901,
+      docNo: 'PV-PART-01',
+      paymentVoucherNo: 'PV-PART-01',
+      docDate: new Date('2026-12-25T00:00:00Z'),
+      paymentDate: new Date('2026-12-25T00:00:00Z'),
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      toOutletId: 1,
+      cashierId: 1,
+      cashierName: 'Asst Cashier',
+      cashierLevel: 'Assistant Cashier',
+      requesterName: 'Asst Cashier',
+      floatAccountId: null,
+      floatAccountName: 'Asst Cash A/C',
+      vendorName: 'Vendor A',
+      departmentName: 'Head Office',
+      cashAdvanceType: 'Gen Purchase',
+      approvalStatus: 'Approved',
+      isReimbursed: false,
+      reimbursedAmount: new Prisma.Decimal(75000),
+      amount: new Prisma.Decimal(100000),
+      baseAmount: new Prisma.Decimal(100000),
+      narration: 'Partial reimbursement test',
+      currency: mvr,
+    };
+    const cpUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const activeItems = [{ sourceTable: 'cashier_payment', sourcePaymentId: 901, settleAmount: new Prisma.Decimal(75000) }];
+    const txMock = {
+      cashierPayment: {
+        findUnique: jest.fn().mockResolvedValue(cpRow),
+        updateMany: cpUpdateMany,
+      },
+      cashierPayoutReimbursementItem: {
+        findMany: jest.fn().mockResolvedValue(activeItems),
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      cashierPayoutReimbursement: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 500, docNo: 'PRB-PART-02', docDate: new Date('2026-12-25T00:00:00Z') }),
+      },
+      outlet: { findUnique: jest.fn().mockResolvedValue({ id: 1, glAccountId: null }) },
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 1, glAccountId: null }) },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: {
+        ...makeScopeMocks().outlet,
+        findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }),
+      },
+      cashierPayment: { findMany: jest.fn().mockResolvedValue([cpRow]) },
+      mainCashierPayment: { findMany: jest.fn().mockResolvedValue([]) },
+      cashierPayoutReimbursementItem: { findMany: jest.fn().mockResolvedValue(activeItems) },
+      cashierPayoutReimbursement: { findMany: jest.fn().mockResolvedValue([]) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('PRB-PART-02') } as unknown as NumberSeriesGeneratorService,
+    );
+
+    // 1. Loading pending payments shows remaining balance 25,000 (100,000 - 75,000)
+    const pending = await service.listPendingPayoutsForReimbursement(outletCashier, {
+      fromDate: '2026-12-01',
+      toDate: '2026-12-31',
+      companyId: 1,
+    });
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toEqual(
+      expect.objectContaining({
+        amount: 100000,
+        originalAmount: 100000,
+        previouslyReimbursed: 75000,
+        remainingBalance: 25000,
+        settleAmount: 25000,
+        status: 'Partially Reimbursed',
+      }),
+    );
+
+    // 2. Trying to reimburse 30,000 (> 25,000 remaining balance) is rejected
+    await expect(
+      service.createPayoutReimbursement(outletCashier, {
+        docDate: '2026-12-25',
+        fromDate: '2026-12-01',
+        toDate: '2026-12-31',
+        companyId: 1,
+        branchId: 1,
+        bankAccountName: 'Main Bank',
+        items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 901, settleAmount: 30000 }],
+      }),
+    ).rejects.toThrow(/remaining balance/i);
+
+    // 3. Reimbursing remaining 25,000 completes total to 100,000 and marks isReimbursed=true
+    await service.createPayoutReimbursement(outletCashier, {
+      docDate: '2026-12-25',
+      fromDate: '2026-12-01',
+      toDate: '2026-12-31',
+      companyId: 1,
+      branchId: 1,
+      bankAccountName: 'Main Bank',
+      items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 901, settleAmount: 25000 }],
+    });
+    expect(cpUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          isReimbursed: true,
+          reimbursedAmount: new Prisma.Decimal(100000),
+          approvalStatus: 'Reimbursed',
+        }),
+      }),
+    );
   });
 
   it('computes cashier-specific Balance in Hand and Collector Current Balance when cashierId or cashierName is provided', async () => {
