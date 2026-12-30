@@ -46,7 +46,8 @@ model Company {
   floatReimbursements    FloatReimbursement[]
   salesReconciliations          SalesReconciliation[]
   varianceIncidents             VarianceIncident[]
-  cashierPayoutReimbursements   CashierPayoutReimbursement[]
+  cashierPayoutReimbursements   CashierPayoutReimbursement[]   @relation("PayoutReimbCompany")
+  cashierPayoutReimbursementsTo CashierPayoutReimbursement[]   @relation("PayoutReimbToCompany")
   depositControlReconciliations DepositControlReconciliation[]
   glAccounts                    GlAccount[]
   glAccountMappings             GlAccountMapping[]
@@ -2131,30 +2132,35 @@ model CashierPayoutReimbursement {
   fromDate           DateTime @db.Date
   toDate             DateTime @db.Date
   companyId          Int
+  toCompanyId        Int?
   branchId           Int
+  referenceNo        String?   @db.VarChar(100)
+  referenceDate      DateTime? @db.Date
   bankAccountId      Int?
   glAccountId        Int?
-  bankAccountName    String   @db.VarChar(200)
-  baseCurrencyCode   String   @default("USD") @db.VarChar(10)
-  totalAmount        Decimal  @default(0) @db.Decimal(18, 4)
-  totalSettledAmount Decimal  @default(0) @db.Decimal(18, 4)
-  status             String   @default("Completed") @db.VarChar(40)
-  isReconciled       Boolean  @default(false)
-  isReimbReconciled  Boolean  @default(false)
-  remark             String?  @db.Text
+  bankAccountName    String    @db.VarChar(200)
+  baseCurrencyCode   String    @default("USD") @db.VarChar(10)
+  totalAmount        Decimal   @default(0) @db.Decimal(18, 4)
+  totalSettledAmount Decimal   @default(0) @db.Decimal(18, 4)
+  status             String    @default("Completed") @db.VarChar(40)
+  isReconciled       Boolean   @default(false)
+  isReimbReconciled  Boolean   @default(false)
+  remark             String?   @db.Text
   createdById        Int?
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
   createUserId       Int?
   updateUserId       Int?
 
-  company     Company                          @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  company     Company                          @relation("PayoutReimbCompany", fields: [companyId], references: [id], onDelete: Restrict)
+  toCompany   Company?                         @relation("PayoutReimbToCompany", fields: [toCompanyId], references: [id], onDelete: SetNull)
   branch      Branch                           @relation(fields: [branchId], references: [id], onDelete: Restrict)
   bankAccount BankAccount?                     @relation(fields: [bankAccountId], references: [id], onDelete: SetNull)
   glAccount   GlAccount?                       @relation(fields: [glAccountId], references: [id], onDelete: SetNull)
   items       CashierPayoutReimbursementItem[]
 
   @@index([companyId, branchId])
+  @@index([toCompanyId])
   @@index([glAccountId])
   @@index([docDate])
   @@index([isReconciled])

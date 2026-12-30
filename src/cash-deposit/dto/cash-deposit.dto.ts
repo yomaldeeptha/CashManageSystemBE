@@ -721,7 +721,20 @@ export class CreatePayoutReimbursementDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
+  toCompanyId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
   branchId?: number;
+
+  @IsOptional()
+  @IsString()
+  referenceNo?: string;
+
+  @IsOptional()
+  @IsString()
+  referenceDate?: string;
 
   @IsOptional()
   @Type(() => Number)

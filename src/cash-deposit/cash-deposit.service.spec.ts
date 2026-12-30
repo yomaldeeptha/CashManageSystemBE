@@ -1634,13 +1634,314 @@ describe('CashDepositService', () => {
       pendingSettlement: 30000,
       assistantCashierOnHand: 20000,
       mainCashierOnHand: 0,
+      bankClearingBalance: 0,
       pendingReimbursement: 10000,
       controlBalance: 0,
+      isBalanced: true,
+    });
+    expect(rep.reconciliation).toMatchObject({
+      totalCollection: 100000,
+      totalCashSalesBankTransfer: 70000,
+      balanceToTransfer: 30000,
+      bankClearingTotal: 0,
+      payoutReimbursementPending: 10000,
+      reconciledTotal: 30000,
+      difference: 0,
       isBalanced: true,
     });
     expect(rep.bridge.cashInTransit).toBe(0);
     expect(rep.bridge.depositControlVariance).toBe(0);
     expect(rep.pendingReimbursements).toHaveLength(2);
+  });
+
+  it('getSettlementControlReport routes GL reimbursements to ASAC/MCASH/Bank Clearing and balances difference to 0', async () => {
+    const mvr = { id: 1, code: 'MVR', symbol: 'Rf' };
+    const prisma = {
+      ...makeScopeMocks(),
+      glAccountMapping: {
+        findMany: jest.fn().mockResolvedValue([
+          { mappingKey: 'ASSISTANT_CASHIER_CASH', companyId: null, glAccountId: 1 },
+          { mappingKey: 'MAIN_CASHIER_CASH', companyId: null, glAccountId: 2 },
+        ]),
+      },
+      cashDeposit: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 1, docNo: 'CCD-1', collectionDate: new Date('2026-12-29T00:00:00Z'),
+            totalBaseAmount: new Prisma.Decimal(265410), status: 'Approved', envelopeNo: 'ENV-1',
+            cashierId: 3, cashier: { name: 'Asst' }, outlet: { name: 'HOF' }, fromOutlet: { name: 'Out1' },
+          },
+        ]),
+      },
+      cashierPayment: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 10, docNo: 'PV-1', paymentVoucherNo: 'PV-1', paymentDate: new Date('2026-12-29T00:00:00Z'),
+            amount: new Prisma.Decimal(65410), baseAmount: new Prisma.Decimal(65410), approvalStatus: 'Approved',
+            cashierId: 3, cashierName: 'Asst', cashier: { name: 'Asst' }, vendorName: 'V1', currency: mvr,
+          },
+        ]),
+      },
+      cashierSettlement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 20, docNo: 'DS-1', docDate: new Date('2026-12-29T00:00:00Z'),
+            totalTransferBase: new Prisma.Decimal(150000), status: 'Accepted',
+            fromCashierId: 3, fromCashierName: 'Asst', toCashierName: 'Main',
+          },
+        ]),
+      },
+      cashCollectionReceipt: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 30, docNo: 'MCR-1', receiptVoucherNo: 'MCR-1', receiptDate: new Date('2026-12-29T00:00:00Z'),
+            settlementBaseAmt: new Prisma.Decimal(150000), receiptBaseAmt: new Prisma.Decimal(150000),
+            differenceBaseAmt: new Prisma.Decimal(0), postedStatus: 'Posted', receivedFromName: 'Asst',
+            settledDocNo: 'DS-1', postedByName: 'Main',
+          },
+        ]),
+      },
+      mainCashierPayment: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 40, docNo: 'MPAY-1', paymentVoucherNo: 'MPAY-1', paymentDate: new Date('2026-12-29T00:00:00Z'),
+            amount: new Prisma.Decimal(25000), baseAmount: new Prisma.Decimal(25000), approvalStatus: 'Approved',
+            cashierId: 4, cashierName: 'Main', cashier: { name: 'Main' }, vendorName: 'V2', currency: mvr,
+          },
+        ]),
+      },
+      mainCashierSettlement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 50, docNo: 'MSET-1', docDate: new Date('2026-12-29T00:00:00Z'),
+            totalTransferBase: new Prisma.Decimal(125000), status: 'Approved',
+            fromCashierId: 4, fromCashierName: 'Main', toBankName: 'HOF-COM-BANK-898989',
+            toBankAccount: { name: 'HOF-COM-BANK-898989', glAccount: { code: 'HOF-COM-BANK-898989' } },
+          },
+        ]),
+      },
+      outletBankDeposit: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 60, docNo: 'BD-1', depositDate: new Date('2026-12-29T00:00:00Z'),
+            settledAmount: new Prisma.Decimal(185000), totalCollectionAmount: new Prisma.Decimal(265410),
+            fromBankAccountName: 'HOF-COM-BANK-898989',
+            fromBankAccount: { name: 'HOF-COM-BANK-898989', glAccount: { code: 'HOF-COM-BANK-898989' } },
+            currency: mvr, collectionItems: [{ cashDepositId: 1, settledAmount: new Prisma.Decimal(185000) }],
+          },
+        ]),
+      },
+      cashierPayoutReimbursement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 70, docNo: 'PRB-1', docDate: new Date('2026-12-29T00:00:00Z'),
+            totalSettledAmount: new Prisma.Decimal(80000), status: 'Completed',
+            glAccountId: 19, bankAccountName: 'HOF-COM-BANK-898989',
+            glAccount: { id: 19, code: 'HOF-COM-BANK-898989', name: 'HOF-COM-BANK-898989' },
+            items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 10, settleAmount: new Prisma.Decimal(60000) },
+                    { sourceTable: 'main_cashier_payment', sourcePaymentId: 40, settleAmount: new Prisma.Decimal(20000) }],
+          },
+          {
+            id: 71, docNo: 'PRB-2', docDate: new Date('2026-12-29T00:00:00Z'),
+            totalSettledAmount: new Prisma.Decimal(5410), status: 'Completed',
+            glAccountId: 1, bankAccountName: 'ASAC - Assistant Cashier Cash A/C',
+            glAccount: { id: 1, code: 'ASAC', name: 'Assistant Cashier Cash A/C' },
+            items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 10, settleAmount: new Prisma.Decimal(5410) }],
+          },
+          {
+            id: 72, docNo: 'PRB-3', docDate: new Date('2026-12-29T00:00:00Z'),
+            totalSettledAmount: new Prisma.Decimal(5000), status: 'Completed',
+            glAccountId: 2, bankAccountName: 'MCASH - Main Cashier Cash A/C',
+            glAccount: { id: 2, code: 'MCASH', name: 'Main Cashier Cash A/C' },
+            items: [{ sourceTable: 'main_cashier_payment', sourcePaymentId: 40, settleAmount: new Prisma.Decimal(5000) }],
+          },
+        ]),
+      },
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    const rep = await service.getSettlementControlReport(outletCashier, { toDate: '2026-12-29', companyId: 1 });
+    expect(rep.reconciliation).toEqual({
+      totalCollection: 265410,
+      totalCashSalesBankTransfer: 185000,
+      balanceToTransfer: 80410,
+      cashInHand: {
+        assistantCashier: 55410,
+        mainCashier: 5000,
+        assistantReimbIn: 5410,
+        mainReimbIn: 5000,
+        total: 60410,
+      },
+      bankClearingAccounts: [
+        {
+          key: 'HOF-COM-BANK-898989',
+          label: 'HOF-COM-BANK-898989',
+          glCode: 'HOF-COM-BANK-898989',
+          settlementsIn: 125000,
+          reimbursementsIn: 80000,
+          bankDepositsOut: 185000,
+          balance: 20000,
+        },
+      ],
+      bankClearingTotal: 20000,
+      payoutReimbursementPending: 0,
+      cashInTransit: 0,
+      receiptVariance: 0,
+      reconciledTotal: 80410,
+      difference: 0,
+      isBalanced: true,
+    });
+    expect(rep.summary.isBalanced).toBe(true);
+    expect(rep.summary.controlBalance).toBe(0);
+    expect(rep.pendingReimbursements).toHaveLength(0);
+  });
+
+  it('rejects Outlet Cash Sales Bank Settlement when transfer exceeds From Bank available GL balance', async () => {
+    const mvr = { id: 1, code: 'MVR', symbol: 'Rf' };
+    const createdDeposit = {
+      id: 90,
+      docNo: 'BD-2026-0090',
+      docDate: new Date('2026-12-29T00:00:00Z'),
+      depositDate: new Date('2026-12-29T00:00:00Z'),
+      fromDate: new Date('2026-12-29T00:00:00Z'),
+      toDate: new Date('2026-12-29T00:00:00Z'),
+      companyId: 1,
+      company: { name: 'Head Office' },
+      branchId: 1,
+      branch: { name: 'Main Branch' },
+      outletId: 1,
+      outlet: { name: 'HOF' },
+      depositBankRefNo: 'REF-BAL-01',
+      currency: mvr,
+      fromBankAccountId: 10,
+      fromBankAccountName: 'HOF-COM-BANK-898989',
+      bankAccountId: 11,
+      depositAccountName: 'BFM-CH-Bank-797979',
+      processFlowDecision: 'bank',
+      totalCollectionAmount: new Prisma.Decimal(265410),
+      settledAmount: new Prisma.Decimal(80000),
+      balance: new Prisma.Decimal(185410),
+      status: 'Completed Deposit',
+      collectionItems: [],
+    };
+    const txMock = {
+      outletBankDepositItem: {
+        findMany: jest.fn().mockResolvedValue([]),
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      outletBankDeposit: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue(createdDeposit),
+      },
+      cashDeposit: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      bankReconciliation: {
+        create: jest.fn().mockResolvedValue({ id: 1 }),
+      },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      currency: { findUnique: jest.fn().mockResolvedValue(mvr) },
+      cashDeposit: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 10,
+            docNo: 'CCD-2026-0001',
+            collectionDate: new Date('2026-12-29T00:00:00Z'),
+            totalBaseAmount: new Prisma.Decimal(265410),
+            status: 'Approved',
+          },
+        ]),
+      },
+      bankAccount: {
+        findUnique: jest.fn().mockImplementation(({ where }: { where: { id: number } }) =>
+          where.id === 10
+            ? Promise.resolve({
+                id: 10,
+                name: 'HOF-COM-BANK-898989',
+                glAccountId: 19,
+                glAccount: { id: 19, code: 'HOF-COM-BANK-898989', name: 'HOF-COM-BANK-898989' },
+              })
+            : Promise.resolve({
+                id: 11,
+                name: 'BFM-CH-Bank-797979',
+                glAccountId: 20,
+                glAccount: { id: 20, code: 'BFM-CH-BANK-797979', name: 'BFM-CH-Bank-797979' },
+              }),
+        ),
+      },
+      outletBankDeposit: {
+        findMany: jest.fn().mockResolvedValue([createdDeposit]),
+      },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) => cb(txMock)),
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue(mvr),
+      convertToBase: jest.fn(async (amt: number) => ({ rate: new Decimal(1), baseAmount: new Decimal(amt) })),
+    } as unknown as ExchangeRateResolverService;
+    const glAccounting = {
+      resolveGlAccount: jest.fn().mockResolvedValue({
+        id: 19,
+        code: 'HOF-COM-BANK-898989',
+        name: 'HOF-COM-BANK-898989',
+      }),
+      getAccountBalance: jest.fn().mockResolvedValue({
+        glAccountId: 19,
+        netBalance: 80000,
+        netBalanceBase: 80000,
+      }),
+      postJournalEntry: jest.fn().mockResolvedValue({ id: 1, lines: [] }),
+    } as unknown as GlAccountingService;
+
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('BD-2026-0090') } as unknown as NumberSeriesGeneratorService,
+      undefined,
+      glAccounting,
+    );
+
+    await expect(
+      service.createBankDeposit(outletCashier, {
+        docDate: '2026-12-29',
+        companyId: 1,
+        branchId: 1,
+        outletId: 1,
+        depositBankRefNo: 'REF-OVER',
+        fromBankAccountId: 10,
+        bankAccountId: 11,
+        processFlowDecision: 'bank',
+        items: [{ cashDepositId: 10, settledAmount: 185000 }],
+      }),
+    ).rejects.toThrow(/exceeds available balance/i);
+    expect(txMock.outletBankDeposit.create).not.toHaveBeenCalled();
+
+    const okRes = await service.createBankDeposit(outletCashier, {
+      docDate: '2026-12-29',
+      companyId: 1,
+      branchId: 1,
+      outletId: 1,
+      depositBankRefNo: 'REF-OK',
+      fromBankAccountId: 10,
+      bankAccountId: 11,
+      processFlowDecision: 'bank',
+      items: [{ cashDepositId: 10, settledAmount: 80000 }],
+    });
+    expect(okRes?.docNo).toBe('BD-2026-0090');
+    expect(txMock.outletBankDeposit.create).toHaveBeenCalledTimes(1);
   });
 
   it('rejects non-reimbursement GL account and posts debit to selected reimbursement GL account', async () => {
@@ -1714,6 +2015,194 @@ describe('CashDepositService', () => {
         ]),
       }),
     );
+  });
+
+  it('persists To Company, Reference No., and Reference Date on Payout Reimbursement and rejects invalid To Company', async () => {
+    const mvr = { id: 1, code: 'MVR', symbol: 'Rf' };
+    const cpRow = {
+      id: 951, docNo: 'PV-HDR-01', paymentVoucherNo: 'PV-HDR-01',
+      docDate: new Date('2026-12-30T00:00:00Z'), paymentDate: new Date('2026-12-30T00:00:00Z'),
+      companyId: 1, branchId: 1, outletId: 1, toOutletId: 1, cashierId: 1,
+      cashierName: 'Asst', requesterName: 'Asst', floatAccountId: null, floatAccountName: 'Asst Cash',
+      vendorName: 'V1', departmentName: 'HO', cashAdvanceType: 'Gen Purchase',
+      approvalStatus: 'Approved', isReimbursed: false, reimbursedAmount: new Prisma.Decimal(0),
+      amount: new Prisma.Decimal(500), baseAmount: new Prisma.Decimal(500), currency: mvr,
+    };
+    const companyFindUnique = jest.fn();
+    const createReimbMock = jest.fn().mockResolvedValue({ id: 801, docNo: 'PRB-HDR-01', docDate: new Date('2026-12-30T00:00:00Z') });
+    const txMock = {
+      company: { findUnique: companyFindUnique },
+      glAccount: { findUnique: jest.fn().mockResolvedValue({ id: 6, code: '1030', name: 'Clearing', isActive: true, isHeader: false, isReimbursementAccount: true }) },
+      cashierPayment: { findUnique: jest.fn().mockResolvedValue(cpRow), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      cashierPayoutReimbursementItem: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      cashierPayoutReimbursement: { findUnique: jest.fn().mockResolvedValue(null), create: createReimbMock },
+      outlet: { findUnique: jest.fn().mockResolvedValue({ id: 1, glAccountId: null }) },
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 1, glAccountId: null }) },
+    };
+    const prisma = {
+      ...makeScopeMocks(),
+      outlet: { ...makeScopeMocks().outlet, findFirst: jest.fn().mockResolvedValue({ id: 1, branchId: 1 }) },
+      cashierPayoutReimbursement: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 801, docNo: 'PRB-HDR-01',
+            docDate: new Date('2026-12-30T00:00:00Z'),
+            fromDate: new Date('2026-12-01T00:00:00Z'),
+            toDate: new Date('2026-12-31T00:00:00Z'),
+            companyId: 1, company: { name: 'Head Office' },
+            toCompanyId: 2, toCompany: { name: 'Airport Branch Co' },
+            branchId: 1, branch: { name: 'Main Branch' },
+            referenceNo: 'REF-PRB-77',
+            referenceDate: new Date('2026-12-28T00:00:00Z'),
+            bankAccountId: null, glAccountId: 6,
+            glAccount: { code: '1030', name: 'Clearing' },
+            bankAccountName: '1030 - Clearing',
+            baseCurrencyCode: 'MVR',
+            totalAmount: new Prisma.Decimal(500),
+            totalSettledAmount: new Prisma.Decimal(500),
+            status: 'Completed', isReconciled: false, remark: '', items: [],
+          },
+        ]),
+      },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf' }),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('PRB-HDR-01') } as unknown as NumberSeriesGeneratorService,
+      undefined,
+      { postJournalEntry: jest.fn().mockResolvedValue({ id: 1 }) } as unknown as GlAccountingService,
+    );
+
+    companyFindUnique.mockResolvedValueOnce(null);
+    await expect(
+      service.createPayoutReimbursement(outletCashier, {
+        docDate: '2026-12-30', fromDate: '2026-12-01', toDate: '2026-12-31',
+        companyId: 1, toCompanyId: 999, branchId: 1,
+        referenceNo: 'REF-PRB-77', referenceDate: '2026-12-28',
+        glAccountId: 6,
+        items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 951, settleAmount: 500 }],
+      }),
+    ).rejects.toThrow(/To Company #999 not found/i);
+
+    companyFindUnique.mockResolvedValueOnce({ id: 2, name: 'Airport Branch Co' });
+    const res = await service.createPayoutReimbursement(outletCashier, {
+      docDate: '2026-12-30', fromDate: '2026-12-01', toDate: '2026-12-31',
+      companyId: 1, toCompanyId: 2, branchId: 1,
+      referenceNo: '  REF-PRB-77  ', referenceDate: '2026-12-28',
+      glAccountId: 6,
+      items: [{ sourceTable: 'cashier_payment', sourcePaymentId: 951, settleAmount: 500 }],
+    });
+    expect(createReimbMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          toCompanyId: 2,
+          referenceNo: 'REF-PRB-77',
+          referenceDate: new Date('2026-12-28T00:00:00.000Z'),
+        }),
+      }),
+    );
+    expect(res).toMatchObject({
+      toCompanyId: 2,
+      toCompany: 'Airport Branch Co',
+      referenceNo: 'REF-PRB-77',
+      referenceDate: '2026-12-28',
+    });
+  });
+
+  it('debits the selected Main Bank GL Account (or BANK_MAIN_ACCOUNT fallback) in saveMainCashierSettlement', async () => {
+    const mvr = { id: 1, code: 'MVR', symbol: 'Rf' };
+    const postJournalEntry = jest.fn().mockResolvedValue({ id: 1 });
+    const createdRow = {
+      id: 700, docNo: 'MSET-GL-01', docDate: new Date('2026-12-30T00:00:00Z'),
+      fromDate: new Date('2026-12-30T00:00:00Z'), toDate: new Date('2026-12-30T00:00:00Z'),
+      companyId: 1, branchId: 1, outletId: 1,
+      fromCashierId: 4, fromCashierName: 'Main Cashier',
+      toBankAccountId: 1, toBankName: 'HOF-COM-BANK-898989',
+      primaryCurrencyCode: 'MVR', baseCurrencyCode: 'MVR',
+      totalTransferBase: new Prisma.Decimal(125000),
+      status: 'Submitted', isReconciled: false, remark: '',
+      company: { name: 'Head Office' }, branch: { name: 'Main' }, outlet: { name: 'HOF' },
+      lines: [],
+    };
+    const txMock = {
+      mainCashierSettlement: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue(createdRow),
+      },
+      mainCashierSettlementLine: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 4, glAccountId: null }) },
+    };
+    const bankFindUnique = jest.fn().mockResolvedValue({
+      id: 1, name: 'HOF-COM-BANK-898989', glAccountId: 19,
+    });
+    const prisma = {
+      ...makeScopeMocks(),
+      currency: { findUnique: jest.fn().mockResolvedValue(mvr) },
+      bankAccount: { findUnique: bankFindUnique, findFirst: jest.fn().mockResolvedValue(null) },
+      mainCashierSettlement: { findMany: jest.fn().mockResolvedValue([createdRow]) },
+      $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue(mvr),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      { allocateNextNumber: jest.fn().mockResolvedValue('MSET-GL-01') } as unknown as NumberSeriesGeneratorService,
+      undefined,
+      { postJournalEntry } as unknown as GlAccountingService,
+    );
+
+    await service.saveMainCashierSettlement(outletCashier, {
+      docDate: '2026-12-30', fromDate: '2026-12-30', toDate: '2026-12-30',
+      companyId: 1, branchId: 1, outletId: 1,
+      fromCashierId: 4, fromCashier: 'Main Cashier',
+      toBankAccountId: 1, toBank: 'HOF-COM-BANK-898989',
+      rows: [{ currency: 'MVR', openingBalance: 0, collection: 150000, cashOut: 0, transferAmount: 125000 }],
+    });
+
+    expect(postJournalEntry).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lines: expect.arrayContaining([
+          expect.objectContaining({
+            glAccountId: 19,
+            mappingKey: 'BANK_MAIN_ACCOUNT',
+            bankAccountId: 1,
+            debitAmount: new Decimal(125000),
+          }),
+          expect.objectContaining({
+            mappingKey: 'MAIN_CASHIER_CASH',
+            creditAmount: new Decimal(125000),
+          }),
+        ]),
+      }),
+    );
+
+    // Fallback when bank has no linked glAccountId uses BANK_MAIN_ACCOUNT (never DEPOSIT_CONTROL_CLEARING)
+    postJournalEntry.mockClear();
+    bankFindUnique.mockResolvedValueOnce({ id: 2, name: 'Unlinked Bank', glAccountId: null });
+    await service.saveMainCashierSettlement(outletCashier, {
+      docDate: '2026-12-30', fromDate: '2026-12-30', toDate: '2026-12-30',
+      companyId: 1, branchId: 1, outletId: 1,
+      fromCashierId: 4, fromCashier: 'Main Cashier',
+      toBankAccountId: 2, toBank: 'Unlinked Bank',
+      rows: [{ currency: 'MVR', openingBalance: 0, collection: 50000, cashOut: 0, transferAmount: 25000 }],
+    });
+    expect(postJournalEntry.mock.calls[0][0].lines[0]).toMatchObject({
+      glAccountId: undefined,
+      mappingKey: 'BANK_MAIN_ACCOUNT',
+      bankAccountId: 2,
+    });
   });
 
   it('computes cashier-specific Balance in Hand and Collector Current Balance when cashierId or cashierName is provided', async () => {

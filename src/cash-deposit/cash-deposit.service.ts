@@ -1102,6 +1102,7 @@ export class CashDepositService {
     }
 
     const createdId = await this.prisma.$transaction(async (tx) => {
+
       const docNo =
         typeof this.numberSeries.resolveDocumentNumber === 'function'
           ? await this.numberSeries.resolveDocumentNumber('FRM-CCD-COLLECT', {
@@ -2213,6 +2214,7 @@ export class CashDepositService {
         }
         balanceAfter = liveAvailableInCurrency ?? toDecimal(floatAcc?.currentBalance ?? 0);
       }
+
 
       const docNo =
         typeof this.numberSeries.resolveDocumentNumber === 'function'
@@ -3781,6 +3783,7 @@ export class CashDepositService {
     }
 
     const createdId = await this.prisma.$transaction(async (tx) => {
+
       const docNo =
         typeof this.numberSeries.resolveDocumentNumber === 'function'
           ? await this.numberSeries.resolveDocumentNumber('FRM-CCD-SETTLE', {
@@ -4183,6 +4186,7 @@ export class CashDepositService {
           );
         }
       }
+
 
       const docNo =
         typeof this.numberSeries.resolveDocumentNumber === 'function'
@@ -4946,6 +4950,7 @@ export class CashDepositService {
         return updated.id;
       }
 
+
       const docNo =
         typeof this.numberSeries.resolveDocumentNumber === 'function'
           ? await this.numberSeries.resolveDocumentNumber('FRM-MAIN-PAY', {
@@ -5309,6 +5314,28 @@ export class CashDepositService {
       resolvedFromCashierId = emp?.id ?? user.employeeId ?? null;
     }
 
+    let resolvedToBank: { id: number; name: string; glAccountId: number | null } | null = null;
+    if (dto.toBankAccountId && typeof this.prisma.bankAccount?.findUnique === 'function') {
+      resolvedToBank = await this.prisma.bankAccount.findUnique({
+        where: { id: dto.toBankAccountId },
+        select: { id: true, name: true, glAccountId: true },
+      });
+    } else if (dto.toBank?.trim() && typeof this.prisma.bankAccount?.findFirst === 'function') {
+      resolvedToBank = await this.prisma.bankAccount.findFirst({
+        where: {
+          OR: [
+            { name: { equals: dto.toBank.trim(), mode: 'insensitive' } },
+            { accountNo: { equals: dto.toBank.trim(), mode: 'insensitive' } },
+          ],
+          isActive: true,
+        },
+        select: { id: true, name: true, glAccountId: true },
+      });
+    }
+    const resolvedToBankAccountId = resolvedToBank?.id ?? dto.toBankAccountId ?? null;
+    const resolvedToBankName = resolvedToBank?.name || dto.toBank;
+    const resolvedToBankGlId = resolvedToBank?.glAccountId ?? null;
+
     const savedId = await this.prisma.$transaction(async (tx) => {
       let settlementId = editId;
       let docNo = dto.docNo || '';
@@ -5339,8 +5366,8 @@ export class CashDepositService {
             outletId: scope.outletId,
             fromCashierId: resolvedFromCashierId ?? oldMainSet.fromCashierId,
             fromCashierName: dto.fromCashier,
-            toBankAccountId: dto.toBankAccountId || null,
-            toBankName: dto.toBank,
+            toBankAccountId: resolvedToBankAccountId,
+            toBankName: resolvedToBankName,
             primaryCurrencyCode: dto.currency || dto.rows[0].currency,
             baseCurrencyCode: baseInfo.code,
             totalTransferBase: toPrismaDecimal(totalTransferBase),
@@ -5404,8 +5431,8 @@ export class CashDepositService {
             outletId: scope.outletId,
             fromCashierId: resolvedFromCashierId,
             fromCashierName: dto.fromCashier,
-            toBankAccountId: dto.toBankAccountId || null,
-            toBankName: dto.toBank,
+            toBankAccountId: resolvedToBankAccountId,
+            toBankName: resolvedToBankName,
             primaryCurrencyCode: dto.currency || dto.rows[0].currency,
             baseCurrencyCode: baseInfo.code,
             totalTransferBase: toPrismaDecimal(totalTransferBase),
@@ -5478,7 +5505,7 @@ export class CashDepositService {
         }
       }
 
-      // Standard Accounting Double-Entry GL Posting: Dr Deposit Control Clearing (1030) / Cr Main Cashier GL (Employee GL -> MCASH)
+      // Standard Accounting Double-Entry GL Posting: Dr Main Bank Account GL (selected To Bank GL -> BANK_MAIN_ACCOUNT) / Cr Main Cashier GL (Employee GL -> MCASH)
       // ONLY hit Journal / General Ledger once Approved (never while Draft or Pending Approval)
       if (!isDraft && isMainSettlementApproved && this.glAccounting) {
         const fromMainCashierGlId = await this.resolveEmployeeGlAccountId(tx, resolvedFromCashierId);
@@ -5486,13 +5513,14 @@ export class CashDepositService {
           .filter((l) => l.transfer.gt(0))
           .flatMap((l) => [
             {
-              mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+              glAccountId: resolvedToBankGlId ?? undefined,
+              mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
               currencyCode: l.currencyCode,
               exRate: l.rate,
               debitAmount: l.transfer,
               cashierId: resolvedFromCashierId,
-              bankAccountId: dto.toBankAccountId ?? null,
-              description: `Main Cashier Bank Deposit Clearing (${docNo} -> ${dto.toBank})`,
+              bankAccountId: resolvedToBankAccountId,
+              description: `Main Cashier Transfer to Bank (${docNo} -> ${resolvedToBankName})`,
             },
             {
               glAccountId: fromMainCashierGlId ?? undefined,
@@ -5513,7 +5541,7 @@ export class CashDepositService {
             sourceEntityType: 'main_cashier_settlement',
             sourceEntityId: settlementId!,
             sourceDocNo: docNo,
-            memo: `Main Cashier Settlement ${docNo} (${dto.fromCashier} -> ${dto.toBank})`,
+            memo: `Main Cashier Settlement ${docNo} (${dto.fromCashier} -> ${resolvedToBankName})`,
             userId: user.id,
             enforceCashGlBalance: true,
             checkCashGlAcrossCompanies: true,
@@ -6023,6 +6051,39 @@ export class CashDepositService {
             );
           }
           remainingByDepositId.set(d.id, txRem);
+        }
+      }
+
+      if (
+        !isDraft &&
+        isBank &&
+        this.glAccounting &&
+        typeof this.glAccounting.resolveGlAccount === 'function' &&
+        typeof this.glAccounting.getAccountBalance === 'function'
+      ) {
+        const sourceAcct = await this.glAccounting.resolveGlAccount(
+          {
+            companyId: scope.companyId,
+            explicitGlAccountId: resolvedFromBank?.glAccountId ?? null,
+            mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+          },
+          tx,
+        );
+        const bal = await this.glAccounting.getAccountBalance(
+          {
+            glAccountId: sourceAcct.id,
+            companyId: scope.companyId,
+          },
+          tx,
+        );
+        const baseInfo = await this.fxResolver.getSystemBaseCurrency();
+        const conv = await this.fxResolver.convertToBase(toNumber(totalAmount), cur.code);
+        const requestedBase = roundMoney(toDecimal(conv.baseAmount));
+        const availableBase = roundMoney(toDecimal(bal.netBalanceBase ?? 0));
+        if (requestedBase.gt(availableBase.plus(0.009))) {
+          throw new BadRequestException(
+            `Transfer amount (${baseInfo.code} ${toNumber(requestedBase).toFixed(2)}) exceeds available balance in "${sourceAcct.code} - ${sourceAcct.name}" (${baseInfo.code} ${toNumber(availableBase).toFixed(2)}).`,
+          );
         }
       }
 
@@ -6760,6 +6821,7 @@ export class CashDepositService {
     if (query?.search) {
       where.OR = [
         { docNo: { contains: query.search, mode: 'insensitive' } },
+        { referenceNo: { contains: query.search, mode: 'insensitive' } },
         { bankAccountName: { contains: query.search, mode: 'insensitive' } },
         { remark: { contains: query.search, mode: 'insensitive' } },
       ];
@@ -6767,7 +6829,7 @@ export class CashDepositService {
 
     const rows = await this.prisma.cashierPayoutReimbursement.findMany({
       where,
-      include: { company: true, branch: true, glAccount: true, items: true },
+      include: { company: true, toCompany: true, branch: true, glAccount: true, items: true },
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
@@ -6787,8 +6849,12 @@ export class CashDepositService {
         toDate: formatIsoDate(r.toDate),
         companyId: r.companyId,
         company: r.company.name,
+        toCompanyId: r.toCompanyId ?? null,
+        toCompany: r.toCompany?.name || null,
         branchId: r.branchId,
         branch: r.branch.name,
+        referenceNo: r.referenceNo || '',
+        referenceDate: r.referenceDate ? formatIsoDate(r.referenceDate) : null,
         bankAccountId: r.bankAccountId,
         glAccountId: r.glAccountId ?? null,
         glAccountCode: r.glAccount?.code || null,
@@ -7115,6 +7181,7 @@ export class CashDepositService {
         }
       }
 
+
       const docNo =
         typeof this.numberSeries.resolveDocumentNumber === 'function'
           ? await this.numberSeries.resolveDocumentNumber('FRM-PAY-REIMB', {
@@ -7155,6 +7222,17 @@ export class CashDepositService {
           ? `${selectedGlAccount.code} - ${selectedGlAccount.name}`
           : dto.bankAccountName?.trim() || 'Deposit Control Clearing A/C';
 
+      let resolvedToCompanyId: number | null = dto.toCompanyId ?? null;
+      if (dto.toCompanyId && typeof tx.company?.findUnique === 'function') {
+        const toComp = await tx.company.findUnique({ where: { id: dto.toCompanyId } });
+        if (!toComp) {
+          throw new BadRequestException(`To Company #${dto.toCompanyId} not found.`);
+        }
+        resolvedToCompanyId = toComp.id;
+      }
+      const trimmedRefNo = dto.referenceNo?.trim() || null;
+      const parsedRefDate = dto.referenceDate?.trim() ? parseDateOnly(dto.referenceDate.trim()) : null;
+
       const reimb = await tx.cashierPayoutReimbursement.create({
         data: {
           docNo,
@@ -7162,7 +7240,10 @@ export class CashDepositService {
           fromDate: parseDateOnly(dto.fromDate),
           toDate: parseDateOnly(dto.toDate),
           companyId: scope.companyId,
+          toCompanyId: resolvedToCompanyId,
           branchId: scope.branchId,
+          referenceNo: trimmedRefNo,
+          referenceDate: parsedRefDate,
           bankAccountId: dto.bankAccountId || null,
           glAccountId: selectedGlAccount?.id ?? dto.glAccountId ?? null,
           bankAccountName: resolvedAccountName,
@@ -8923,6 +9004,35 @@ export class CashDepositService {
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
     const baseCodeUpper = String(baseInfo.code || '').toUpperCase();
 
+    // Resolve Assistant / Main Cashier Cash GL IDs from Account Determination
+    const assistantCashGlIds = new Set<number>();
+    const mainCashGlIds = new Set<number>();
+    if (typeof this.prisma.glAccountMapping?.findMany === 'function') {
+      const cashMappings = await this.prisma.glAccountMapping.findMany({
+        where: {
+          isActive: true,
+          mappingKey: { in: ['ASSISTANT_CASHIER_CASH', 'MAIN_CASHIER_CASH'] },
+          ...(query?.companyId
+            ? { OR: [{ companyId: null }, { companyId: query.companyId }] }
+            : {}),
+        },
+        select: { mappingKey: true, companyId: true, glAccountId: true },
+      });
+      const pickCashGl = (key: string, target: Set<number>) => {
+        const companyOverrides = query?.companyId
+          ? cashMappings.filter((m) => m.mappingKey === key && m.companyId === query.companyId)
+          : [];
+        const chosen = companyOverrides.length > 0
+          ? companyOverrides
+          : cashMappings.filter((m) => m.mappingKey === key);
+        for (const m of chosen) {
+          if (m.glAccountId) target.add(m.glAccountId);
+        }
+      };
+      pickCashGl('ASSISTANT_CASHIER_CASH', assistantCashGlIds);
+      pickCashGl('MAIN_CASHIER_CASH', mainCashGlIds);
+    }
+
     const cdWhere: Prisma.CashDepositWhereInput = {
       collectionDate: { lte: asOfDate },
       status: { notIn: excludedStatuses },
@@ -9001,16 +9111,21 @@ export class CashDepositService {
       }),
       this.prisma.mainCashierSettlement.findMany({
         where: mcsWhere,
+        include: { toBankAccount: { include: { glAccount: true } } },
         orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
       }),
       this.prisma.outletBankDeposit.findMany({
         where: obdWhere,
-        include: { currency: true, collectionItems: true },
+        include: {
+          currency: true,
+          collectionItems: true,
+          fromBankAccount: { include: { glAccount: true } },
+        },
         orderBy: [{ depositDate: 'desc' }, { id: 'desc' }],
       }),
       this.prisma.cashierPayoutReimbursement.findMany({
         where: prWhere,
-        include: { items: true },
+        include: { items: true, glAccount: true },
         orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
       }),
     ]);
@@ -9025,13 +9140,53 @@ export class CashDepositService {
       return roundMoney(conv.baseAmount);
     };
 
-    // 1. Pending Bank Settlement as of toDate
+    // 1. Pending Bank Settlement as of toDate & track Deposit Control outflows per bank/clearing account
+    const bankClearingMap = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        glCode: string | null;
+        settlementsIn: Decimal;
+        reimbursementsIn: Decimal;
+        bankDepositsOut: Decimal;
+      }
+    >();
+    const touchBankClearing = (rawLabel?: string | null, glCode?: string | null) => {
+      const cleanCode = glCode ? String(glCode).trim() : null;
+      const cleanLabel = String(rawLabel || cleanCode || 'Deposit Control Clearing').trim();
+      const key = (cleanCode || cleanLabel).toUpperCase();
+      if (!bankClearingMap.has(key)) {
+        bankClearingMap.set(key, {
+          key,
+          label: cleanLabel,
+          glCode: cleanCode,
+          settlementsIn: new Decimal(0),
+          reimbursementsIn: new Decimal(0),
+          bankDepositsOut: new Decimal(0),
+        });
+      }
+      const entry = bankClearingMap.get(key)!;
+      if (!entry.glCode && cleanCode) entry.glCode = cleanCode;
+      return entry;
+    };
+
     const settledByDepositId = new Map<number, Decimal>();
     let totalBankDepositsBase = new Decimal(0);
     for (const bd of bankDeposits) {
       const bdCur = bd.currency?.code || baseCodeUpper;
       const bdTotalDec = toDecimal(bd.settledAmount || bd.totalCollectionAmount || 0);
-      totalBankDepositsBase = totalBankDepositsBase.plus(await toBase(bdTotalDec, bdCur));
+      const bdBase = await toBase(bdTotalDec, bdCur);
+      totalBankDepositsBase = totalBankDepositsBase.plus(bdBase);
+      const bdFromGl = bd.fromBankAccount?.glAccount?.code || null;
+      const bdFromLabel =
+        bd.fromBankAccount?.name ||
+        bd.fromBankAccountName ||
+        bdFromGl ||
+        bd.fromBankAccount?.accountNo ||
+        'Deposit Control Clearing';
+      const clearingEntry = touchBankClearing(bdFromLabel, bdFromGl);
+      clearingEntry.bankDepositsOut = clearingEntry.bankDepositsOut.plus(bdBase);
       for (const item of bd.collectionItems || []) {
         if (!item.cashDepositId) continue;
         const itemBase = await toBase(toDecimal(item.settledAmount || 0), bdCur);
@@ -9167,6 +9322,57 @@ export class CashDepositService {
       });
     }
 
+    // Classify payout reimbursements by target GL account:
+    //   - ASSISTANT_CASHIER_CASH (e.g. ASAC) -> replenishes Assistant Cashier On-Hand
+    //   - MAIN_CASHIER_CASH (e.g. MCASH)     -> replenishes Main Cashier On-Hand
+    //   - Any Bank / Clearing GL             -> Bank / Clearing Accounts section
+    const reimbSumByKey = new Map<string, Decimal>();
+    let totalPayoutReimbBase = new Decimal(0);
+    let assistantReimbInTotal = new Decimal(0);
+    let mainReimbInTotal = new Decimal(0);
+    let bankClearingReimbInTotal = new Decimal(0);
+    const assistantReimbDocs: Array<typeof payoutReimbs[number]> = [];
+    const mainReimbDocs: Array<typeof payoutReimbs[number]> = [];
+
+    for (const pr of payoutReimbs) {
+      const prAmt = roundMoney(toDecimal(pr.totalSettledAmount || 0));
+      totalPayoutReimbBase = totalPayoutReimbBase.plus(prAmt);
+      for (const item of pr.items || []) {
+        const k = `${item.sourceTable}:${item.sourcePaymentId}`;
+        const prev = reimbSumByKey.get(k) || new Decimal(0);
+        reimbSumByKey.set(k, prev.plus(toDecimal(item.settleAmount || 0)));
+      }
+      const targetGlId = pr.glAccountId ?? pr.glAccount?.id ?? null;
+      if (targetGlId && assistantCashGlIds.has(targetGlId)) {
+        assistantReimbInTotal = assistantReimbInTotal.plus(prAmt);
+        assistantReimbDocs.push(pr);
+      } else if (targetGlId && mainCashGlIds.has(targetGlId)) {
+        mainReimbInTotal = mainReimbInTotal.plus(prAmt);
+        mainReimbDocs.push(pr);
+      } else {
+        bankClearingReimbInTotal = bankClearingReimbInTotal.plus(prAmt);
+        const glCode = pr.glAccount?.code || null;
+        const label = glCode || pr.glAccount?.name || pr.bankAccountName || 'Deposit Control Clearing';
+        const entry = touchBankClearing(label, glCode);
+        entry.reimbursementsIn = entry.reimbursementsIn.plus(prAmt);
+      }
+    }
+
+    // Add Assistant Cashier Reimbursement IN movements
+    for (const pr of assistantReimbDocs) {
+      const amt = roundMoney(toDecimal(pr.totalSettledAmount || 0));
+      assistantMovements.push({
+        date: formatIsoDate(pr.docDate),
+        docType: 'Payout Reimbursement',
+        docNo: pr.docNo,
+        cashierName: pr.glAccount?.name || pr.bankAccountName || 'Assistant Cashier Cash',
+        direction: 'IN',
+        amountBase: toNumber(amt),
+        status: pr.status,
+        description: `Reimbursed to ${pr.glAccount?.code || pr.bankAccountName || 'Assistant Cash GL'}`,
+      });
+    }
+
     const assistantCashierSummary = Array.from(asstByCashier.values()).map((a) => ({
       cashierId: a.cashierId,
       cashierName: a.cashierName,
@@ -9176,7 +9382,10 @@ export class CashDepositService {
       onHandBalance: toNumber(roundMoney(a.collectionsIn.minus(a.paymentsOut).minus(a.settlementsOut))),
     }));
     const assistantCashierOnHandTotal = roundMoney(
-      totalCollectionsBase.minus(totalAsstPaymentsBase).minus(totalAsstSettlementsBase),
+      totalCollectionsBase
+        .minus(totalAsstPaymentsBase)
+        .minus(totalAsstSettlementsBase)
+        .plus(assistantReimbInTotal),
     );
     assistantMovements.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
 
@@ -9255,6 +9464,15 @@ export class CashDepositService {
       totalMainSettlementsBase = totalMainSettlementsBase.plus(amt);
       const cName = s.fromCashierName || 'Main Cashier';
       touchMain(s.fromCashierId ?? null, cName).settlementsOut = touchMain(s.fromCashierId ?? null, cName).settlementsOut.plus(amt);
+      const bankGlCode = s.toBankAccount?.glAccount?.code || null;
+      const bankLabel =
+        s.toBankAccount?.name ||
+        s.toBankName ||
+        bankGlCode ||
+        s.toBankAccount?.accountNo ||
+        'Deposit Control Clearing';
+      const clearingEntry = touchBankClearing(bankLabel, bankGlCode);
+      clearingEntry.settlementsIn = clearingEntry.settlementsIn.plus(amt);
       mainMovements.push({
         date: formatIsoDate(s.docDate),
         docType: 'Main Cashier Settlement',
@@ -9263,7 +9481,22 @@ export class CashDepositService {
         direction: 'OUT',
         amountBase: toNumber(amt),
         status: s.status,
-        description: `Deposit to ${s.toBankName || 'Bank'}`,
+        description: `Deposit to ${bankLabel}`,
+      });
+    }
+
+    // Add Main Cashier Reimbursement IN movements
+    for (const pr of mainReimbDocs) {
+      const amt = roundMoney(toDecimal(pr.totalSettledAmount || 0));
+      mainMovements.push({
+        date: formatIsoDate(pr.docDate),
+        docType: 'Payout Reimbursement',
+        docNo: pr.docNo,
+        cashierName: pr.glAccount?.name || pr.bankAccountName || 'Main Cashier Cash',
+        direction: 'IN',
+        amountBase: toNumber(amt),
+        status: pr.status,
+        description: `Reimbursed to ${pr.glAccount?.code || pr.bankAccountName || 'Main Cash GL'}`,
       });
     }
 
@@ -9276,21 +9509,14 @@ export class CashDepositService {
       onHandBalance: toNumber(roundMoney(m.collectionsIn.minus(m.paymentsOut).minus(m.settlementsOut))),
     }));
     const mainCashierOnHandTotal = roundMoney(
-      totalMainReceiptsBase.minus(totalMainPaymentsBase).minus(totalMainSettlementsBase),
+      totalMainReceiptsBase
+        .minus(totalMainPaymentsBase)
+        .minus(totalMainSettlementsBase)
+        .plus(mainReimbInTotal),
     );
     mainMovements.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
 
     // 4. Pending Payout Reimbursements as of toDate (supports partial reimbursements!)
-    const reimbSumByKey = new Map<string, Decimal>();
-    let totalPayoutReimbBase = new Decimal(0);
-    for (const pr of payoutReimbs) {
-      totalPayoutReimbBase = totalPayoutReimbBase.plus(toDecimal(pr.totalSettledAmount || 0));
-      for (const item of pr.items || []) {
-        const k = `${item.sourceTable}:${item.sourcePaymentId}`;
-        const prev = reimbSumByKey.get(k) || new Decimal(0);
-        reimbSumByKey.set(k, prev.plus(toDecimal(item.settleAmount || 0)));
-      }
-    }
 
     let pendingReimbursementTotal = new Decimal(0);
     const pendingReimbursementRows: Array<{
@@ -9349,31 +9575,79 @@ export class CashDepositService {
     for (const p of mainPayments) pushPendingReimb('main_cashier_payment', p);
     pendingReimbursementRows.sort((a, b) => String(b.paymentDate || '').localeCompare(String(a.paymentDate || '')));
 
-    // Exact Control Formula:
-    // Pending Bank Settlement - Assistant Cashier On-Hand - Main Cashier On-Hand - Pending Reimbursement = 0
+    // Exact Reconciliation Identity:
+    //   Total Collection - Total Cash Sales Bank Transfer = Balance Need to be Transferred
+    //   Cash In Hand (Asst + Main) + Bank/Clearing Balance + Pending Reimbursement + Cash in Transit - Receipt Variance = Balance Need to be Transferred
+    const balanceToTransfer = roundMoney(totalCollectionsBase.minus(totalBankDepositsBase));
+    const totalCashInHand = roundMoney(assistantCashierOnHandTotal.plus(mainCashierOnHandTotal));
+    const bankClearingAccounts = Array.from(bankClearingMap.values())
+      .map((entry) => ({
+        key: entry.key,
+        label: entry.label,
+        glCode: entry.glCode,
+        settlementsIn: toNumber(roundMoney(entry.settlementsIn)),
+        reimbursementsIn: toNumber(roundMoney(entry.reimbursementsIn)),
+        bankDepositsOut: toNumber(roundMoney(entry.bankDepositsOut)),
+        balance: toNumber(
+          roundMoney(entry.settlementsIn.plus(entry.reimbursementsIn).minus(entry.bankDepositsOut)),
+        ),
+      }))
+      .sort((a, b) => b.balance - a.balance);
+    const bankClearingTotal = roundMoney(
+      totalMainSettlementsBase.plus(bankClearingReimbInTotal).minus(totalBankDepositsBase),
+    );
+    const cashInTransit = roundMoney(totalAsstSettlementsBase.minus(totalMainReceiptsSettlementBase));
+    const receiptVariance = roundMoney(totalMainReceiptDiffBase);
+    const receiptVarianceAdjustment = roundMoney(receiptVariance.neg());
+    const reconciledTotal = roundMoney(
+      totalCashInHand
+        .plus(bankClearingTotal)
+        .plus(pendingReimbursementTotal)
+        .plus(cashInTransit)
+        .plus(receiptVarianceAdjustment),
+    );
+    const reconciliationDiff = roundMoney(balanceToTransfer.minus(reconciledTotal));
     const formulaBalance = roundMoney(
       pendingSettlementTotal
         .minus(assistantCashierOnHandTotal)
         .minus(mainCashierOnHandTotal)
+        .minus(bankClearingTotal)
         .minus(pendingReimbursementTotal),
     );
-    const cashInTransit = roundMoney(totalAsstSettlementsBase.minus(totalMainReceiptsSettlementBase));
-    const receiptVariance = roundMoney(totalMainReceiptDiffBase);
-    const depositControlVariance = roundMoney(
-      totalMainSettlementsBase.plus(totalPayoutReimbBase).minus(totalBankDepositsBase),
-    );
+    const depositControlVariance = bankClearingTotal;
     const residualVariance = roundMoney(
-      formulaBalance.minus(cashInTransit).minus(depositControlVariance).plus(receiptVariance),
+      formulaBalance.minus(cashInTransit).plus(receiptVariance),
     );
 
     return {
       toDate: asOfDateStr,
       baseCurrency: baseInfo.code,
       includePending,
+      reconciliation: {
+        totalCollection: toNumber(roundMoney(totalCollectionsBase)),
+        totalCashSalesBankTransfer: toNumber(roundMoney(totalBankDepositsBase)),
+        balanceToTransfer: toNumber(balanceToTransfer),
+        cashInHand: {
+          assistantCashier: toNumber(assistantCashierOnHandTotal),
+          mainCashier: toNumber(mainCashierOnHandTotal),
+          assistantReimbIn: toNumber(roundMoney(assistantReimbInTotal)),
+          mainReimbIn: toNumber(roundMoney(mainReimbInTotal)),
+          total: toNumber(totalCashInHand),
+        },
+        bankClearingAccounts,
+        bankClearingTotal: toNumber(bankClearingTotal),
+        payoutReimbursementPending: toNumber(pendingReimbursementTotal),
+        cashInTransit: toNumber(cashInTransit),
+        receiptVariance: toNumber(receiptVarianceAdjustment),
+        reconciledTotal: toNumber(reconciledTotal),
+        difference: toNumber(reconciliationDiff),
+        isBalanced: reconciliationDiff.abs().lte(0.01),
+      },
       summary: {
         pendingSettlement: toNumber(pendingSettlementTotal),
         assistantCashierOnHand: toNumber(assistantCashierOnHandTotal),
         mainCashierOnHand: toNumber(mainCashierOnHandTotal),
+        bankClearingBalance: toNumber(bankClearingTotal),
         pendingReimbursement: toNumber(pendingReimbursementTotal),
         controlBalance: toNumber(formulaBalance),
         isBalanced: formulaBalance.abs().lte(0.01),
@@ -9388,10 +9662,13 @@ export class CashDepositService {
           bankDepositsBase: toNumber(roundMoney(totalBankDepositsBase)),
           assistantPaymentsBase: toNumber(roundMoney(totalAsstPaymentsBase)),
           assistantSettlementsBase: toNumber(roundMoney(totalAsstSettlementsBase)),
+          assistantReimbInBase: toNumber(roundMoney(assistantReimbInTotal)),
           mainReceiptsBase: toNumber(roundMoney(totalMainReceiptsBase)),
           mainPaymentsBase: toNumber(roundMoney(totalMainPaymentsBase)),
           mainSettlementsBase: toNumber(roundMoney(totalMainSettlementsBase)),
+          mainReimbInBase: toNumber(roundMoney(mainReimbInTotal)),
           payoutReimbursementsBase: toNumber(roundMoney(totalPayoutReimbBase)),
+          bankClearingReimbInBase: toNumber(roundMoney(bankClearingReimbInTotal)),
         },
       },
       pendingSettlements: pendingSettlementRows,

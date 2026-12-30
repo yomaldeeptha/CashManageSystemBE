@@ -593,7 +593,7 @@ export async function postApprovedMainCashReceiptGl(
 
 /**
  * 6. Main Cashier Settlement (`main_cashier_settlement`) — posts GL only when Approved.
- * Dr Deposit Control Clearing (1030) / Cr Main Cashier GL -> MCASH
+ * Dr Main Bank Account GL (selected To Bank GL -> BANK_MAIN_ACCOUNT) / Cr Main Cashier GL -> MCASH
  */
 export async function postApprovedMainCashierSettlementGl(
   tx: Prisma.TransactionClient,
@@ -610,9 +610,34 @@ export async function postApprovedMainCashierSettlementGl(
 
   const settlement = await tx.mainCashierSettlement.findUnique({
     where: { id: settlementId },
-    include: { lines: { include: { currency: true } } },
+    include: {
+      lines: { include: { currency: true } },
+      toBankAccount: true,
+    },
   });
   if (!settlement || !Array.isArray(settlement.lines) || settlement.lines.length === 0) return;
+
+  let toBankGlAccountId: number | null = settlement.toBankAccount?.glAccountId ?? null;
+  let toBankAccountId: number | null = settlement.toBankAccountId ?? null;
+  if (!toBankGlAccountId && settlement.toBankName?.trim()) {
+    const bankDelegate = (tx as unknown as { bankAccount?: { findFirst?: Function } }).bankAccount;
+    if (typeof bankDelegate?.findFirst === 'function') {
+      const matchedBank = (await bankDelegate.findFirst({
+        where: {
+          OR: [
+            { name: { equals: settlement.toBankName.trim(), mode: 'insensitive' } },
+            { accountNo: { equals: settlement.toBankName.trim(), mode: 'insensitive' } },
+          ],
+          isActive: true,
+        },
+        select: { id: true, glAccountId: true },
+      })) as { id: number; glAccountId: number | null } | null;
+      if (matchedBank) {
+        toBankAccountId = toBankAccountId ?? matchedBank.id;
+        toBankGlAccountId = matchedBank.glAccountId ?? null;
+      }
+    }
+  }
 
   const fromMainCashierGlId = await resolveEmployeeGlAccountId(tx, settlement.fromCashierId);
   const glLines: GlPostingLineInput[] = [];
@@ -624,13 +649,14 @@ export async function postApprovedMainCashierSettlementGl(
     const currencyCode = l.currency?.code || settlement.baseCurrencyCode || 'USD';
     glLines.push(
       {
-        mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+        glAccountId: toBankGlAccountId ?? undefined,
+        mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
         currencyCode,
         exRate: rate,
         debitAmount: xfer,
         cashierId: settlement.fromCashierId,
-        bankAccountId: settlement.toBankAccountId ?? null,
-        description: `Main Cashier Bank Deposit Clearing (${settlement.docNo} -> ${settlement.toBankName})`,
+        bankAccountId: toBankAccountId,
+        description: `Main Cashier Transfer to Bank (${settlement.docNo} -> ${settlement.toBankName})`,
       },
       {
         glAccountId: fromMainCashierGlId ?? undefined,
