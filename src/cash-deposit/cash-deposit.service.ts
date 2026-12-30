@@ -608,11 +608,25 @@ export class CashDepositService {
       };
     }
 
+    // Exclude Petty Cash imprest floats (mapped to PETTY_CASH_FLOAT, e.g. 1020) from Cash Collection balances
+    const pettyCashFloatGlIds = new Set<number>();
+    if (typeof this.prisma.glAccountMapping?.findMany === 'function') {
+      const pcMappings = await this.prisma.glAccountMapping.findMany({
+        where: { isActive: true, mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT },
+        select: { glAccountId: true },
+      });
+      for (const m of pcMappings) {
+        if (m.glAccountId) pettyCashFloatGlIds.add(m.glAccountId);
+      }
+    }
+
     const cur = await this.prisma.currency.findUnique({ where: { code: requestedCurrency } });
-    const floats = await this.prisma.floatAccount.findMany({
-      where: { isActive: true },
-      include: { currency: true },
-    });
+    const floats = (
+      await this.prisma.floatAccount.findMany({
+        where: { isActive: true },
+        include: { currency: true },
+      })
+    ).filter((f) => !(f.glAccountId && pettyCashFloatGlIds.has(f.glAccountId)));
 
     // Currency-wise available balance in hand
     let matchingFloats = floats.filter((f) => f.currency.code.toUpperCase() === requestedCurrency);
@@ -3131,7 +3145,23 @@ export class CashDepositService {
         })
         : [];
 
+    // Exclude Petty Cash imprest float accounts (mapped to PETTY_CASH_FLOAT, e.g. 1020)
+    // so they never inflate Outlet Cash Collection / Cashier Settlement / Collector Current Balance.
+    const pettyCashFloatGlIds = new Set<number>();
+    if (typeof this.prisma.glAccountMapping?.findMany === 'function') {
+      const pcMappings = await this.prisma.glAccountMapping.findMany({
+        where: { isActive: true, mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT },
+        select: { glAccountId: true },
+      });
+      for (const m of pcMappings) {
+        if (m.glAccountId) pettyCashFloatGlIds.add(m.glAccountId);
+      }
+    }
+
     const filteredAssignedFloats = assignedFloats.filter((f) => {
+      if (f.glAccountId && pettyCashFloatGlIds.has(f.glAccountId)) {
+        return false;
+      }
       if (restrictToSingleCompany && query?.companyId && f.outlet?.branch?.companyId) {
         return f.outlet.branch.companyId === Number(query.companyId);
       }

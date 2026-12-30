@@ -1852,7 +1852,10 @@ describe('CashDepositService', () => {
     };
     const prisma = {
       ...makeScopeMocks(),
-      currency: { findUnique: jest.fn().mockResolvedValue(mvr) },
+      currency: {
+        findUnique: jest.fn().mockResolvedValue(mvr),
+        findMany: jest.fn().mockResolvedValue([mvr]),
+      },
       cashDeposit: {
         findMany: jest.fn().mockResolvedValue([
           {
@@ -2144,7 +2147,10 @@ describe('CashDepositService', () => {
     });
     const prisma = {
       ...makeScopeMocks(),
-      currency: { findUnique: jest.fn().mockResolvedValue(mvr) },
+      currency: {
+        findUnique: jest.fn().mockResolvedValue(mvr),
+        findMany: jest.fn().mockResolvedValue([mvr]),
+      },
       bankAccount: { findUnique: bankFindUnique, findFirst: jest.fn().mockResolvedValue(null) },
       mainCashierSettlement: { findMany: jest.fn().mockResolvedValue([createdRow]) },
       $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<number>) => cb(txMock)),
@@ -2203,6 +2209,63 @@ describe('CashDepositService', () => {
       mappingKey: 'BANK_MAIN_ACCOUNT',
       bankAccountId: 2,
     });
+  });
+
+  it('excludes Petty Cash imprest floats (PETTY_CASH_FLOAT GL) from Collector Current Balance / getSettlementAutoLoad', async () => {
+    const mvr = { id: 1, code: 'MVR', symbol: 'Rf' };
+    const prisma = {
+      ...makeScopeMocks(),
+      currency: {
+        findUnique: jest.fn().mockResolvedValue(mvr),
+        findMany: jest.fn().mockResolvedValue([mvr]),
+      },
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({ id: 3, name: 'Head of Assistant Cashier', glAccountId: 1 }),
+        findFirst: jest.fn().mockResolvedValue({ id: 3, name: 'Head of Assistant Cashier', glAccountId: 1 }),
+      },
+      user: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      glAccountMapping: {
+        findMany: jest.fn().mockResolvedValue([{ glAccountId: 11 }]),
+      },
+      floatAccount: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 3, name: 'FLOAT HOF', currencyId: 1, currency: mvr,
+            assignedEmployeeId: 3, outletId: 3, glAccountId: 11,
+            baseLimit: new Prisma.Decimal(25000), currentBalance: new Prisma.Decimal(25000), isActive: true,
+          },
+          {
+            id: 1, name: 'Asst Cash A/C', currencyId: 1, currency: mvr,
+            assignedEmployeeId: 3, outletId: null, glAccountId: 1,
+            baseLimit: new Prisma.Decimal(0), currentBalance: new Prisma.Decimal(0), isActive: true,
+          },
+        ]),
+      },
+      cashierSettlement: { findMany: jest.fn().mockResolvedValue([]) },
+      cashDeposit: { findMany: jest.fn().mockResolvedValue([]) },
+      cashierPayment: { findMany: jest.fn().mockResolvedValue([]) },
+    } as unknown as PrismaService;
+    const fxResolver = {
+      getSystemBaseCurrency: jest.fn().mockResolvedValue({ code: 'MVR', symbol: 'Rf', operationalCurrency: 'MVR', operationalSymbol: 'Rf' }),
+      resolveRate: jest.fn().mockResolvedValue(new Decimal(1)),
+      convertToBase: jest.fn(async (amt: Decimal) => ({ rate: new Decimal(1), baseAmount: amt })),
+    } as unknown as ExchangeRateResolverService;
+    const service = new CashDepositService(
+      prisma,
+      { log: jest.fn() } as unknown as AuditService,
+      {} as ApprovalsService,
+      fxResolver,
+      {} as NumberSeriesGeneratorService,
+    );
+
+    const bih = await service.getBalanceInHand(outletCashier, {
+      currency: 'MVR', cashierId: 3, cashierLevel: 'Assistant Cashier',
+    });
+    expect(bih.balanceInHand).toBe(0);
+    expect(bih.totalBalanceBase).toBe(0);
+    expect(bih.totalBalanceLocal).toBe(0);
   });
 
   it('computes cashier-specific Balance in Hand and Collector Current Balance when cashierId or cashierName is provided', async () => {
