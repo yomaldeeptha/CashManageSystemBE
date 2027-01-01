@@ -609,6 +609,30 @@ export const CANONICAL_MENU_SCREENS: CanonicalMenuScreen[] = [
     isTransactional: false,
     description: 'Immutable field-level change log and audit history explorer',
   },
+  {
+    screenId: 'SCR-BACKUP-035',
+    formId: 'FRM-BACKUP-035',
+    screenName: 'System Backup',
+    category: 'Administration',
+    module: 'Administration',
+    routeKey: 'system-backup',
+    makerCheckerType: 'Admin Only',
+    defaultPrefix: 'BKP-',
+    isTransactional: false,
+    description: 'Automated daily encrypted PostgreSQL backups, Google Drive/OneDrive OAuth, verification, and restore',
+  },
+  {
+    screenId: 'SCR-MONITOR-036',
+    formId: 'FRM-MONITOR-036',
+    screenName: 'System Monitoring',
+    category: 'Administration',
+    module: 'Administration',
+    routeKey: 'system-monitoring',
+    makerCheckerType: 'Admin Only',
+    defaultPrefix: 'MON-',
+    isTransactional: false,
+    description: 'Live VPS health, database latency, disk usage, TLS expiry, and backup alerts dashboard',
+  },
 
   // 9. Field Tools (1 Menu)
   {

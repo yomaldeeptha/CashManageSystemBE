@@ -1,0 +1,104 @@
+name: Backend CI & Hostinger Deploy
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Run unit tests
+        run: npm test
+        env:
+          NODE_ENV: test
+          SKIP_PRISMA_CONNECT: "true"
+
+      - name: Block destructive Prisma db push usage in migrations workflow
+        run: |
+          if grep -rnE "prisma db push" prisma/ src/ 2>/dev/null; then
+            echo "ERROR: Use controlled Prisma migrations instead of prisma db push." >&2
+            exit 1
+          fi
+
+  deploy:
+    needs: test-and-build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check deployment secrets configured
+        id: secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          if [[ -z "$VPS_HOST" || -z "$VPS_USER" || -z "$VPS_SSH_KEY" ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping deploy: configure VPS_HOST, VPS_USER, and VPS_SSH_KEY repository secrets."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy backend container via SSH
+        if: steps.secrets.outputs.configured == 'true'
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: 22
+          script_stop: true
+          script: |
+            set -euo pipefail
+            cd /opt/cash-management
+            set -a; source .env; set +a
+            git -C backend pull --ff-only
+            # Save current image tag for rollback
+            docker tag cash-management-backend:latest cash-management-backend:rollback || true
+            docker compose build backend
+            # Safe migration check & deploy (never db push)
+            ADMIN_DB_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?schema=public"
+            docker compose run --rm --no-deps \
+              -e "DATABASE_URL=${ADMIN_DB_URL}" \
+              -e "DATABASE_URL_UNPOOLED=${ADMIN_DB_URL}" \
+              backend npx prisma migrate deploy
+            ./database/apply-grants.sh
+            docker compose up -d --no-deps backend
+            for i in $(seq 1 30); do
+              ST=$(docker inspect -f '{{.State.Health.Status}}' cms-backend || echo starting)
+              if [ "$ST" = "healthy" ]; then
+                echo "Backend healthy after deploy!"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "Health check failed — rolling back to previous image!" >&2
+            docker tag cash-management-backend:rollback cash-management-backend:latest || true
+            docker compose up -d --no-deps backend
+            exit 1

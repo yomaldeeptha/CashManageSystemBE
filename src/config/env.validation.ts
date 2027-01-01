@@ -58,6 +58,94 @@ class EnvironmentVariables {
   @IsInt()
   @Min(1024)
   MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024;
+
+  // Automated Encrypted Backup & Cloud Storage (Optional)
+  @IsOptional()
+  @IsString()
+  BACKUP_DATABASE_URL?: string;
+
+  @IsOptional()
+  @IsString()
+  RESTORE_DATABASE_URL?: string;
+
+  @IsOptional()
+  @IsString()
+  BACKUP_DIR = './backups';
+
+  @IsOptional()
+  @IsString()
+  BACKUP_ENCRYPTION_KEY?: string;
+
+  @IsOptional()
+  @IsString()
+  OAUTH_TOKEN_ENCRYPTION_KEY?: string;
+
+  @IsOptional()
+  @IsString()
+  PUBLIC_API_BASE_URL?: string;
+
+  @IsOptional()
+  @IsString()
+  GOOGLE_OAUTH_CLIENT_ID?: string;
+
+  @IsOptional()
+  @IsString()
+  GOOGLE_OAUTH_CLIENT_SECRET?: string;
+
+  @IsOptional()
+  @IsString()
+  GOOGLE_OAUTH_REDIRECT_URI?: string;
+
+  @IsOptional()
+  @IsString()
+  MICROSOFT_OAUTH_CLIENT_ID?: string;
+
+  @IsOptional()
+  @IsString()
+  MICROSOFT_OAUTH_CLIENT_SECRET?: string;
+
+  @IsOptional()
+  @IsString()
+  MICROSOFT_OAUTH_TENANT_ID = 'common';
+
+  @IsOptional()
+  @IsString()
+  MICROSOFT_OAUTH_REDIRECT_URI?: string;
+
+  // SMTP Notifications & Monitoring (Optional)
+  @IsOptional()
+  @IsString()
+  SMTP_HOST?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  SMTP_PORT = 587;
+
+  @IsOptional()
+  @IsString()
+  SMTP_SECURE = 'false';
+
+  @IsOptional()
+  @IsString()
+  SMTP_USER?: string;
+
+  @IsOptional()
+  @IsString()
+  SMTP_PASS?: string;
+
+  @IsOptional()
+  @IsString()
+  SMTP_FROM?: string;
+
+  @IsOptional()
+  @IsString()
+  ALERT_EMAIL_TO?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(10)
+  DISK_ALERT_THRESHOLD_PERCENT = 85;
 }
 
 export function validateEnv(config: Record<string, unknown>): EnvironmentVariables {
@@ -67,6 +155,10 @@ export function validateEnv(config: Record<string, unknown>): EnvironmentVariabl
     MAX_UPLOAD_SIZE_BYTES: config.MAX_UPLOAD_SIZE_BYTES
       ? Number(config.MAX_UPLOAD_SIZE_BYTES)
       : 10 * 1024 * 1024,
+    SMTP_PORT: config.SMTP_PORT ? Number(config.SMTP_PORT) : 587,
+    DISK_ALERT_THRESHOLD_PERCENT: config.DISK_ALERT_THRESHOLD_PERCENT
+      ? Number(config.DISK_ALERT_THRESHOLD_PERCENT)
+      : 85,
   };
 
   if (normalized.NODE_ENV === 'test') {

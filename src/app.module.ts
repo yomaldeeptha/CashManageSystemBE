@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
+import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { validateEnv } from './config/env.validation';
 import { PrismaModule } from './database/prisma.module';
@@ -27,6 +28,7 @@ import { SalesReconModule } from './sales-recon/sales-recon.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { ReportsModule } from './reports/reports.module';
 import { AccountingModule } from './accounting/accounting.module';
+import { SystemBackupModule } from './system-backup/system-backup.module';
 
 @Module({
   imports: [
@@ -35,6 +37,7 @@ import { AccountingModule } from './accounting/accounting.module';
       envFilePath: ['.env.local', '.env'],
       validate: validateEnv,
     }),
+    ScheduleModule.forRoot(),
     ThrottlerModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -67,6 +70,7 @@ import { AccountingModule } from './accounting/accounting.module';
     DashboardModule,
     ReportsModule,
     AccountingModule,
+    SystemBackupModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

@@ -21,7 +21,12 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=4000
 
-RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates curl \
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates curl gnupg \
+  && install -d -m 0755 /etc/apt/keyrings \
+  && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /etc/apt/keyrings/postgresql.gpg \
+  && echo "deb [signed-by=/etc/apt/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends postgresql-client-17 \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/package.json ./package.json
@@ -30,7 +35,7 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/prisma ./prisma
 
-RUN mkdir -p /app/uploads
+RUN mkdir -p /app/uploads /app/backups /app/logs
 
 EXPOSE 4000
 

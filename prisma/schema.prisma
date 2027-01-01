@@ -1203,6 +1203,7 @@ model User {
   auditExportBatches   AuditExportBatch[]
   notificationLogs     NotificationLog[]
   uploadedAttachments  DocumentAttachment[]
+  backupRunsCreated    BackupRun[]                  @relation("BackupRunCreator")
 
   @@index([roleId])
   @@index([userGroupId])
@@ -2994,4 +2995,83 @@ model ChangeLog {
   @@index([createdAt])
   @@index([recordCode])
   @@map("ChangeLogs")
+}
+
+// ============================================================================
+// 8. AUTOMATED ENCRYPTED BACKUP & CLOUD STORAGE INTEGRATION
+// ============================================================================
+
+model SystemBackupConfig {
+  id                  Int      @id @default(1)
+  enabled             Boolean  @default(true)
+  scheduleTimeUtc     String   @default("02:00") @db.VarChar(5)
+  displayTimezone     String   @default("Indian/Maldives") @db.VarChar(64)
+  retentionDays       Int      @default(30)
+  activeProvider      String   @default("none") @db.VarChar(20)
+  encryptionAlgorithm String   @default("AES-256-GCM") @db.VarChar(32)
+  notifyOnSuccess     Boolean  @default(false)
+  notifyOnFailure     Boolean  @default(true)
+  notifyEmailTo       String?  @db.VarChar(500)
+  createUserId        Int?
+  updateUserId        Int?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@map("system_backup_configs")
+}
+
+model BackupCloudConnection {
+  id                    Int       @id @default(autoincrement())
+  provider              String    @unique @db.VarChar(20)
+  status                String    @default("disconnected") @db.VarChar(30)
+  accountEmail          String?   @db.VarChar(255)
+  accountName           String?   @db.VarChar(255)
+  folderId              String?   @db.VarChar(255)
+  folderName            String?   @db.VarChar(255)
+  encryptedRefreshToken String?   @db.Text
+  tokenScope            String?   @db.Text
+  lastError             String?   @db.Text
+  connectedAt           DateTime?
+  lastVerifiedAt        DateTime?
+  createUserId          Int?
+  updateUserId          Int?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([status])
+  @@map("backup_cloud_connections")
+}
+
+model BackupRun {
+  id                 Int       @id @default(autoincrement())
+  filename           String    @unique @db.VarChar(200)
+  localPath          String?   @db.VarChar(500)
+  triggerType        String    @default("scheduled") @db.VarChar(20)
+  provider           String    @default("local") @db.VarChar(20)
+  remoteFileId       String?   @db.VarChar(255)
+  remoteFolder       String?   @db.VarChar(255)
+  status             String    @default("running") @db.VarChar(30)
+  uploadStatus       String    @default("pending") @db.VarChar(30)
+  verificationStatus String    @default("pending") @db.VarChar(30)
+  sizeBytes          BigInt?
+  sha256Checksum     String?   @db.VarChar(64)
+  tocLines           Int?
+  durationMs         Int?
+  errorMessage       String?   @db.Text
+  logOutput          String?   @db.Text
+  startedAt          DateTime  @default(now())
+  completedAt        DateTime?
+  verifiedAt         DateTime?
+  deletedAt          DateTime?
+  isProtected        Boolean   @default(false)
+  createdById        Int?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  createdBy User? @relation("BackupRunCreator", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([status, startedAt])
+  @@index([provider])
+  @@index([createdAt])
+  @@map("backup_runs")
 }
