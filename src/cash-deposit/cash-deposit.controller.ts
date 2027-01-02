@@ -340,11 +340,13 @@ export class CashDepositController {
     @Query('fromDate') fromDate?: string,
     @Query('toDate') toDate?: string,
     @Query('companyId') companyId?: string,
+    @Query('reimbursementType') reimbursementType?: string,
   ) {
     return this.service.listPendingPayoutsForReimbursement(user, {
       fromDate,
       toDate,
       companyId: companyId ? Number(companyId) : undefined,
+      reimbursementType,
     });
   }
 

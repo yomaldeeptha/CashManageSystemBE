@@ -1064,6 +1064,45 @@ export async function finalizeAndPostApprovedPayoutReimbursementGl(
           },
         );
       }
+    } else if (item.sourceTable === 'float_reimbursement') {
+      const fr = await tx.floatReimbursement.findUnique({
+        where: { id: item.sourcePaymentId },
+        include: { bankAccount: true, floatAccount: true },
+      });
+      if (fr && !fr.isPayoutReimbursed) {
+        const nextTotalReimb = roundMoney(toDecimal(fr.reimbursedAmount || 0).plus(settleDec));
+        const isFullyReimbursed = nextTotalReimb.gte(toDecimal(fr.reimburseAmount).minus(0.009));
+        await tx.floatReimbursement.updateMany({
+          where: { id: fr.id, isPayoutReimbursed: false },
+          data: {
+            reimbursedAmount: toPrismaDecimal(nextTotalReimb),
+            isPayoutReimbursed: isFullyReimbursed,
+            updateUserId: userId,
+          },
+        });
+      }
+      const sourceCreditGlId =
+        fr?.bankAccount?.glAccountId ?? fr?.floatAccount?.glAccountId ?? null;
+      glLines.push(
+        {
+          glAccountId: reimb.glAccountId ?? undefined,
+          mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+          currencyCode: item.currencyCode,
+          debitAmount: settleDec,
+          bankAccountId: reimb.bankAccountId ?? null,
+          description: `Direct Petty Cash Payout Reimbursement via ${reimb.bankAccountName} (${item.paymentDocNo})`,
+        },
+        {
+          ...(sourceCreditGlId
+            ? { glAccountId: sourceCreditGlId }
+            : { mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT }),
+          currencyCode: item.currencyCode,
+          creditAmount: settleDec,
+          bankAccountId: fr?.bankAccountId ?? null,
+          floatAccountId: fr?.floatAccountId ?? null,
+          description: `Settle Direct Petty Cash Float Reimbursement (${item.paymentDocNo})`,
+        },
+      );
     } else if (item.sourceTable === 'cashier_settlement') {
       glLines.push(
         {

@@ -452,6 +452,7 @@ model BankAccount {
   outletBankDeposits          OutletBankDeposit[]          @relation("OutletBankDepositToBank")
   outletBankDepositsFrom      OutletBankDeposit[]          @relation("OutletBankDepositFromBank")
   cashierPayoutReimbursements CashierPayoutReimbursement[]
+  floatReimbursements         FloatReimbursement[]
 
   @@index([bankId])
   @@index([currencyId])
@@ -1900,8 +1901,11 @@ model MainCashierPayment {
   currencyId         Int
   vendorId           Int?
   vendorName         String   @db.VarChar(150)
-  cashAdvanceType    String   @db.VarChar(80)
-  amount             Decimal  @db.Decimal(18, 4)
+  cashAdvanceType        String   @db.VarChar(80)
+  pettyCashRequestId     Int?
+  pettyCashRequestNo     String?  @db.VarChar(60)
+  pettyCashRequestAmount Decimal? @db.Decimal(18, 4)
+  amount                 Decimal  @db.Decimal(18, 4)
   baseCurrencyCode   String   @default("USD") @db.VarChar(10)
   baseAmount         Decimal  @default(0) @db.Decimal(18, 4)
   departmentId       Int?
@@ -1938,12 +1942,14 @@ model MainCashierPayment {
   currency     Currency      @relation(fields: [currencyId], references: [id], onDelete: Restrict)
   vendor       Vendor?       @relation(fields: [vendorId], references: [id], onDelete: SetNull)
   department   Department?   @relation(fields: [departmentId], references: [id], onDelete: SetNull)
-  requester    Employee?     @relation("MainPaymentRequester", fields: [requesterId], references: [id], onDelete: SetNull)
-  floatAccount FloatAccount? @relation(fields: [floatAccountId], references: [id], onDelete: SetNull)
+  requester        Employee?         @relation("MainPaymentRequester", fields: [requesterId], references: [id], onDelete: SetNull)
+  floatAccount     FloatAccount?     @relation(fields: [floatAccountId], references: [id], onDelete: SetNull)
+  pettyCashRequest PettyCashRequest? @relation(fields: [pettyCashRequestId], references: [id], onDelete: SetNull)
 
   @@index([companyId, branchId, outletId])
   @@index([toOutletId])
   @@index([cashierId])
+  @@index([pettyCashRequestId])
   @@index([paymentDate])
   @@index([isReimbursed])
   @@index([createUserId])
@@ -2140,6 +2146,7 @@ model CashierPayoutReimbursement {
   bankAccountId      Int?
   glAccountId        Int?
   bankAccountName    String    @db.VarChar(200)
+  reimbursementType  String    @default("Direct") @db.VarChar(40)
   baseCurrencyCode   String    @default("USD") @db.VarChar(10)
   totalAmount        Decimal   @default(0) @db.Decimal(18, 4)
   totalSettledAmount Decimal   @default(0) @db.Decimal(18, 4)
@@ -2163,6 +2170,7 @@ model CashierPayoutReimbursement {
   @@index([companyId, branchId])
   @@index([toCompanyId])
   @@index([glAccountId])
+  @@index([reimbursementType])
   @@index([docDate])
   @@index([isReconciled])
   @@map("cashier_payout_reimbursements")
@@ -2252,6 +2260,7 @@ model PettyCashRequest {
   id                Int       @id @default(autoincrement())
   requestId         String    @unique @db.VarChar(60)
   requestDate       DateTime  @db.Date
+  requestType       String?   @db.VarChar(40)
   companyId         Int
   branchId          Int
   outletId          Int?
@@ -2291,12 +2300,14 @@ model PettyCashRequest {
   requestedBy     Employee                  @relation(fields: [requestedById], references: [id], onDelete: Restrict)
   expenseCategory ExpenseCategory           @relation(fields: [expenseCategoryId], references: [id], onDelete: Restrict)
   currency        Currency                  @relation(fields: [currencyId], references: [id], onDelete: Restrict)
-  advances        PettyCashAdvance[]
-  billSubmissions PettyCashBillSubmission[]
-  returns         PettyCashReturn[]
+  advances            PettyCashAdvance[]
+  billSubmissions     PettyCashBillSubmission[]
+  returns             PettyCashReturn[]
+  mainCashierPayments MainCashierPayment[]
 
   @@index([companyId, branchId])
   @@index([departmentId])
+  @@index([requestType])
   @@index([status])
   @@index([requestDate])
   @@index([createUserId])
@@ -2378,8 +2389,9 @@ model PettyCashBillSubmission {
   employeeId          Int?
   employeeName        String    @db.VarChar(150)
   employeeNo          String    @db.VarChar(50)
-  submissionType      String    @default("Advance Settlement Direct") @db.VarChar(60)
-  requestId           Int?
+  submissionType         String    @default("Advance Settlement Direct") @db.VarChar(60)
+  directSubmissionType   String?   @db.VarChar(50)
+  requestId              Int?
   advanceId           Int?
   baseCurrencyCode       String    @default("MVR") @db.VarChar(10)
   totalAdvanceBalance    Decimal   @default(0) @db.Decimal(18, 4)
@@ -2418,6 +2430,7 @@ model PettyCashBillSubmission {
 
   @@index([companyId, branchId])
   @@index([advanceId])
+  @@index([submissionType, directSubmissionType])
   @@index([status])
   @@index([createUserId])
   @@index([updateUserId])
@@ -2544,13 +2557,17 @@ model FloatReimbursement {
   companyId         Int
   branchId          Int
   outletId          Int?
-  locationName      String?  @db.VarChar(150)
-  floatAccountId    Int?
-  floatAccountName  String   @db.VarChar(200)
-  baseCurrencyCode  String   @default("USD") @db.VarChar(10)
-  floatAmount       Decimal  @default(0) @db.Decimal(18, 4)
-  reimburseAmount   Decimal  @default(0) @db.Decimal(18, 4)
-  settledAmount     Decimal  @default(0) @db.Decimal(18, 4)
+  locationName       String?  @db.VarChar(150)
+  reimbursementType  String   @default("Petty Cash Advance") @db.VarChar(40)
+  floatAccountId     Int?
+  bankAccountId      Int?
+  floatAccountName   String   @db.VarChar(200)
+  baseCurrencyCode   String   @default("USD") @db.VarChar(10)
+  floatAmount        Decimal  @default(0) @db.Decimal(18, 4)
+  reimburseAmount    Decimal  @default(0) @db.Decimal(18, 4)
+  reimbursedAmount   Decimal  @default(0) @db.Decimal(18, 4)
+  isPayoutReimbursed Boolean  @default(false)
+  settledAmount      Decimal  @default(0) @db.Decimal(18, 4)
   balanceCashInHand Decimal  @default(0) @db.Decimal(18, 4)
   narration         String?  @db.Text
   status            String   @default("Draft") @db.VarChar(60)
@@ -2565,9 +2582,13 @@ model FloatReimbursement {
   branch       Branch                      @relation(fields: [branchId], references: [id], onDelete: Restrict)
   outlet       Outlet?                     @relation(fields: [outletId], references: [id], onDelete: SetNull)
   floatAccount FloatAccount?               @relation(fields: [floatAccountId], references: [id], onDelete: SetNull)
+  bankAccount  BankAccount?                @relation(fields: [bankAccountId], references: [id], onDelete: SetNull)
   vouchers     FloatReimbursementVoucher[]
 
   @@index([companyId, branchId])
+  @@index([reimbursementType])
+  @@index([bankAccountId])
+  @@index([isPayoutReimbursed])
   @@index([status])
   @@index([createUserId])
   @@index([updateUserId])

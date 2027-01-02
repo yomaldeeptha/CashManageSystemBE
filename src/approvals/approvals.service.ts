@@ -2287,7 +2287,12 @@ export class ApprovalsService {
           oldFr.floatAccountId && tx.floatAccount?.findUnique
             ? await tx.floatAccount.findUnique({ where: { id: oldFr.floatAccountId } })
             : null;
-        if (floatAcc && !wasAlreadyApproved && typeof tx.floatAccount?.update === 'function') {
+        const bankAcc =
+          oldFr.bankAccountId && tx.bankAccount?.findUnique
+            ? await tx.bankAccount.findUnique({ where: { id: oldFr.bankAccountId } })
+            : null;
+        const isDirectPettyCash = oldFr.reimbursementType === 'Direct Petty Cash';
+        if (!isDirectPettyCash && floatAcc && !wasAlreadyApproved && typeof tx.floatAccount?.update === 'function') {
           const nextFloatBal = roundMoney(toDecimal(floatAcc.currentBalance).plus(toDecimal(oldFr.reimburseAmount)));
           await tx.floatAccount.update({
             where: { id: floatAcc.id },
@@ -2311,29 +2316,59 @@ export class ApprovalsService {
             memo: `Petty Cash Float Reimbursement ${oldFr.docNo} (${oldFr.floatAccountName})`,
             userId: actor.id,
             enforceCashGlBalance: false,
-            lines: [
-              {
-                ...(floatAcc?.glAccountId
-                  ? { glAccountId: floatAcc.glAccountId }
-                  : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
-                currencyCode: oldFr.baseCurrencyCode || 'MVR',
-                exRate: new Decimal(1),
-                debitAmount: toDecimal(oldFr.reimburseAmount),
-                branchId: oldFr.branchId,
-                outletId: oldFr.outletId,
-                floatAccountId: oldFr.floatAccountId,
-                description: `Replenish Petty Cash Float (${oldFr.floatAccountName})`,
-              },
-              {
-                mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
-                currencyCode: oldFr.baseCurrencyCode || 'MVR',
-                exRate: new Decimal(1),
-                creditAmount: toDecimal(oldFr.reimburseAmount),
-                branchId: oldFr.branchId,
-                outletId: oldFr.outletId,
-                description: `Treasury Bank Funding for Float Reimbursement ${oldFr.docNo}`,
-              },
-            ],
+            lines: isDirectPettyCash
+              ? [
+                  {
+                    mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PAYABLE_CLEARING,
+                    currencyCode: oldFr.baseCurrencyCode || 'MVR',
+                    exRate: new Decimal(1),
+                    debitAmount: toDecimal(oldFr.reimburseAmount),
+                    branchId: oldFr.branchId,
+                    outletId: oldFr.outletId,
+                    description: `Clear Direct Petty Cash Bill Payable (${oldFr.docNo})`,
+                  },
+                  {
+                    ...(bankAcc?.glAccountId
+                      ? { glAccountId: bankAcc.glAccountId }
+                      : floatAcc?.glAccountId
+                        ? { glAccountId: floatAcc.glAccountId }
+                        : { mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT }),
+                    currencyCode: oldFr.baseCurrencyCode || 'MVR',
+                    exRate: new Decimal(1),
+                    creditAmount: toDecimal(oldFr.reimburseAmount),
+                    branchId: oldFr.branchId,
+                    outletId: oldFr.outletId,
+                    floatAccountId: oldFr.floatAccountId,
+                    bankAccountId: oldFr.bankAccountId,
+                    description: `Direct Petty Cash Reimbursement funding (${oldFr.floatAccountName})`,
+                  },
+                ]
+              : [
+                  {
+                    ...(floatAcc?.glAccountId
+                      ? { glAccountId: floatAcc.glAccountId }
+                      : bankAcc?.glAccountId
+                        ? { glAccountId: bankAcc.glAccountId }
+                        : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
+                    currencyCode: oldFr.baseCurrencyCode || 'MVR',
+                    exRate: new Decimal(1),
+                    debitAmount: toDecimal(oldFr.reimburseAmount),
+                    branchId: oldFr.branchId,
+                    outletId: oldFr.outletId,
+                    floatAccountId: oldFr.floatAccountId,
+                    bankAccountId: oldFr.bankAccountId,
+                    description: `Replenish Petty Cash Float (${oldFr.floatAccountName})`,
+                  },
+                  {
+                    mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+                    currencyCode: oldFr.baseCurrencyCode || 'MVR',
+                    exRate: new Decimal(1),
+                    creditAmount: toDecimal(oldFr.reimburseAmount),
+                    branchId: oldFr.branchId,
+                    outletId: oldFr.outletId,
+                    description: `Treasury Bank Funding for Float Reimbursement ${oldFr.docNo}`,
+                  },
+                ],
             tx,
           });
         }

@@ -24,6 +24,13 @@ export class CreatePettyCashRequestDto {
   @IsString()
   requestDate?: string;
 
+  @IsString({ message: 'Request Type is required.' })
+  @IsNotEmpty({ message: 'Request Type is required.' })
+  @IsIn(['Direct', 'Direct Petty Cash'], {
+    message: 'Request Type must be either "Direct" or "Direct Petty Cash".',
+  })
+  requestType!: 'Direct' | 'Direct Petty Cash';
+
   @Type(() => Number)
   @IsInt()
   companyId!: number;
@@ -353,6 +360,12 @@ export class CreateBillSubmissionDto {
   submissionType: 'Advance Settlement Direct' | 'Direct' = 'Advance Settlement Direct';
 
   @IsOptional()
+  @IsIn(["Directors' Expenses", 'Direct Petty Cash'], {
+    message: "Direct submission type must be \"Directors' Expenses\" or \"Direct Petty Cash\".",
+  })
+  directSubmissionType?: "Directors' Expenses" | 'Direct Petty Cash';
+
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
   requestId?: number;
@@ -617,9 +630,18 @@ export class CreateFloatReimbursementDto {
   locationName?: string;
 
   @IsOptional()
+  @IsIn(['Direct Petty Cash', 'Petty Cash Advance'])
+  reimbursementType?: 'Direct Petty Cash' | 'Petty Cash Advance';
+
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
   floatAccountId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  bankAccountId?: number;
 
   @IsString()
   @IsNotEmpty()
@@ -684,9 +706,18 @@ export class UpdateFloatReimbursementDto {
   toDate?: string;
 
   @IsOptional()
+  @IsIn(['Direct Petty Cash', 'Petty Cash Advance'])
+  reimbursementType?: 'Direct Petty Cash' | 'Petty Cash Advance';
+
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
-  floatAccountId?: number;
+  floatAccountId?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  bankAccountId?: number | null;
 
   @IsOptional()
   @IsString()

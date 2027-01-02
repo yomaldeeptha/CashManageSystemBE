@@ -232,6 +232,21 @@ export class CreateCashierPaymentDto {
   @IsNotEmpty()
   cashAdvanceType!: string;
 
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  pettyCashRequestId?: number;
+
+  @IsOptional()
+  @IsString()
+  pettyCashRequestNo?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  pettyCashRequestAmount?: number;
+
   @Type(() => Number)
   @IsNumber()
   @Min(0.01)
@@ -672,12 +687,14 @@ export class CreatePayoutReimbursementItemDto {
     'main_cashier_settlement',
     'cashier_payment',
     'main_cashier_payment',
+    'float_reimbursement',
   ])
   sourceTable!:
     | 'cashier_settlement'
     | 'main_cashier_settlement'
     | 'cashier_payment'
-    | 'main_cashier_payment';
+    | 'main_cashier_payment'
+    | 'float_reimbursement';
 
   @Type(() => Number)
   @IsInt()
@@ -749,6 +766,10 @@ export class CreatePayoutReimbursementDto {
   @IsOptional()
   @IsString()
   bankAccountName?: string;
+
+  @IsOptional()
+  @IsIn(['Direct', 'Petty Cash Reimbursement'])
+  reimbursementType?: 'Direct' | 'Petty Cash Reimbursement';
 
   @IsOptional()
   @IsString()

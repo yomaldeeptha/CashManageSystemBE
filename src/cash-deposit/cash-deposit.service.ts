@@ -4561,6 +4561,12 @@ export class CashDepositService {
         transactionCurrency: p.currency.code,
         vendor: p.vendorName,
         cashAdvanceType: p.cashAdvanceType,
+        pettyCashRequestId: p.pettyCashRequestId ?? null,
+        pettyCashRequestNo: p.pettyCashRequestNo || '',
+        pettyCashRequestAmount:
+          p.pettyCashRequestAmount !== null && p.pettyCashRequestAmount !== undefined
+            ? toNumber(p.pettyCashRequestAmount)
+            : null,
         amount: toNumber(p.amount),
         baseCurrency: p.baseCurrencyCode,
         baseAmount: toNumber(p.baseAmount),
@@ -4712,6 +4718,30 @@ export class CashDepositService {
         balanceAfter = liveVaultAvailable ?? toDecimal(floatAcc?.currentBalance ?? 0);
       }
 
+      const isPettyCashAdvanceType =
+        String(dto.cashAdvanceType || '').trim().toLowerCase() === 'petty cash';
+      let linkedPcrId: number | null = null;
+      let linkedPcrNo: string | null = null;
+      let linkedPcrAmount: Decimal | null = null;
+      if (isPettyCashAdvanceType && dto.pettyCashRequestId && tx.pettyCashRequest?.findUnique) {
+        const pcr = await tx.pettyCashRequest.findUnique({
+          where: { id: dto.pettyCashRequestId },
+          select: { id: true, requestId: true, requestAmount: true, approvedAmount: true },
+        });
+        if (!pcr) {
+          throw new BadRequestException(`Petty Cash Request ID ${dto.pettyCashRequestId} does not exist.`);
+        }
+        linkedPcrId = pcr.id;
+        linkedPcrNo = pcr.requestId;
+        linkedPcrAmount = toPrismaDecimal(pcr.approvedAmount ?? pcr.requestAmount);
+      } else if (isPettyCashAdvanceType && dto.pettyCashRequestNo) {
+        linkedPcrNo = dto.pettyCashRequestNo.trim() || null;
+        linkedPcrAmount =
+          dto.pettyCashRequestAmount !== undefined && dto.pettyCashRequestAmount !== null
+            ? toPrismaDecimal(dto.pettyCashRequestAmount)
+            : null;
+      }
+
       if (editId) {
         const oldMainPay = await tx.mainCashierPayment.findUnique({ where: { id: editId } });
         if (!oldMainPay) {
@@ -4832,6 +4862,9 @@ export class CashDepositService {
             vendorId: resolvedPayeeType === 'Vendor' ? dto.vendorId || null : null,
             vendorName: dto.vendor,
             cashAdvanceType: dto.cashAdvanceType,
+            pettyCashRequestId: linkedPcrId,
+            pettyCashRequestNo: linkedPcrNo,
+            pettyCashRequestAmount: linkedPcrAmount,
             amount: toPrismaDecimal(dto.amount),
             baseCurrencyCode: baseCurrency,
             baseAmount: toPrismaDecimal(baseAmount),
@@ -5034,6 +5067,9 @@ export class CashDepositService {
           vendorId: resolvedPayeeType === 'Vendor' ? dto.vendorId || null : null,
           vendorName: dto.vendor,
           cashAdvanceType: dto.cashAdvanceType,
+          pettyCashRequestId: linkedPcrId,
+          pettyCashRequestNo: linkedPcrNo,
+          pettyCashRequestAmount: linkedPcrAmount,
           amount: toPrismaDecimal(dto.amount),
           baseCurrencyCode: baseCurrency,
           baseAmount: toPrismaDecimal(baseAmount),
@@ -6721,7 +6757,7 @@ export class CashDepositService {
 
   async listPendingPayoutsForReimbursement(
     user: AuthenticatedUser,
-    query?: { fromDate?: string; toDate?: string; companyId?: number },
+    query?: { fromDate?: string; toDate?: string; companyId?: number; reimbursementType?: string },
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
     const dateFilter: Prisma.DateTimeFilter = {};
@@ -6732,7 +6768,7 @@ export class CashDepositService {
     // Sum active (non-Draft/Rejected/Cancelled) partial or full reimbursement amounts per source payment
     const reimbursedPaymentItems = await this.prisma.cashierPayoutReimbursementItem.findMany({
       where: {
-        sourceTable: { in: ['cashier_payment', 'main_cashier_payment'] },
+        sourceTable: { in: ['cashier_payment', 'main_cashier_payment', 'float_reimbursement'] },
         reimbursement: {
           status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
         },
@@ -6756,6 +6792,12 @@ export class CashDepositService {
       approvalStatus: { notIn: ['Rejected', 'Cancelled', 'Reimbursed'] },
       ...(hasDate ? { paymentDate: dateFilter } : {}),
     };
+    const frWhere: Prisma.FloatReimbursementWhereInput = {
+      reimbursementType: { equals: 'Direct Petty Cash', mode: 'insensitive' },
+      isPayoutReimbursed: false,
+      status: { notIn: ['Draft', 'Rejected', 'Cancelled'] },
+      ...(hasDate ? { docDate: dateFilter } : {}),
+    };
 
     applyEntityScopeToWhere(
       cpWhere as Record<string, unknown>,
@@ -6769,8 +6811,14 @@ export class CashDepositService {
       { companyId: query?.companyId },
       { includeOutlet: true },
     );
+    applyEntityScopeToWhere(
+      frWhere as Record<string, unknown>,
+      scope,
+      { companyId: query?.companyId },
+      { includeBranch: true, includeOutlet: true, allowNullOutlet: true },
+    );
 
-    const [cpRows, mpRows] = await Promise.all([
+    const [cpRows, mpRows, frRows] = await Promise.all([
       this.prisma.cashierPayment.findMany({
         where: cpWhere,
         include: { currency: true, company: true, branch: true },
@@ -6781,6 +6829,18 @@ export class CashDepositService {
         include: { currency: true, company: true, branch: true },
         orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
       }),
+      typeof this.prisma.floatReimbursement?.findMany === 'function'
+        ? this.prisma.floatReimbursement.findMany({
+            where: frWhere,
+            include: {
+              company: true,
+              branch: true,
+              bankAccount: true,
+              vouchers: { select: { id: true, voucherNo: true } },
+            },
+            orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
+          })
+        : Promise.resolve([]),
     ]);
 
     const mapPendingPayment = (
@@ -6827,9 +6887,51 @@ export class CashDepositService {
       };
     };
 
+    const floatItems = frRows
+      .map((fr) => {
+        const originalAmt = toDecimal(fr.reimburseAmount);
+        const fromItems = reimbursedMap.get(`float_reimbursement:${fr.id}`) || new Decimal(0);
+        const previouslyReimbursed = roundMoney(
+          Decimal.max(fromItems, toDecimal(fr.reimbursedAmount || 0)),
+        );
+        const remainingBalance = roundMoney(originalAmt.minus(previouslyReimbursed));
+        if (remainingBalance.lte(0.009)) return null;
+        const currCode = fr.baseCurrencyCode || 'MVR';
+        return {
+          key: `float_reimbursement:${fr.id}`,
+          sourceTable: 'float_reimbursement' as const,
+          sourcePaymentId: fr.id,
+          documentType: 'Float Reimbursement',
+          cashierName: fr.floatAccountName,
+          cashierLevel: 'Float Account',
+          cashierAccount: fr.bankAccount?.name || fr.floatAccountName || 'Main Bank / Float',
+          currencyCode: currCode,
+          currencyBreakdown: `${currCode} ${toNumber(remainingBalance)}`,
+          paymentDocNo: fr.docNo,
+          docNo: fr.docNo,
+          docDate: formatIsoDate(fr.docDate),
+          paymentDate: formatIsoDate(fr.docDate),
+          cashAdvanceType: fr.reimbursementType || 'Direct Petty Cash',
+          status: previouslyReimbursed.gt(0) ? 'Partially Reimbursed' : fr.status,
+          vendor: fr.vouchers?.length ? `${fr.vouchers.length} bill(s)` : '',
+          department: 'Petty Cash',
+          amount: toNumber(originalAmt),
+          originalAmount: toNumber(originalAmt),
+          previouslyReimbursed: toNumber(previouslyReimbursed),
+          remainingBalance: toNumber(remainingBalance),
+          baseAmount: toNumber(remainingBalance),
+          settleAmount: toNumber(remainingBalance),
+          remark: fr.narration || '',
+          companyId: fr.companyId,
+          branchId: fr.branchId,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
     const items = [
       ...cpRows.map((p) => mapPendingPayment('cashier_payment', p)),
       ...mpRows.map((p) => mapPendingPayment('main_cashier_payment', p)),
+      ...floatItems,
     ].filter((x): x is NonNullable<typeof x> => x !== null);
 
     items.sort((a, b) => String(b.paymentDate || '').localeCompare(String(a.paymentDate || '')));
@@ -6890,6 +6992,7 @@ export class CashDepositService {
         glAccountCode: r.glAccount?.code || null,
         glAccountName: r.glAccount?.name || null,
         bankAccountName: r.bankAccountName,
+        reimbursementType: r.reimbursementType || 'Direct',
         baseCurrency: r.baseCurrencyCode,
         totalAmount: toNumber(r.totalAmount),
         totalSettledAmount: toNumber(r.totalSettledAmount),
@@ -6910,7 +7013,9 @@ export class CashDepositService {
                 ? 'Main Cashier Settlement'
                 : i.sourceTable === 'main_cashier_payment'
                   ? 'Main Cashier Payment'
-                  : 'Cashier Payment',
+                  : i.sourceTable === 'float_reimbursement'
+                    ? 'Float Reimbursement'
+                    : 'Cashier Payment',
           cashierName: i.cashierName,
           cashierAccount: i.cashierAccount,
           currencyCode: i.currencyCode,
@@ -6970,7 +7075,8 @@ export class CashDepositService {
         | 'cashier_settlement'
         | 'main_cashier_settlement'
         | 'cashier_payment'
-        | 'main_cashier_payment';
+        | 'main_cashier_payment'
+        | 'float_reimbursement';
         sourcePaymentId: number;
         cashierName: string;
         cashierAccount: string;
@@ -6984,8 +7090,10 @@ export class CashDepositService {
         settleBaseAmount: Decimal;
         amountBaseAmount: Decimal;
         floatAccountId: number | null;
+        bankAccountId?: number | null;
         targetOutletGlAccountId?: number | null;
         cashierGlAccountId?: number | null;
+        sourceCreditGlAccountId?: number | null;
         remark: string;
       }> = [];
 
@@ -7153,6 +7261,74 @@ export class CashDepositService {
             cashierGlAccountId: payCashierGlId,
             remark: item.remark || p.narration || '',
           });
+        } else if (item.sourceTable === 'float_reimbursement') {
+          const fr = await tx.floatReimbursement.findUnique({
+            where: { id: item.sourcePaymentId },
+            include: { bankAccount: true, floatAccount: true },
+          });
+          if (!fr) {
+            throw new NotFoundException(`Float Reimbursement #${item.sourcePaymentId} not found.`);
+          }
+          if (fr.reimbursementType !== 'Direct Petty Cash') {
+            throw new BadRequestException(
+              `Float Reimbursement ${fr.docNo} is "${fr.reimbursementType}". Only "Direct Petty Cash" Float Reimbursements can be settled here.`,
+            );
+          }
+          if (fr.status === 'Draft' || fr.status === 'Rejected' || fr.status === 'Cancelled') {
+            throw new BadRequestException(
+              `Float Reimbursement ${fr.docNo} is "${fr.status}" and cannot be reimbursed.`,
+            );
+          }
+          if (fr.isPayoutReimbursed) {
+            throw new BadRequestException(
+              `Float Reimbursement ${fr.docNo} has already been fully reimbursed and cannot be selected again.`,
+            );
+          }
+          await assertEntityScope(this.prisma, user, fr);
+          const originalAmt = toDecimal(fr.reimburseAmount);
+          const prevReimb = await getPreviouslyReimbursed(
+            'float_reimbursement',
+            fr.id,
+            fr.reimbursedAmount,
+          );
+          const remaining = roundMoney(originalAmt.minus(prevReimb));
+          if (remaining.lte(0.009)) {
+            throw new BadRequestException(
+              `Float Reimbursement ${fr.docNo} has no outstanding balance remaining.`,
+            );
+          }
+          const settleDec = toDecimal(item.settleAmount);
+          if (settleDec.gt(remaining.plus(0.009))) {
+            throw new BadRequestException(
+              `Settle amount (${toNumber(settleDec)} ${fr.baseCurrencyCode}) exceeds Float Reimbursement ${fr.docNo} outstanding balance (${toNumber(remaining)} ${fr.baseCurrencyCode}).`,
+            );
+          }
+          const currCode = fr.baseCurrencyCode || baseInfo.code;
+          const { baseAmount: settleBase } = await this.fxResolver.convertToBase(settleDec, currCode);
+          const { baseAmount: remBase } = await this.fxResolver.convertToBase(remaining, currCode);
+          totalAmountBase = totalAmountBase.plus(remBase);
+          totalSettledBase = totalSettledBase.plus(settleBase);
+
+          preparedItems.push({
+            sourceTable: 'float_reimbursement',
+            sourcePaymentId: fr.id,
+            cashierName: fr.floatAccountName,
+            cashierAccount: fr.bankAccount?.name || fr.floatAccountName || 'Main Bank / Float',
+            currencyCode: currCode,
+            paymentDocNo: fr.docNo,
+            paymentDate: fr.docDate,
+            cashAdvanceType: fr.reimbursementType,
+            amount: originalAmt,
+            previouslyReimbursed: prevReimb,
+            settleAmount: settleDec,
+            settleBaseAmount: settleBase,
+            amountBaseAmount: remBase,
+            floatAccountId: fr.floatAccountId,
+            bankAccountId: fr.bankAccountId,
+            sourceCreditGlAccountId:
+              fr.bankAccount?.glAccountId ?? fr.floatAccount?.glAccountId ?? null,
+            remark: item.remark || fr.narration || '',
+          });
         } else {
           const p = await tx.mainCashierPayment.findUnique({
             where: { id: item.sourcePaymentId },
@@ -7277,6 +7453,7 @@ export class CashDepositService {
           bankAccountId: dto.bankAccountId || null,
           glAccountId: selectedGlAccount?.id ?? dto.glAccountId ?? null,
           bankAccountName: resolvedAccountName,
+          reimbursementType: dto.reimbursementType || 'Direct',
           baseCurrencyCode: baseInfo.code,
           totalAmount: toPrismaDecimal(totalAmountBase),
           totalSettledAmount: toPrismaDecimal(totalSettledBase),
@@ -7387,11 +7564,25 @@ export class CashDepositService {
             if (upd.count === 0) {
               throw new BadRequestException(`Duplicate reimbursement blocked for ${i.paymentDocNo}.`);
             }
+          } else if (i.sourceTable === 'float_reimbursement') {
+            const nextTotalReimb = roundMoney(i.previouslyReimbursed.plus(i.settleAmount));
+            const isFullyReimbursed = nextTotalReimb.gte(i.amount.minus(0.009));
+            const upd = await tx.floatReimbursement.updateMany({
+              where: { id: i.sourcePaymentId, isPayoutReimbursed: false },
+              data: {
+                reimbursedAmount: toPrismaDecimal(nextTotalReimb),
+                isPayoutReimbursed: isFullyReimbursed,
+                updateUserId: user.id,
+              },
+            });
+            if (upd.count === 0) {
+              throw new BadRequestException(`Duplicate reimbursement blocked for ${i.paymentDocNo}.`);
+            }
           }
 
           let floatGlAccountId: number | null = null;
           let actualFloatReplenish = new Decimal(0);
-          if (i.floatAccountId) {
+          if (i.sourceTable !== 'float_reimbursement' && i.floatAccountId) {
             const existingFloat = tx.floatAccount?.findUnique
               ? await tx.floatAccount.findUnique({ where: { id: i.floatAccountId } })
               : null;
@@ -7465,6 +7656,27 @@ export class CashDepositService {
                   },
                 );
               }
+            } else if (i.sourceTable === 'float_reimbursement') {
+              glLines.push(
+                {
+                  glAccountId: selectedGlAccount?.id ?? dto.glAccountId ?? undefined,
+                  mappingKey: GL_MAPPING_KEYS.DEPOSIT_CONTROL_CLEARING,
+                  currencyCode: i.currencyCode,
+                  debitAmount: i.settleAmount,
+                  bankAccountId: dto.bankAccountId ?? null,
+                  description: `Direct Petty Cash Payout Reimbursement via ${resolvedAccountName} (${i.paymentDocNo})`,
+                },
+                {
+                  ...(i.sourceCreditGlAccountId
+                    ? { glAccountId: i.sourceCreditGlAccountId }
+                    : { mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT }),
+                  currencyCode: i.currencyCode,
+                  creditAmount: i.settleAmount,
+                  bankAccountId: i.bankAccountId ?? null,
+                  floatAccountId: i.floatAccountId ?? null,
+                  description: `Settle Direct Petty Cash Float Reimbursement (${i.paymentDocNo})`,
+                },
+              );
             } else if (i.sourceTable === 'cashier_settlement') {
               glLines.push(
                 {

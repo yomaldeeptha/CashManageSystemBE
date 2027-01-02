@@ -97,6 +97,7 @@ describe('PettyCashService GL Accounting Integration (Spec §6.7–§6.12)', () 
     const svc = new PettyCashService(prisma, makeAudit(), approvals, makeNotifs(), makeFx(), makeNumberSeries(), undefined, gl);
     await svc.createRequest(admin, {
       requestDate: '2026-12-10',
+      requestType: 'Direct Petty Cash',
       companyId: 1,
       branchId: 1,
       outletId: 1,

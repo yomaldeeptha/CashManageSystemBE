@@ -41,6 +41,7 @@ export class PettyCashController {
     @Query('outletId') outletId?: string,
     @Query('category') category?: string,
     @Query('status') status?: string,
+    @Query('requestType') requestType?: string,
     @Query('search') search?: string,
   ) {
     return this.service.listRequests(user, {
@@ -48,6 +49,7 @@ export class PettyCashController {
       outletId,
       category,
       status,
+      requestType,
       search,
     });
   }
@@ -147,6 +149,7 @@ export class PettyCashController {
     @Query('companyId') companyId?: string,
     @Query('outletId') outletId?: string,
     @Query('submissionType') submissionType?: string,
+    @Query('directSubmissionType') directSubmissionType?: string,
     @Query('view') view?: string,
     @Query('search') search?: string,
   ) {
@@ -154,6 +157,7 @@ export class PettyCashController {
       companyId: companyId ? Number(companyId) : undefined,
       outletId,
       submissionType,
+      directSubmissionType,
       view,
       search,
     });
@@ -229,6 +233,7 @@ export class PettyCashController {
     @Query('branchId') branchId?: string,
     @Query('outletId') outletId?: string,
     @Query('floatAccountId') floatAccountId?: string,
+    @Query('reimbursementType') reimbursementType?: string,
     @Query('includeDirect') includeDirect?: string,
     @Query('fromDate') fromDate?: string,
     @Query('toDate') toDate?: string,
@@ -239,6 +244,7 @@ export class PettyCashController {
       branchId: branchId ? Number(branchId) : undefined,
       outletId,
       floatAccountId: floatAccountId ? Number(floatAccountId) : undefined,
+      reimbursementType,
       includeDirect: includeDirect === 'true' || includeDirect === '1',
       fromDate,
       toDate,

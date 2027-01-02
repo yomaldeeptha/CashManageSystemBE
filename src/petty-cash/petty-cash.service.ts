@@ -188,6 +188,65 @@ export class PettyCashService {
       reimb.floatAccountId && tx.floatAccount?.findUnique
         ? await tx.floatAccount.findUnique({ where: { id: reimb.floatAccountId } })
         : null;
+    const bankAcc =
+      reimb.bankAccountId && tx.bankAccount?.findUnique
+        ? await tx.bankAccount.findUnique({ where: { id: reimb.bankAccountId } })
+        : null;
+
+    const isDirectPettyCash = reimb.reimbursementType === 'Direct Petty Cash';
+    const sourceGlLines: GlPostingLineInput[] = isDirectPettyCash
+      ? [
+          {
+            mappingKey: GL_MAPPING_KEYS.EMPLOYEE_PAYABLE_CLEARING,
+            currencyCode: reimb.baseCurrencyCode || 'MVR',
+            exRate: new Decimal(1),
+            debitAmount: amt,
+            branchId: reimb.branchId,
+            outletId: reimb.outletId,
+            description: `Clear Direct Petty Cash Bill Payable (${reimb.docNo})`,
+          },
+          {
+            ...(bankAcc?.glAccountId
+              ? { glAccountId: bankAcc.glAccountId }
+              : floatAcc?.glAccountId
+                ? { glAccountId: floatAcc.glAccountId }
+                : { mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT }),
+            currencyCode: reimb.baseCurrencyCode || 'MVR',
+            exRate: new Decimal(1),
+            creditAmount: amt,
+            branchId: reimb.branchId,
+            outletId: reimb.outletId,
+            floatAccountId: reimb.floatAccountId,
+            bankAccountId: reimb.bankAccountId,
+            description: `Direct Petty Cash Reimbursement funding (${reimb.floatAccountName})`,
+          },
+        ]
+      : [
+          {
+            ...(floatAcc?.glAccountId
+              ? { glAccountId: floatAcc.glAccountId }
+              : bankAcc?.glAccountId
+                ? { glAccountId: bankAcc.glAccountId }
+                : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
+            currencyCode: reimb.baseCurrencyCode || 'MVR',
+            exRate: new Decimal(1),
+            debitAmount: amt,
+            branchId: reimb.branchId,
+            outletId: reimb.outletId,
+            floatAccountId: reimb.floatAccountId,
+            bankAccountId: reimb.bankAccountId,
+            description: `Replenish Petty Cash Float (${reimb.floatAccountName})`,
+          },
+          {
+            mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
+            currencyCode: reimb.baseCurrencyCode || 'MVR',
+            exRate: new Decimal(1),
+            creditAmount: amt,
+            branchId: reimb.branchId,
+            outletId: reimb.outletId,
+            description: `Treasury Bank Funding for Float Reimbursement ${reimb.docNo}`,
+          },
+        ];
 
     await this.glAccounting.postJournalEntry({
       postingDate: reimb.docDate,
@@ -202,29 +261,7 @@ export class PettyCashService {
       memo: `Petty Cash Float Reimbursement ${reimb.docNo} (${reimb.floatAccountName})`,
       userId,
       enforceCashGlBalance: false,
-      lines: [
-        {
-          ...(floatAcc?.glAccountId
-            ? { glAccountId: floatAcc.glAccountId }
-            : { mappingKey: GL_MAPPING_KEYS.PETTY_CASH_FLOAT }),
-          currencyCode: reimb.baseCurrencyCode || 'MVR',
-          exRate: new Decimal(1),
-          debitAmount: amt,
-          branchId: reimb.branchId,
-          outletId: reimb.outletId,
-          floatAccountId: reimb.floatAccountId,
-          description: `Replenish Petty Cash Float (${reimb.floatAccountName})`,
-        },
-        {
-          mappingKey: GL_MAPPING_KEYS.BANK_MAIN_ACCOUNT,
-          currencyCode: reimb.baseCurrencyCode || 'MVR',
-          exRate: new Decimal(1),
-          creditAmount: amt,
-          branchId: reimb.branchId,
-          outletId: reimb.outletId,
-          description: `Treasury Bank Funding for Float Reimbursement ${reimb.docNo}`,
-        },
-      ],
+      lines: sourceGlLines,
       tx,
     });
   }
@@ -354,6 +391,7 @@ export class PettyCashService {
       id: r.id,
       requestId: r.requestId,
       requestDate: formatIsoDate(r.requestDate),
+      requestType: r.requestType || '',
       companyId: r.companyId,
       company: r.company.name,
       branchId: r.branchId,
@@ -420,7 +458,7 @@ export class PettyCashService {
 
   async listRequests(
     user: AuthenticatedUser,
-    query?: { companyId?: number; outletId?: string; category?: string; status?: string; search?: string },
+    query?: { companyId?: number; outletId?: string; category?: string; status?: string; requestType?: string; search?: string },
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
     const where: Prisma.PettyCashRequestWhereInput = {};
@@ -432,6 +470,9 @@ export class PettyCashService {
     );
     if (query?.category && query.category !== 'all') {
       where.expenseCategory = { name: { equals: query.category, mode: 'insensitive' } };
+    }
+    if (query?.requestType && query.requestType !== 'all') {
+      where.requestType = { equals: query.requestType, mode: 'insensitive' };
     }
     const statusFilter = query?.status ? query.status.trim().toLowerCase() : 'all';
     if (statusFilter && statusFilter !== 'all') {
@@ -537,6 +578,9 @@ export class PettyCashService {
   }
 
   async createRequest(user: AuthenticatedUser, dto: CreatePettyCashRequestDto) {
+    if (!dto.requestType || !['Direct', 'Direct Petty Cash'].includes(dto.requestType)) {
+      throw new BadRequestException('Request Type is mandatory and must be either "Direct" or "Direct Petty Cash".');
+    }
     const scope = await assertEntityScope(this.prisma, user, {
       companyId: dto.companyId,
       branchId: dto.branchId,
@@ -587,6 +631,7 @@ export class PettyCashService {
         data: {
           requestId,
           requestDate: parseDateOnly(dto.requestDate),
+          requestType: dto.requestType,
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId,
@@ -678,6 +723,9 @@ export class PettyCashService {
   }
 
   async updateRequest(user: AuthenticatedUser, id: number, dto: CreatePettyCashRequestDto) {
+    if (!dto.requestType || !['Direct', 'Direct Petty Cash'].includes(dto.requestType)) {
+      throw new BadRequestException('Request Type is mandatory and must be either "Direct" or "Direct Petty Cash".');
+    }
     const existing = await this.prisma.pettyCashRequest.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException(`Petty Cash Request #${id} not found.`);
     await assertEntityScope(this.prisma, user, existing);
@@ -718,6 +766,7 @@ export class PettyCashService {
         where: { id },
         data: {
           requestDate: parseDateOnly(dto.requestDate),
+          requestType: dto.requestType,
           companyId: scope.companyId,
           branchId: scope.branchId,
           outletId: scope.outletId,
@@ -1463,7 +1512,7 @@ export class PettyCashService {
 
   async listBillSubmissions(
     user: AuthenticatedUser,
-    query?: { companyId?: number; outletId?: string; submissionType?: string; view?: string; search?: string },
+    query?: { companyId?: number; outletId?: string; submissionType?: string; directSubmissionType?: string; view?: string; search?: string },
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
     const where: Prisma.PettyCashBillSubmissionWhereInput = {};
@@ -1484,6 +1533,9 @@ export class PettyCashService {
       };
     } else if (query?.submissionType && query.submissionType !== 'all') {
       where.submissionType = { equals: query.submissionType, mode: 'insensitive' };
+    }
+    if (query?.directSubmissionType && query.directSubmissionType !== 'all') {
+      where.directSubmissionType = { equals: query.directSubmissionType, mode: 'insensitive' };
     }
     if (query?.search) {
       where.OR = [
@@ -1546,6 +1598,7 @@ export class PettyCashService {
         employeeName: b.employeeName,
         employeeId: b.employeeNo,
         submissionType: b.submissionType,
+        directSubmissionType: b.directSubmissionType || '',
         requestId: b.requestId,
         pettyCashRequestNo: b.request?.requestId || 'N/A (Direct Bill)',
         advanceId: b.advanceId,
@@ -1622,6 +1675,14 @@ export class PettyCashService {
     });
     if (!dto.expenseItems || dto.expenseItems.length === 0) {
       throw new BadRequestException('At least one supplier bill / expense line is required.');
+    }
+    if (
+      dto.submissionType === 'Direct' &&
+      (!dto.directSubmissionType || !["Directors' Expenses", 'Direct Petty Cash'].includes(dto.directSubmissionType))
+    ) {
+      throw new BadRequestException(
+        'Direct Submission Type is mandatory when Submission Type is Direct ("Directors\' Expenses" or "Direct Petty Cash").',
+      );
     }
 
     const baseInfo = await this.fxResolver.getSystemBaseCurrency();
@@ -1824,6 +1885,8 @@ export class PettyCashService {
           employeeName: dto.employeeName,
           employeeNo: dto.employeeNo || advance?.employeeNo || 'EMP',
           submissionType: dto.submissionType,
+          directSubmissionType:
+            dto.submissionType === 'Direct' ? dto.directSubmissionType || null : null,
           requestId: dto.requestId || advance?.requestId || null,
           advanceId: advance?.id || null,
           baseCurrencyCode: 'MVR',
@@ -2843,6 +2906,7 @@ export class PettyCashService {
       branchId?: number;
       outletId?: string;
       floatAccountId?: number;
+      reimbursementType?: string;
       includeDirect?: boolean;
       fromDate?: string;
       toDate?: string;
@@ -2850,8 +2914,16 @@ export class PettyCashService {
     },
   ) {
     const scope = await getEffectiveScope(this.prisma, user);
+    const isDirectPettyCash =
+      String(query?.reimbursementType || '').trim().toLowerCase() === 'direct petty cash';
     const where: Prisma.PettyCashBillSubmissionWhereInput = {
       status: 'Verified & Settled',
+      ...(isDirectPettyCash
+        ? {
+            submissionType: { equals: 'Direct', mode: 'insensitive' },
+            directSubmissionType: { equals: 'Direct Petty Cash', mode: 'insensitive' },
+          }
+        : {}),
       reimbItems: {
         none: {
           reimbursement: {
@@ -2887,7 +2959,7 @@ export class PettyCashService {
       andConditions.push(where.AND);
     }
 
-    if (query?.floatAccountId && Number.isInteger(query.floatAccountId) && query.floatAccountId > 0) {
+    if (!isDirectPettyCash && query?.floatAccountId && Number.isInteger(query.floatAccountId) && query.floatAccountId > 0) {
       const floatId = query.floatAccountId;
       const floatAcc = this.prisma.floatAccount?.findUnique
         ? await this.prisma.floatAccount.findUnique({
@@ -3016,6 +3088,7 @@ export class PettyCashService {
         employeeName: b.employeeName,
         employeeId: b.employeeNo,
         submissionType: b.submissionType,
+        directSubmissionType: b.directSubmissionType || '',
         requestId: b.requestId,
         pettyCashRequestNo: b.request?.requestId || '',
         advanceId: b.advanceId,
@@ -3053,7 +3126,7 @@ export class PettyCashService {
 
     const rows = await this.prisma.floatReimbursement.findMany({
       where,
-      include: { company: true, branch: true, outlet: true, vouchers: { orderBy: { id: 'asc' } } },
+      include: { company: true, branch: true, outlet: true, bankAccount: true, vouchers: { orderBy: { id: 'asc' } } },
       orderBy: [{ docDate: 'desc' }, { id: 'desc' }],
     });
 
@@ -3065,6 +3138,9 @@ export class PettyCashService {
 
     return rows.map((r) => {
       const meta = approvalMap.get(r.id);
+      const reimbAmt = toNumber(r.reimburseAmount);
+      const alreadyReimbursed = toNumber(r.reimbursedAmount);
+      const outstandingAmt = Math.max(0, toNumber(toDecimal(r.reimburseAmount).minus(toDecimal(r.reimbursedAmount || 0))));
       return {
         id: r.id,
         docNo: r.docNo,
@@ -3078,15 +3154,21 @@ export class PettyCashService {
         outletId: r.outletId,
         outlet: r.outlet?.name || '',
         location: r.locationName || '',
+        reimbursementType: r.reimbursementType || 'Petty Cash Advance',
         floatAccountId: r.floatAccountId ?? null,
+        bankAccountId: r.bankAccountId ?? null,
+        bankAccountName: r.bankAccount?.name || null,
         floatAccountName: r.floatAccountName,
         baseCurrency: r.baseCurrencyCode,
         floatAmount: toNumber(r.floatAmount),
-        reimburseAmount: toNumber(r.reimburseAmount),
+        reimburseAmount: reimbAmt,
+        reimbursedAmount: alreadyReimbursed,
+        outstandingAmount: outstandingAmt,
+        isPayoutReimbursed: Boolean(r.isPayoutReimbursed),
         settledAmount: toNumber(r.settledAmount),
         balanceCashInHand: toNumber(r.balanceCashInHand),
         narration: r.narration || '',
-        formula: `Float Amount (${toNumber(r.floatAmount).toFixed(2)}) = Reimbursement (${toNumber(r.reimburseAmount).toFixed(2)}) + Settlement (${toNumber(r.settledAmount).toFixed(2)}) + Cash in Hand (${toNumber(r.balanceCashInHand).toFixed(2)})`,
+        formula: `Float Amount (${toNumber(r.floatAmount).toFixed(2)}) = Reimbursement (${reimbAmt.toFixed(2)}) + Settlement (${toNumber(r.settledAmount).toFixed(2)}) + Cash in Hand (${toNumber(r.balanceCashInHand).toFixed(2)})`,
         status: r.status,
         approvalStatus: meta?.approvalStatus || 'Approved',
         approvalInstanceId: meta?.approvalInstanceId ?? null,
@@ -3194,6 +3276,13 @@ export class PettyCashService {
                 fallbackPrefix: 'REIMB-2026-',
               });
 
+      const resolvedBankAccount =
+        dto.bankAccountId && tx.bankAccount?.findUnique
+          ? await tx.bankAccount.findUnique({ where: { id: dto.bankAccountId } })
+          : null;
+      if (dto.bankAccountId && !resolvedBankAccount) {
+        throw new BadRequestException(`Bank Account ID ${dto.bankAccountId} does not exist.`);
+      }
       const created = await tx.floatReimbursement.create({
         data: {
           docNo,
@@ -3204,8 +3293,12 @@ export class PettyCashService {
           branchId: scope.branchId,
           outletId: scope.outletId,
           locationName: dto.locationName?.trim() || null,
-          floatAccountId: dto.floatAccountId || null,
-          floatAccountName: dto.floatAccountName,
+          reimbursementType: dto.reimbursementType || 'Petty Cash Advance',
+          floatAccountId: resolvedBankAccount ? null : dto.floatAccountId || null,
+          bankAccountId: resolvedBankAccount?.id || null,
+          floatAccountName: resolvedBankAccount
+            ? `${resolvedBankAccount.accountNo} - ${resolvedBankAccount.name}`
+            : dto.floatAccountName,
           baseCurrencyCode: baseInfo.code,
           floatAmount: toPrismaDecimal(dto.floatAmount),
           reimburseAmount: toPrismaDecimal(running),
@@ -3310,6 +3403,7 @@ export class PettyCashService {
           };
 
     let nextFloatAccountId = existing.floatAccountId;
+    let nextBankAccountId = existing.bankAccountId;
     let nextFloatAccountName = dto.floatAccountName?.trim() || existing.floatAccountName;
     let nextFloatAmount =
       dto.floatAmount !== undefined ? toPrismaDecimal(dto.floatAmount) : existing.floatAmount;
@@ -3318,7 +3412,17 @@ export class PettyCashService {
         ? toPrismaDecimal(dto.balanceCashInHand)
         : existing.balanceCashInHand;
 
-    if (dto.floatAccountId !== undefined) {
+    if (dto.bankAccountId) {
+      const bankAcc = await this.prisma.bankAccount.findUnique({
+        where: { id: dto.bankAccountId },
+      });
+      if (!bankAcc) {
+        throw new BadRequestException(`Bank Account ID ${dto.bankAccountId} does not exist.`);
+      }
+      nextBankAccountId = bankAcc.id;
+      nextFloatAccountId = null;
+      nextFloatAccountName = `${bankAcc.accountNo} - ${bankAcc.name}`;
+    } else if (dto.floatAccountId) {
       const floatAcc = await this.prisma.floatAccount.findUnique({
         where: { id: dto.floatAccountId },
       });
@@ -3326,6 +3430,7 @@ export class PettyCashService {
         throw new BadRequestException(`Float Account ID ${dto.floatAccountId} does not exist.`);
       }
       nextFloatAccountId = floatAcc.id;
+      nextBankAccountId = null;
       nextFloatAccountName = floatAcc.name;
       nextFloatAmount =
         dto.floatAmount !== undefined
@@ -3345,9 +3450,11 @@ export class PettyCashService {
           branchId: nextScope.branchId,
           outletId: nextScope.outletId,
           ...(dto.locationName !== undefined ? { locationName: dto.locationName.trim() || null } : {}),
+          ...(dto.reimbursementType !== undefined ? { reimbursementType: dto.reimbursementType } : {}),
           ...(dto.fromDate !== undefined ? { fromDate: parseDateOnly(dto.fromDate) } : {}),
           ...(dto.toDate !== undefined ? { toDate: parseDateOnly(dto.toDate) } : {}),
           floatAccountId: nextFloatAccountId,
+          bankAccountId: nextBankAccountId,
           floatAccountName: nextFloatAccountName,
           floatAmount: nextFloatAmount,
           balanceCashInHand: nextCashInHand,

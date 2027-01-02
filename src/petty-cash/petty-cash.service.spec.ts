@@ -280,6 +280,7 @@ describe('PettyCashService', () => {
 
     await expect(
       service.createRequest(cashierUser, {
+        requestType: 'Direct Petty Cash',
         companyId: 1,
         branchId: 1,
         outletId: 1,
